@@ -19,6 +19,7 @@
          the notification and its Stop showing; the relay never has the microphone. -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.CHANGE_NETWORK_STATE" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
@@ -78,6 +79,15 @@
 
         <!-- On-demand exact manual capture lease; no idle playback or automatic restart. -->
         <service android:name=".PhoneManualService" android:exported="false" android:foregroundServiceType="microphone" />
+
+        <service
+            android:name=".SignInWaitService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="RFC 8252 loopback receiver for dashboard sign-in" />
+        </service>
 
         <!-- Not exported: brings the next wake window of the hidden background listening after a gap that holds no wake
              lock (one non-exact alarm; no exact-alarm permission). -->
@@ -155,6 +165,10 @@
             <intent-filter>
                 <action android:name="com.google.android.gms.wearable.MESSAGE_RECEIVED" />
                 <data android:scheme="wear" android:host="*" android:path="/hv/v1/state/sync" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="com.google.android.gms.wearable.MESSAGE_RECEIVED" />
+                <data android:scheme="wear" android:host="*" android:path="/hv/v1/voice/selection_confirmed" />
             </intent-filter>
             <intent-filter>
                 <action android:name="com.google.android.gms.wearable.MESSAGE_RECEIVED" />

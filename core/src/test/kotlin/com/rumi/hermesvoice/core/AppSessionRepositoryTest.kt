@@ -29,15 +29,18 @@ class AppSessionRepositoryTest {
     }
 
     @Test
-    fun `create tags the app source, seeds a hidden row and registers the exact id`() = runBlocking {
+    fun `create names a canonical row after minting and registers the exact id`() = runBlocking {
         val owned = repo.createConversation("Work", "Work", "Calendar and email")
         assertEquals("work", owned.alias)
         val create = h.fake.rpcLog.single { it.getString("method") == "session.create" }.getJSONObject("params")
-        assertEquals(AppSources.CONVERSATION, create.getString("source"))
+        assertEquals("gui", create.getString("source"))
         assertFalse(create.getBoolean("hidden"))
-        assertEquals("hidden", create.getJSONArray("messages").getJSONObject(0).getString("display_kind"))
+        assertEquals(setOf("source", "hidden", "request_id"), create.keySet())
         val row = h.fake.rows.getValue(owned.storedSessionId)
         assertEquals(AppSources.CONVERSATION, row.source)
+        assertEquals("Work", row.title)
+        assertTrue(row.messages.isEmpty())
+        assertTrue(owned.locallyCreated)
         assertEquals(owned, h.registry.find(owned.storedSessionId))
     }
 
@@ -58,7 +61,7 @@ class AppSessionRepositoryTest {
     }
 
     @Test
-    fun `history hides the seed row and paginates newest first`() = runBlocking {
+    fun `history starts at the first turn and paginates newest first`() = runBlocking {
         val owned = repo.createConversation("Work", "work", "")
         h.core.chat.send(owned.storedSessionId, "hello")
         val page = repo.history(owned.storedSessionId, limit = 10)

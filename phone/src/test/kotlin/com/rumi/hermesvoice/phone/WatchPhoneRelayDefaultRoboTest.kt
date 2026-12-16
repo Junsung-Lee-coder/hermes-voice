@@ -127,6 +127,19 @@ class WatchPhoneRelayDefaultRoboTest:PhoneRoboBase(){
         assertEquals(0x48565233,input.readInt());assertEquals(2,input.readInt());assertEquals(1L,input.readLong());assertEquals(48000,input.readInt());assertEquals(1,input.readInt());assertEquals(960,input.readInt());assertArrayEquals(bytes,ByteArray(960).also{input.readFully(it)})
         app.live.end();val count=downlink.size();remoteSink!!.onData(ByteBuffer.wrap(bytes),16,48000,1,480,0);settle();assertEquals(count,downlink.size());assertTrue(fake.prompts.isEmpty());assertEquals(0,microphoneStarts)
     }
+    @Test fun missingRelayChannelExpiresAtThirtySecondsAndLateChannelCannotStartProvider(){
+        start(false)
+        idle(29_999)
+        assertTrue(app.live.active)
+        assertEquals(0,factories.get())
+        idle(1)
+        assertFalse(app.live.active)
+        assertTrue(app.live.state.value.endFailed)
+        app.liveWatch.audioChannel(channel());settle()
+        assertEquals(0,factories.get())
+        assertEquals(0,microphoneStarts)
+        assertTrue(fake.prompts.isEmpty())
+    }
     @Test fun wrongNodeRetiredStreamAndWrongDirectionNeverReachNativeInput(){
         start(false)
         app.liveWatch.audioChannel(channel(node="stranger"));app.liveWatch.audioChannel(channel(stream="retired"));settle()

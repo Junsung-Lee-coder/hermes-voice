@@ -34,7 +34,7 @@ class LiveCatalogColdLaunchRoboTest : PhoneRoboBase() {
         const val SCALE = 50L
         /** Measured median server cost per read, ms (parent-catalogue-GET-benchmark.json, created-order-GET-benchmark.json). */
         val COST = mapOf("list:recent" to 766L, "list:created" to 236L)
-        const val SETUP_DEADLINE_MS = 60_000L
+        const val SETUP_DEADLINE_MS = 240_000L
     }
     private val served = Collections.synchronizedList(ArrayList<String>())
     @Volatile private var atRoute = -1
@@ -43,6 +43,8 @@ class LiveCatalogColdLaunchRoboTest : PhoneRoboBase() {
     private lateinit var registered: Set<String>
     private lateinit var alpha: String
     private inner class Media : LiveTransport {
+        var activity: ((Boolean) -> Unit)? = null
+        override fun observeActivity(listener: (Boolean) -> Unit) { activity = listener }
         override suspend fun connect(history: JSONArray, event: (String) -> Unit) { event("{\"type\":\"session.started\",\"session\":{\"id\":\"cold-launch\"}}") }
         override fun send(json: String) = true
         override fun mute(muted: Boolean) {}
@@ -87,7 +89,7 @@ class LiveCatalogColdLaunchRoboTest : PhoneRoboBase() {
     private fun liveSetupEvents() = app.diagnostics.log.snapshot().filter { it.code.wire == "live_setup_failed" }
     private fun listed(model: PhoneViewModel) = model.state.value.conversations.map { it.stored.id }.toSet()
 
-    @Test fun V26_01_aLiveCallStartedAtColdLaunchHasItsCompleteCatalogueWithinHalfTheWholeSetupDeadlineOnAOneReadAtATimeDashboard() {
+    @Test fun V26_01_aLiveCallStartedAtColdLaunchHasItsCompleteCatalogueWithinThirtySecondsOnAOneReadAtATimeDashboard() {
         ownersDashboard(); oneReadAtATime()
         val model = coldLaunchAndTalk()
         assertTrue("Live becomes ready", await(60_000) { app.live.state.value.ready })
@@ -97,9 +99,8 @@ class LiveCatalogColdLaunchRoboTest : PhoneRoboBase() {
         assertTrue("the route and media were acquired before the ${path.count { it == "list:created" }}-page catalogue was complete: " +
             "${path.take(atRoute).count { it == "list:created" }} pages", atRoute >= 0 && path.take(atRoute).count { it == "list:created" } < path.count { it == "list:created" })
         assertEquals("the complete current catalogue", registered, choices())
-        assertTrue("the catalogue's critical path, in measured dashboard time, is at most half the ${SETUP_DEADLINE_MS} ms whole-setup " +
-            "deadline: the route, provider session, media start (itself bounded at 15 s) and a phone round trip per catalogue page need the " +
-            "other half. Measured $measured ms over ${path.groupingBy { it }.eachCount()}", measured <= SETUP_DEADLINE_MS / 2)
+        assertTrue("the catalogue's critical path, in measured dashboard time, stays within the original 30 s target. " +
+            "Measured $measured ms over ${path.groupingBy { it }.eachCount()}", measured <= 30_000L)
         assertTrue("the Phone list still completes its own scan", await(60_000) { listed(model) == registered && !model.state.value.status.startsWith("Reading") })
         assertTrue(fake.prompts.isEmpty())
         assertTrue(liveSetupEvents().isEmpty())
@@ -126,20 +127,26 @@ class LiveCatalogColdLaunchRoboTest : PhoneRoboBase() {
 
     @Test fun V26_03_aCatalogueStillBeingReadAtTheWholeSetupDeadlineIsRecordedWithItsPagesAndTimeInThatStepOnly() {
         for (i in 1..250) fake.addForeignRow("noise-$i", "cron")
-        // R29: the call starts (and hears) beside its catalogue; a 60 s idle grace keeps it open until the 60 s whole setup deadline.
+        // R29: the call starts (and hears) beside its catalogue; dialogue keeps it open until the setup deadline.
         app.settings.saveWatchSettings(WatchSettings(phoneLiveEnabled = true, watchLiveEnabled = true, liveIdleSeconds = 60))
         conversation("alpha"); fake.restLog.clear()
         val lists = AtomicInteger()
         oneReadAtATime { label -> if (label.startsWith("list:") && lists.incrementAndGet() == 2) { held.countDown(); check(release.await(90, TimeUnit.SECONDS)) { "fixture list latch not released" } } }
         assertTrue(app.live.start())
         assertTrue("the catalogue's second page is being read", await(20_000) { held.count == 0L })
-        idle(SETUP_DEADLINE_MS); settle()
+        // R144: actual media activity renews the unchanged idle grace; catalogue preparation
+        // must become unavailable without borrowing an idle/cost-limit exception.
+        repeat(7) { idle(30_000); media.single().activity?.invoke(true) }
+        assertFalse(app.live.state.value.catalogueUnavailable)
+        idle(30_000); settle()
         val event = liveSetupEvents().single()
         assertEquals("live_catalog", event.stage?.wire); assertEquals("timeout", event.fail?.wire)
         assertEquals("one catalogue page had arrived", 1, event.n)
         assertTrue("the time spent in the catalogue step, by the app's own clock: ${event.ms}", event.ms != null && event.ms!! in (SETUP_DEADLINE_MS - 1_000)..SETUP_DEADLINE_MS)
-        assertFalse(app.live.active)
-        assertTrue(app.live.state.value.status, app.live.state.value.status.startsWith("Live connection deadline reached"))
+        assertTrue("started conversation survives catalogue deadline", app.live.active)
+        assertFalse("no partial catalogue authority", app.live.state.value.ready)
+        assertTrue(app.live.state.value.choices.isEmpty())
+        assertTrue(app.live.state.value.status, app.live.state.value.catalogueUnavailable)
         release.countDown(); settle(); idle(1_000); settle()
         assertEquals("still one observation", 1, liveSetupEvents().size)
         assertEquals("R29: the one media created beside the held catalogue, never a second", 1, media.size); assertTrue(fake.prompts.isEmpty())

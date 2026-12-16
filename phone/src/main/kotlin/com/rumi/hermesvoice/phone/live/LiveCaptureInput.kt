@@ -10,13 +10,16 @@ import com.rumi.hermesvoice.core.live.*
 import com.rumi.hermesvoice.phone.PhoneApp
 import kotlinx.coroutines.*
 import java.nio.ByteBuffer
+import com.rumi.hermesvoice.phone.live.PhoneMediaFailure.Reason
+import java.util.concurrent.atomic.AtomicLong
 
 /** App-owned 48 kHz capture feeding the pinned external ADM API. No native ADM Phone-mic fallback.
  * Every byte is checked against AudioRecord's actual SOURCE, including after read.
  * [admitted] is one exact source (a headset or a sole built-in), or every built-in source Android exposes for the original
  * Phone microphone (bottom and back both map to TYPE_BUILTIN_MIC): then the actually routed member is pinned once, before PCM. */
 internal class LiveCaptureInput(private val app:PhoneApp,private val admitted:List<AudioEndpoint>,
-    private val current:()->Boolean,private val microphone:(Boolean)->Unit,private val lost:()->Unit,private val activity:()->Unit={}):ExternalLiveInput {
+    private val current:()->Boolean,private val microphone:(Boolean)->Unit,private val lost:()->Unit,private val activity:()->Unit={},
+    private val phoneFailure:PhoneMediaFailure?=null):ExternalLiveInput {
     constructor(app:PhoneApp,target:AudioEndpoint,current:()->Boolean,microphone:(Boolean)->Unit,lost:()->Unit,activity:()->Unit={}):this(app,listOf(target),current,microphone,lost,activity)
     init{require(admitted.isNotEmpty()&&(admitted.size==1||admitted.all{it.type==AudioDeviceInfo.TYPE_BUILTIN_MIC}))}
     private val linked=HeadsetClassifier.needsCommunicationLink(admitted.first())
@@ -40,7 +43,8 @@ internal class LiveCaptureInput(private val app:PhoneApp,private val admitted:Li
     internal fun settled()=clean&&unreleased==null&&record==null
     internal fun playbackDeviceId():Int?=chosen
     internal fun active()=runCatching{verified&&!muted&&allowed()&&record?.let{same(it.routedDevice)}==true}.getOrDefault(false)
-    private fun allowed()=!closed&&current()&&ContextCompat.checkSelfPermission(app,Manifest.permission.RECORD_AUDIO)==PackageManager.PERMISSION_GRANTED&&
+    private fun allowed()=!closed&&current()&&permitted()
+    private fun permitted()=ContextCompat.checkSelfPermission(app,Manifest.permission.RECORD_AUDIO)==PackageManager.PERMISSION_GRANTED&&
         (!linked||Build.VERSION.SDK_INT<31||ContextCompat.checkSelfPermission(app,Manifest.permission.BLUETOOTH_CONNECT)==PackageManager.PERMISSION_GRANTED)
     private fun matches(d:AudioDeviceInfo?,e:AudioEndpoint)=d!=null&&d.isSource&&d.id==e.id&&d.type==e.type&&d.address.orEmpty()==e.address
     private fun same(d:AudioDeviceInfo?)=target?.let{matches(d,it)}==true
@@ -72,14 +76,48 @@ internal class LiveCaptureInput(private val app:PhoneApp,private val admitted:Li
         withTimeout(1000){while(allowed()&&audio.communicationDevice?.id!=sink.id)delay(20)}
         check(allowed()&&audio.communicationDevice?.id==sink.id)
     }
-    suspend fun prepare() {
+    // Phone only. Retain the communication lease and exact pin, never the probe recorder.
+    @Volatile private var demandDriven=false
+    suspend fun preflight() {
+        demandDriven=true
+        prepare(probe=true)
+        check(settled())
+    }
+
+    // Only the ADM thread touches partial frames. Never join samples across a mute/reopen.
+    private val frame=ByteArray(960)
+    private var frameVersion=-1L
+    private var filled=0
+    private var incomplete=0
+    private val requested=AtomicLong(-1)
+    private fun demand(v:Long) {
+        val token=preparingToken
+        val previous=requested.get()
+        if(previous>=token||closed||muted||version!=v||!requested.compareAndSet(previous,token))return
+        app.mainScope.launch(Dispatchers.Main) {
+            if(closed||muted||version!=v||token!=preparingToken)return@launch
+            preparing=coroutineContext.job
+            try { prepare() }
+            catch(error:Exception) {
+                if(error is CancellationException&&error !is TimeoutCancellationException)throw error
+                if(!closed&&!muted&&token==preparingToken)lost()
+            }
+        }
+    }
+
+    suspend fun prepare(probe:Boolean=false) {
         if(muted)return
         val generation=version
         try {
+            check(allowed())
             communication()
             withContext(Dispatchers.IO){
                 val v=generation
-                synchronized(gate){check(allowed()&&connected()&&!muted&&version==v);if(record!=null)return@withContext}
+                synchronized(gate){
+                    check(allowed()&&!muted&&version==v&&clean)
+                    if(!connected()){phoneFailure?.report(Reason.INPUT_MISSING_PRE);error("Input unavailable")}
+                    if(record!=null)return@withContext
+                }
                 val min=AudioRecord.getMinBufferSize(48000,AudioFormat.CHANNEL_IN_MONO,AudioFormat.ENCODING_PCM_16BIT);check(min>0)
                 // A possibly slow factory never holds the Stop gate. The IO continuation owns an
                 // exact late handle until it is installed; cancellation never returns that handle.
@@ -94,54 +132,117 @@ internal class LiveCaptureInput(private val app:PhoneApp,private val admitted:Li
                     // A known exact source is requested; several unpinned built-ins get no arbitrary preference: the OS route decides.
                     if(target!=null){
                         val source=audio.getDevices(AudioManager.GET_DEVICES_INPUTS).singleOrNull(::same)
-                        check(source!=null&&r.setPreferredDevice(source))
+                        if(source==null){phoneFailure?.report(Reason.INPUT_MISSING_PRE);error("Input unavailable")}
+                        check(r.setPreferredDevice(source))
                     }
                     synchronized(gate){check(allowed()&&!muted&&version==v&&record===r);r.startRecording();check(r.recordingState==AudioRecord.RECORDSTATE_RECORDING)}
-                    withTimeout(600){while(allowed()&&!muted&&version==v&&r.routedDevice==null)delay(20)}
+                    try { withTimeout(600){while(allowed()&&!muted&&version==v&&r.routedDevice==null)delay(20)} }
+                    catch(timeout:TimeoutCancellationException){
+                        if(!closed&&!muted&&version==v)phoneFailure?.report(Reason.INPUT_MISSING_PRE)
+                        throw timeout
+                    }
                     synchronized(gate){
                         check(allowed()&&!muted&&version==v&&record===r)
-                        if(target==null)target=routedBuiltIn(r.routedDevice) // pinned once, before any PCM; never re-pinned
-                        check(same(r.routedDevice)){"Headset input route not confirmed"};verified=true
+                        val routed=r.routedDevice
+                        if(target==null)target=routedBuiltIn(routed) // never re-pin after the probe
+                        if(!same(routed)){
+                            phoneFailure?.report(if(routed==null)Reason.INPUT_MISSING_PRE else Reason.INPUT_DIFFERENT_PRE)
+                            error("Headset input route not confirmed")
+                        }
+                        if(!probe)verified=true
                     }
-                    microphone(true)
+                    if(probe)stop(generation) else microphone(true)
                 }finally{if(!owned)releaseNative(r)}
             }
-        }catch(error:Throwable){stop(generation);throw error}
+        }catch(error:Throwable){
+            if(!closed&&!muted&&version==generation&&(error !is CancellationException||error is TimeoutCancellationException))
+                phoneFailure?.report(when {
+                    error is SecurityException||!permitted()->Reason.PERMISSION
+                    !current()->Reason.SCOPE
+                    else->Reason.INPUT_OPEN
+                })
+            stop(generation);throw error
+        }
     }
     override fun fill(buffer:ByteBuffer,format:Int,channels:Int,rate:Int):Long {
         // External ADM input has no platform read to pace mute/preparation silence.
         val wait=nextFrameNs-System.nanoTime()
         if(wait>0)java.util.concurrent.locks.LockSupport.parkNanos(minOf(wait,10_000_000L))
         nextFrameNs=maxOf(nextFrameNs+10_000_000L,System.nanoTime())
-        val zeros=ByteArray(buffer.capacity());var bytes=zeros
-        if(format!=AudioFormat.ENCODING_PCM_16BIT||channels!=1||rate!=48000||buffer.capacity()!=960){lost();buffer.clear();buffer.put(zeros);buffer.rewind();return 0}
-        val r=record;val v=version
+        val zeros=ByteArray(buffer.capacity())
+        fun silence():Long {buffer.clear();buffer.put(zeros);buffer.rewind();return System.nanoTime()}
+        val v=version
+        fun live()=!closed&&!muted&&version==v
+        fun fail(reason:Reason,count:Int?=null):Long {
+            if(live()){phoneFailure?.report(reason,count);stop(v);lost()}
+            return silence()
+        }
+        if(!live())return silence()
+        if(format!=AudioFormat.ENCODING_PCM_16BIT||channels!=1||rate!=48000||buffer.capacity()!=960){
+            phoneFailure?.format(format,channels,rate,buffer.capacity());lost();silence();return 0
+        }
+        fun denied()=when {
+            !current()->Reason.SCOPE
+            !permitted()->Reason.PERMISSION
+            else->null
+        }
         try {
-            if(allowed()&&!muted&&verified&&r!=null){
-                check(connected()&&same(r.routedDevice))
-                val captured=ByteArray(960);var n=0
-                while(n<captured.size&&allowed()&&!muted&&version==v){val count=r.read(captured,n,captured.size-n,AudioRecord.READ_BLOCKING);check(count>0&&count<=captured.size-n);n+=count}
-                if(allowed()&&!muted&&version==v){check(n==960&&same(r.routedDevice)&&connected());bytes=captured}
-            }else if(!muted&&!closed&&!allowed()){stop();lost()}
-        }catch(_:Exception){if(!closed&&!muted&&version==v){stop();lost()}}
-        synchronized(gate){
-            val value=if(allowed()&&!muted&&version==v)bytes else zeros
-            buffer.clear();buffer.put(value);buffer.rewind()
-            if(value!==zeros){
-                var energy=0L;for(i in 0 until value.size-1 step 2)energy+=kotlin.math.abs(((value[i].toInt()and 255)or(value[i+1].toInt()shl 8)).toShort().toInt())
-                val now=android.os.SystemClock.elapsedRealtime()
-                if(energy/(value.size/2)>=120&&now-lastActivity>=250){lastActivity=now;activity()}
+            denied()?.let{return fail(it)}
+            if(!verified){
+                if(demandDriven)demand(v)
+                return silence()
             }
+            val r=record?:return silence()
+            if(!live())return silence()
+            if(!connected())return fail(Reason.INPUT_MISSING_PRE)
+            val before=r.routedDevice?:return fail(Reason.INPUT_MISSING_PRE)
+            if(!same(before))return fail(Reason.INPUT_DIFFERENT_PRE)
+            val phone=demandDriven
+            if(frameVersion!=v){frameVersion=v;filled=0;incomplete=0}
+            val captured=frame
+            var n=filled
+            while(n<captured.size){
+                if(!live())return silence()
+                denied()?.let{return fail(it)}
+                val count=try { r.read(captured,n,captured.size-n,if(phone)AudioRecord.READ_NON_BLOCKING else AudioRecord.READ_BLOCKING) }
+                    catch(_:SecurityException){return fail(Reason.PERMISSION)}
+                    catch(_:Exception){return fail(Reason.READ_ERROR)}
+                if(count<0)return fail(Reason.READ_ERROR,count)
+                if(count>captured.size-n||(!phone&&count==0))return fail(Reason.READ_SHORT,count)
+                n+=count
+                if(phone)break // only one nonblocking read per demand
+            }
+            if(!live())return silence()
+            denied()?.let{return fail(it)}
+            val after=r.routedDevice?:return fail(Reason.INPUT_MISSING_POST)
+            if(!same(after))return fail(Reason.INPUT_DIFFERENT_POST)
+            if(!connected())return fail(Reason.INPUT_MISSING_POST)
+            // Nonblocking AudioRecord can legally return zero or a fragment during startup.
+            if(n<captured.size){
+                if(++incomplete>=MAX_INCOMPLETE_POLLS)return fail(Reason.READ_SHORT,n)
+                filled=n
+                return silence()
+            }
+            filled=0;incomplete=0
+        }catch(_:SecurityException){return fail(Reason.PERMISSION)}
+        catch(_:Exception){return fail(Reason.INPUT_CHECK)}
+        synchronized(gate){
+            if(!live())return silence()
+            denied()?.let{return fail(it)}
+            buffer.clear();buffer.put(frame);buffer.rewind()
+            var energy=0L;for(i in 0 until frame.size-1 step 2)energy+=kotlin.math.abs(((frame[i].toInt()and 255)or(frame[i+1].toInt()shl 8)).toShort().toInt())
+            val now=android.os.SystemClock.elapsedRealtime()
+            if(energy/(frame.size/2)>=120&&now-lastActivity>=250){lastActivity=now;activity()}
         }
         return System.nanoTime()
     }
     override fun mute(muted:Boolean){
         val request=synchronized(gate){if(this.muted==muted)return;this.muted=muted;version++;++preparingToken}
-        if(muted)stop()else if(!closed)preparing=app.mainScope.launch{try{prepare()}catch(c:CancellationException){throw c}catch(_:Exception){if(request==preparingToken&&!closed&&!this@LiveCaptureInput.muted)lost()}}
+        if(muted)stop()else if(!closed&&!demandDriven)preparing=app.mainScope.launch{try{prepare()}catch(c:CancellationException){throw c}catch(_:Exception){if(request==preparingToken&&!closed&&!this@LiveCaptureInput.muted)lost()}}
     }
     private fun releaseNative(r:AudioRecord){
         runCatching{if(r.recordingState==AudioRecord.RECORDSTATE_RECORDING)r.stop()}
-        if(runCatching{r.release()}.isFailure)synchronized(gate){clean=false;unreleased=r}
+        if(runCatching{r.release()}.isFailure)synchronized(gate){phoneFailure?.report(Reason.INPUT_RELEASE);clean=false;unreleased=r}
     }
     private fun stop(expected:Long?=null){
         val r=synchronized(gate){if(expected!=null&&version!=expected)return;version++;verified=false;record.also{record=null}}
@@ -154,6 +255,7 @@ internal class LiveCaptureInput(private val app:PhoneApp,private val admitted:Li
         chosen=null;oldMode?.let{runCatching{if(clean&&audio.mode==AudioManager.MODE_IN_COMMUNICATION)audio.mode=it}};oldMode=null
     }
     companion object {
+        private const val MAX_INCOMPLETE_POLLS=60 // 600 ms at the pinned 10 ms cadence
         fun headset(app:PhoneApp):AudioEndpoint? {
             val output=app.headset.output()?:return null
             val audio=app.getSystemService(AudioManager::class.java)

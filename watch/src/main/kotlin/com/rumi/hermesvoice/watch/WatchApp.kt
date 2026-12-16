@@ -45,6 +45,7 @@ import com.rumi.hermesvoice.core.watchlink.PlayProgress
 import com.rumi.hermesvoice.core.watchlink.PlayRequest
 import com.rumi.hermesvoice.core.watchlink.PlayedAck
 import com.rumi.hermesvoice.core.watchlink.PrivateAudioReceipt
+import com.rumi.hermesvoice.core.live.FixedReader
 import com.rumi.hermesvoice.core.watchlink.ReaderAccepted
 import com.rumi.hermesvoice.core.watchlink.ReaderKind
 import com.rumi.hermesvoice.core.watchlink.ReaderMessageRow
@@ -140,6 +141,26 @@ class WatchApp : Application() {
 
     /** Clears this watch's saved and in-memory diagnostics only; no conversation, setting, media or Phone data. False if the file could not be removed. */
     suspend fun clearLocalLog(): Boolean = withContext(Dispatchers.IO) { diagJournal.clearNow() }
+
+    /**
+     * R99/R111 (Owner94/95, Watch104) "Delete saved chats" on this Watch: every ordinary chat message this Watch stored leaves its disk (the
+     * recent pages and the durable reader store, of every Phone and account) and the reader's memory of conversation histories. Live
+     * sessions, transcripts, context and restoration, the conversation list, settings and the Phone's and server's chats are untouched;
+     * nothing is sent to the Phone and no recording, provider or media starts. A read asked for before this cannot store its page; reads
+     * after it store again. False when the disk refused (nothing is then claimed deleted).
+     *
+     * R124 (R121 F06/F17): a history read asked for before this is not shown after it either ([onReaderResponse]), and the Live transcript
+     * this Watch keeps ([liveMirror]) stays.
+     */
+    suspend fun deleteStoredChats(): Boolean {
+        val deleted = recentBodies.clearAll()
+        if (deleted) {
+            olderOnDisk.clear()
+            _storageFailed.value = false
+            _reader.update { state -> state.copy(histories = state.histories.map { it.copy(messages = emptyList(), nextOlderOffset = 0, hasOlder = false) }) }
+        }
+        return deleted
+    }
     private val _talk = MutableStateFlow(WatchTalkState())
     val talk: StateFlow<WatchTalkState> = _talk
     private val _settings = MutableStateFlow(WatchSettings())
@@ -152,6 +173,9 @@ class WatchApp : Application() {
 
     /** The Phone node each pending reader request went to; a response from any other node is ignored. */
     private val readerTargets = ConcurrentHashMap<String, String>()
+
+    /** R111: the stored-chat delete fence each history read was asked under: its page is not stored when a delete came since. */
+    private val readerStoreEpochs = ConcurrentHashMap<String, Long>()
 
     /** How long one request ([dispatch]) waits for its answer: the first window, or the accepted one once [node] itself accepted it inside it. */
     private class ReaderWindow(val request: ReaderRequest, val startedAt: Long) {
@@ -180,15 +204,39 @@ class WatchApp : Application() {
         })
     }
     private val READER_TITLES_KEY = "reader_session_titles_v1"
+    /** R99 (Owner94): every message this Watch showed, under the Phone and its stable account (see [WatchMessageArchive]). */
+    private val messageArchive by lazy { WatchMessageArchive(java.io.File(noBackupFilesDir, "messages_v1")) }
     private val recentBodies by lazy {
         com.rumi.hermesvoice.core.sessions.RecentBodies(localStore, "reader_bodies_v1", {
             val phone = readerTitlePhone
             val account = readerBodyScope
             if (phone == null || account == null) null else "$phone|$account"
-        }, scope) {
-            _reader.update { it.copy(sessions = it.sessions.copy(notice = "Recent messages not saved for next start")) }
+        }, scope, messageArchive, {
+            val phone = readerTitlePhone
+            val account = readerTitleScope
+            if (phone == null || account == null) null else "$phone|$account"
+        }) {
+            // R124 (R121 F03): the Watch's auxiliary status says a refused write ([storageFailed]); nothing is hidden or resent.
+            _storageFailed.value = true
+            _reader.update { it.copy(sessions = it.sessions.copy(notice = SAVE_FAILURE)) }
         }
     }
+
+    private val _storageFailed = MutableStateFlow(false)
+
+    /** R124 (R121 F03): this Watch's disk refused to keep something it showed: said on the Storage entry's status line ([SAVE_FAILURE]) until
+     *  a delete of the saved chats succeeds. */
+    val storageFailed: StateFlow<Boolean> = _storageFailed
+
+    /** R124 (R121 F17): the Live transcript this Watch showed, per Phone and stable account, apart from [messageArchive] (see [WatchLiveMirror]). */
+    private val liveMirror by lazy { WatchLiveMirror(java.io.File(noBackupFilesDir, "live_mirror_v1")) }
+    private val liveMirrorWrites = Mutex()
+
+    /**
+     * R124 (R121 F10): conversations whose shown history is one run down to what this Watch stored (restored from its own disk, and every
+     * newest page since met it): their older rows come from this Watch's disk before the Phone is asked, also without the Phone.
+     */
+    private val olderOnDisk = java.util.Collections.newSetFromMap(ConcurrentHashMap<String, Boolean>())
 
     /** Only last-known display metadata; no prompts, aliases, previews, history or auth material. */
     private fun hydrateReaderTitles() {
@@ -219,6 +267,7 @@ class WatchApp : Application() {
         bodyGeneration.incrementAndGet()
         receivedFinals.invalidate()
         recentBodies.invalidate()
+        olderOnDisk.clear()
         readerTitlePhone = phone
         readerTitleScope = scope
         readerBodyScope = scope
@@ -337,7 +386,21 @@ class WatchApp : Application() {
                 WatchLinkPaths.CAPABILITY_PHONE,
             )
         }.onFailure { Log.w(TAG, "capability listener unavailable: ${it.javaClass.simpleName}") }
+        // Live ON is this process's normal condition: a process Android created asks for its resident, with no microphone type while hidden and no media. A refusal is said.
+        if (_settings.value.watchLiveEnabled) live.syncResident()
     }
+
+    /** The Phone's retained word on its account for Live. Saved, so a new process knows it; an older item changes nothing. */
+    fun applyLiveAccount(json: String) {
+        val item = com.rumi.hermesvoice.core.watchlink.LiveAccountItem.parse(json) ?: return
+        val saved = localStore.getString(LIVE_ACCOUNT_KEY)?.let { com.rumi.hermesvoice.core.watchlink.LiveAccountItem.parse(it) }
+        if (saved != null && item.seq <= saved.seq) return
+        localStore.putString(LIVE_ACCOUNT_KEY, json)
+        live.accountChanged()
+    }
+    /** Until the Phone says otherwise: its account is what decides, and only its own word takes the resident down. */
+    internal val phoneSignedIn: Boolean
+        get() = localStore.getString(LIVE_ACCOUNT_KEY)?.let { com.rumi.hermesvoice.core.watchlink.LiveAccountItem.parse(it) }?.signedIn ?: true
 
     /**
      * Offers a Phone-owned settings snapshot to the replica: an invalid one (bad type, NaN, out of
@@ -348,7 +411,10 @@ class WatchApp : Application() {
         val current = replica.current
         if (result == ReplicaUpdate.APPLIED) {
             getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putString(KEY_SETTINGS, current.toJson()).apply()
+            val liveRevoked = _settings.value.watchLiveEnabled && !current.watchLiveEnabled
             _settings.value = current
+            Log.i(TAG, "voice settings applied revision=${current.revision} wake_location=${current.wakeLocation} watch_live=${current.watchLiveEnabled}")
+            if (liveRevoked && ::voice.isInitialized) voice.onLiveModeRevoked()
             live.settingsChanged()
             // The Phone's headset is the only output now: what plays here stops (the Phone is told it was not played).
             if (current.privateAudio) stopPlayback(PRIVATE_HEADSET)
@@ -459,6 +525,13 @@ class WatchApp : Application() {
     private suspend fun <T> readerCall(leftMs: Long, call: suspend () -> T): Result<T>? =
         if (leftMs <= 0) null else withTimeoutOrNull(leftMs) { dataLayerCall(call) }
 
+    private data class VoiceSelection(val target: String?, val revision: Long, val account: String?, val phone: String?)
+    private val voiceSelections = LinkedHashMap<String, VoiceSelection>()
+    private var voiceSelectionRevision = 0L
+    private val VOICE_SELECTION_CHANGED = "Not sent: the Watch conversation selection or sign-in changed. Try again"
+
+    private fun voiceSelection() = VoiceSelection(_reader.value.selectedSessionId, voiceSelectionRevision, readerBodyScope, readerTitlePhone)
+
     fun newTurn(trigger: TurnTrigger): String? {
         val turnId = UUID.randomUUID().toString()
         val started = runCatching { _talk.update { it.startRecording(turnId, trigger) } }.map { turnId }.getOrNull()
@@ -470,6 +543,8 @@ class WatchApp : Application() {
             ?.also {
                 diag.record(DiagCode.WATCH_RECORDING, DiagOrigin.WATCH, it, n = _talk.value.waitingCount)
                 unstoppedLocalTurns += it
+                voiceSelections[it] = voiceSelection()
+                while (voiceSelections.size > WatchTalkState.MAX_EARLIER + 2) voiceSelections.remove(voiceSelections.keys.first())
                 navigationGuard.onTurnStarted(it)
                 // A later reply playing now stops ("busy", not played): the Phone plays it again after the recording.
                 LaterPlaybackGuard.onRecordingStarted(playing)?.let { busy -> finishPlayback(ok = false, error = busy) }
@@ -485,7 +560,10 @@ class WatchApp : Application() {
     private fun recordingNow(): Boolean = _talk.value.phase == WatchPhase.RECORDING || _talk.value.phase == WatchPhase.SENDING ||
         (::voice.isInitialized && (voice.capturing || voice.wakeEpisodePending))
 
-    fun discard(reason: String) = _talk.update { it.recordingDiscarded(reason) }
+    fun discard(reason: String) {
+        _talk.value.turnId?.let(voiceSelections::remove)
+        _talk.update { it.recordingDiscarded(reason) }
+    }
 
     /** Updates the prompt of the capture in progress. */
     fun cue(line: String) = _talk.update { it.recordingCue(line) }
@@ -495,21 +573,31 @@ class WatchApp : Application() {
         val claimId = wakeClaimId?.takeIf { trigger == TurnTrigger.WAKE_PHRASE }
         // Recording ended, but the claim is this Watch's until the Phone has answered the turn.
         claimId?.let { keepClaimInTransit(it, turnId, wav.size) }
-        send(turnId, WatchTurnUpload(turnId, trigger, WatchTurnUpload.MIME_WAV, wav, claimId, target = selectedTarget(),
-            selectionGeneration = navigationGuard.generationFor(turnId)))
+        send(turnId, WatchTurnUpload(turnId, trigger, WatchTurnUpload.MIME_WAV, wav, claimId, target = voiceSelections[turnId]?.target,
+            selectionGeneration = navigationGuard.generationFor(turnId), captureAccount = voiceSelections[turnId]?.account))
     }
 
-    /**
-     * The conversation selected on this Watch, sent with every turn: the Phone uses it only while
-     * its voice routing is off (and only if it is still one of its active conversations).
-     */
-    private fun selectedTarget(): String? = _reader.value.selectedSessionId
+    /** Confirms an in-flight selected turn only to the Phone and account it was captured for. */
+    internal fun confirmVoiceSelection(node: String, bytes: ByteArray) {
+        val query = runCatching { JSONObject(bytes.decodeToString()) }.getOrNull() ?: return
+        val turnId = query.optString("turn")
+        val captured = voiceSelections[turnId] ?: return
+        if (captured.target == null || captured != voiceSelection() || captured.phone != node ||
+            captured.account != query.optString("account") || captured.target != query.optString("target")) return
+        val nonce = query.optString("nonce")
+        if (nonce.length != 36) return
+        scope.launch {
+            runCatching {
+                Wearable.getMessageClient(this@WatchApp).sendMessage(node, WatchLinkPaths.VOICE_SELECTION_CONFIRMED, nonce.encodeToByteArray()).await()
+            }
+        }
+    }
 
     /** Sends a wake-phrase request the recognizer already heard (no second utterance was recorded). */
     fun uploadRecognized(turnId: String, request: String, wakeClaimId: String? = null) {
         wakeClaimId?.let { keepClaimInTransit(it, turnId, request.length) }
-        send(turnId, WatchTurnUpload.recognized(turnId, request, wakeClaimId, target = selectedTarget(),
-            selectionGeneration = navigationGuard.generationFor(turnId)))
+        send(turnId, WatchTurnUpload.recognized(turnId, request, wakeClaimId, target = voiceSelections[turnId]?.target,
+            selectionGeneration = navigationGuard.generationFor(turnId), captureAccount = voiceSelections[turnId]?.account))
     }
 
     // ── wake arbitration ("Both") ────────────────────────────────────────────────────────────
@@ -627,6 +715,7 @@ class WatchApp : Application() {
         unstoppedLocalTurns.clear()
         unstoppedResponseTurns.clear()
         navigationGuard.onStopped()
+        voiceSelections.clear()
         transit.cancel()
         transitJob?.cancel()
         transitJob = null
@@ -683,6 +772,13 @@ class WatchApp : Application() {
                     delay(qaUploadDelayMs)
                 }
                 val phone = phoneNode() ?: throw PhoneUnreachableException()
+                val captured = voiceSelections[turnId] ?: error(VOICE_SELECTION_CHANGED)
+                val current = voiceSelection()
+                if ((captured.account != null && captured.account != current.account) ||
+                    (captured.phone != null && captured.phone != phone) ||
+                    (captured.target != null && (captured != current || captured.account == null || captured.phone == null))) {
+                    error(VOICE_SELECTION_CHANGED)
+                }
                 navigationGuard.onUploadNode(turnId, phone)
                 val channels = Wearable.getChannelClient(this@WatchApp)
                 val channel = channels.openChannel(phone, WatchLinkPaths.turnPath(turnId)).await()
@@ -698,7 +794,9 @@ class WatchApp : Application() {
             } else {
                 Log.w(TAG, "upload failed: ${stopped ?: transfer?.cause?.wire}")
                 transit.onTransferFailed(turnId)
-                _talk.update { if (it.turnId == turnId) it.sendFailed(stopped ?: transfer?.status ?: "Couldn't send to the phone") else it }
+                voiceSelections.remove(turnId)
+                val line = if (failure.message == VOICE_SELECTION_CHANGED) VOICE_SELECTION_CHANGED else transfer?.status
+                _talk.update { if (it.turnId == turnId) it.sendFailed(stopped ?: line ?: "Couldn't send to the phone") else it }
             }
             uploads.remove(turnId)
             if (uploads.isEmpty()) holds.release(HoldReason.TRANSFER)
@@ -754,6 +852,7 @@ class WatchApp : Application() {
         // A finished Watch turn may have added messages to the conversation being read, or created
         // a new conversation: re-read both through the Phone.
         if (message.terminal && ownTurn) {
+            voiceSelections.remove(message.turnId)
             refreshSelected()
             loadSessions()
         }
@@ -808,10 +907,6 @@ class WatchApp : Application() {
         dispatch(ReaderRequest(reqId, ReaderKind.SESSIONS, progress = true))
     }
 
-    /**
-     * Shows [sessionId] in chat. With the Phone's routing on, voice turns still go through the
-     * router; with it off, they go to the conversation selected here ([selectedTarget]).
-     */
     /** Handled arrival alerts of this Watch (bounded, durable, device-local): one alert per identity, even across a restart. */
     private val replyLedger by lazy { ReplyAlertLedger(localStore) }
     private val replyNotifier by lazy { WatchReplyAlertNotifier(this) }
@@ -859,8 +954,173 @@ class WatchApp : Application() {
     }
 
     private fun updateReader(change: (WatchReaderState) -> WatchReaderState) {
+        val before = _reader.value.selectedSessionId
         _reader.update(change)
+        if (before != _reader.value.selectedSessionId) voiceSelectionRevision++
         syncPresence()
+        syncFixedPoll()
+    }
+
+    // ── the fixed readers (the Phone's records, mirrored in memory only) ─────────────────────
+
+    @Volatile private var inForeground = false
+    internal val isInForeground: Boolean get() = inForeground
+    private var fixedPoll: Job? = null
+
+    /** The Live record grows while it is being read: one bounded re-read at a time, only while it is on screen with the app in front. A reader never touches a call. */
+    private fun syncFixedPoll() {
+        val wanted = inForeground && _reader.value.fixed?.kind == FixedReader.LIVE
+        if (!wanted) { fixedPoll?.cancel(); fixedPoll = null; return }
+        if (fixedPoll?.isActive == true) return
+        fixedPoll = scope.launch {
+            while (true) {
+                delay(FIXED_POLL_MS)
+                refreshFixed()
+            }
+        }
+    }
+
+    /** Reading a fixed entry is not navigation of the work: no selection moves and an active Watch Live goes on. A routed move still pending yields to it, as to any user choice. */
+    fun openFixedReader(kind: FixedReader) {
+        navigationGuard.onUserNavigation()
+        val reqId = newRequestId()
+        liveMirrorShown = false
+        updateReader { it.openFixed(kind, reqId) }
+        // R124 (R121 F17): without the Phone, what this Watch kept of the Live transcript is shown instead.
+        if (kind == FixedReader.LIVE) restoreLiveMirror(reqId)
+        dispatch(ReaderRequest(reqId, ReaderKind.of(kind)))
+    }
+
+    fun closeFixedReader() {
+        updateReader { it.closeFixed() }
+        loadSessions()
+    }
+
+    fun refreshFixed() {
+        val reqId = newRequestId()
+        var request: ReaderRequest? = null
+        updateReader { state ->
+            val next = state.refreshFixed(reqId)
+            request = next?.fixed?.let { ReaderRequest(reqId, ReaderKind.of(it.kind)) }
+            next ?: state
+        }
+        request?.let(::dispatch)
+    }
+
+    fun loadFixedOlder() {
+        // C136 (audit129 A05): the Live reader shows what this Watch kept (its Phone could not be reached): older pages come from its own disk.
+        if (liveMirrorShown && _reader.value.fixed?.kind == FixedReader.LIVE) { loadLiveMirrorOlder(); return }
+        val reqId = newRequestId()
+        var request: ReaderRequest? = null
+        updateReader { state ->
+            val next = state.slidFixedOlder().requestFixedOlder(reqId)
+            request = next?.fixed?.let { ReaderRequest(reqId, ReaderKind.of(it.kind), offset = it.history.nextOlderOffset) }
+            next ?: state
+        }
+        request?.let(::dispatch)
+    }
+
+    /** The Phone and stable account whose Live transcript this Watch may show now; null when either is not known. */
+    private fun liveMirrorKey(): String? {
+        val phone = readerTitlePhone ?: return null
+        val account = readerTitleScope ?: return null
+        return "$phone|$account"
+    }
+
+    /**
+     * R124 (R121 F17): the Live transcript this Watch kept for the last Phone and account it knew, shown when this open's own read could not
+     * reach the Phone ([LoadStatus.OFFLINE]): a Phone that can be reached answers for its current account itself, so a transcript kept for
+     * another account is never shown while it is asked. Read off the main thread; nothing records, plays or starts Live.
+     */
+    private fun restoreLiveMirror(reqId: String) {
+        val key = liveMirrorKey() ?: return
+        val generation = bodyGeneration.get()
+        scope.launch {
+            val settled = _reader.first { state -> state.fixed?.takeIf { it.kind == FixedReader.LIVE }?.history?.pendingReqId != reqId }
+            val open = settled.fixed?.takeIf { it.kind == FixedReader.LIVE } ?: return@launch
+            if (open.history.status != LoadStatus.OFFLINE || open.history.messages.isNotEmpty()) return@launch
+            // C136 (audit129 A05): the newest rows the reader holds in memory, read from only the segments they are in; older ones page in
+            // from this Watch's disk ([loadLiveMirrorOlder]) as far back as it kept, with no 200-row bound on what can be reached.
+            val saved = withContext(Dispatchers.IO) { liveMirrorWrites.withLock { liveMirror.page(key, 0, WatchReaderLimits.MAX_MESSAGES_PER_SESSION) } } ?: return@launch
+            if (saved.rows.isEmpty() || bodyGeneration.get() != generation || liveMirrorKey() != key) return@launch
+            var shown = false
+            updateReader { state ->
+                val now = state.fixed?.takeIf { it.kind == FixedReader.LIVE } ?: return@updateReader state
+                val history = now.history
+                if (history.messages.isNotEmpty() || history.status != LoadStatus.OFFLINE) return@updateReader state
+                shown = true
+                state.copy(fixed = now.copy(history = history.copy(messages = saved.rows, nextOlderOffset = saved.rows.size, hasOlder = saved.hasOlder)))
+            }
+            if (shown) liveMirrorShown = true
+            Log.i(TAG, "live transcript restored on this watch rows=${saved.rows.size}")
+        }
+    }
+
+    /** C136 (A05): the open Live reader shows rows this Watch kept ([restoreLiveMirror]) because its Phone could not be reached. */
+    @Volatile private var liveMirrorShown = false
+
+    /**
+     * C136 (audit129 A05): the next older page of the Live transcript from this Watch's own disk, while the reader shows what it kept: the same
+     * pending-request steps as a Phone read (one at a time, the in-memory window bounded), read off the main thread from only the segments of
+     * that page. Nothing is asked of the Phone, recorded, played or started; another account's record is never read (its key is the Phone and
+     * account this Watch last knew).
+     */
+    private fun loadLiveMirrorOlder() {
+        val key = liveMirrorKey() ?: return
+        val generation = bodyGeneration.get()
+        val reqId = newRequestId()
+        var offset = -1
+        updateReader { state ->
+            val next = state.slidFixedOlder().requestFixedOlder(reqId)
+            offset = next?.fixed?.history?.nextOlderOffset ?: -1
+            next ?: state
+        }
+        if (offset < 0) return
+        scope.launch {
+            val saved = withContext(Dispatchers.IO) { liveMirrorWrites.withLock { liveMirror.page(key, offset, WatchReaderLimits.MAX_PAGE_MESSAGES) } }
+            if (saved == null || bodyGeneration.get() != generation || liveMirrorKey() != key || !liveMirrorShown) {
+                updateReader { it.onSendFailed(reqId) }
+                return@launch
+            }
+            val page = ReaderResponse(reqId, ReaderKind.LIVE, true, scope = key.substringAfter('|'), messages = saved.rows, offset = offset,
+                nextOffset = offset + saved.rows.size, hasOlder = saved.hasOlder && saved.rows.isNotEmpty())
+            updateReader { state ->
+                val merged = state.onResponse(page)
+                // Still this Watch's own copy: the reader keeps saying its Phone could not be reached.
+                merged.fixed?.takeIf { it.kind == FixedReader.LIVE && it.history.pendingReqId == null && state.fixed?.history?.pendingReqId == reqId }
+                    ?.let { merged.copy(fixed = it.copy(history = it.history.copy(status = LoadStatus.OFFLINE, error = ReaderError.OFFLINE))) } ?: merged
+            }
+        }
+    }
+
+    /** R124 (R121 F17): a Live page the Phone answered for this Watch's current account is kept on this Watch's own disk, off the main thread. */
+    private fun keepLiveMirror(node: String, response: ReaderResponse, older: Boolean) {
+        val account = response.scope ?: return
+        if (readerTitlePhone != node || readerTitleScope != account) return
+        val key = "$node|$account"
+        val generation = bodyGeneration.get()
+        val page = response.messages.toList()
+        val hidden = response.hidden.mapTo(HashSet()) { it.rowId }
+        val hasOlder = response.hasOlder
+        scope.launch(Dispatchers.IO) {
+            val saved = liveMirrorWrites.withLock {
+                if (bodyGeneration.get() != generation) return@withLock true
+                liveMirror.put(key, page, hidden, older, hasOlder)
+            }
+            if (!saved) {
+                Log.w(TAG, "storage notice kind=live_mirror")
+                _storageFailed.value = true
+                _reader.update { it.copy(sessions = it.sessions.copy(notice = SAVE_FAILURE)) }
+            }
+        }
+    }
+
+    /** R124 (R121 F10): the open fixed record with room for one more older page: at the in-memory bound its newest rows leave memory. */
+    private fun WatchReaderState.slidFixedOlder(): WatchReaderState {
+        val open = fixed ?: return this
+        if (!open.history.olderBlocked || open.history.pendingReqId != null) return this
+        val kept = open.history.messages.take(WatchReaderLimits.MAX_MESSAGES_PER_SESSION - WatchReaderLimits.MAX_PAGE_MESSAGES)
+        return copy(fixed = open.copy(history = open.history.copy(messages = kept)))
     }
 
     private fun syncPresence() {
@@ -869,9 +1129,11 @@ class WatchApp : Application() {
     }
 
     fun onForeground(foreground: Boolean) {
+        inForeground = foreground
+        syncFixedPoll()
         syncPresence()
         presence.setForeground(foreground)
-        if (foreground) receivedFinals.recover()
+        if (foreground) { receivedFinals.recover(); live.syncResident() }
     }
 
     fun contentDisplayed(id: String, messages: List<ReaderMessageRow>) = receivedFinals.displayed(id, messages)
@@ -922,13 +1184,18 @@ class WatchApp : Application() {
         if (alreadyVisible) dismissAfterVisibleRead(sessionId, fresh = false)
     }
 
+    private fun com.rumi.hermesvoice.core.net.HistoryMessage.toReaderRow() =
+        ReaderMessageRow(rowId, role, text, truncated, messageUid, timestamp, received = received)
+
     private fun openConversation(sessionId: String) {
         if (_reader.value.historyFor(sessionId) == null) recentBodies.load(sessionId)?.let { saved ->
             updateReader { state -> state.copy(histories = (state.histories +
                 com.rumi.hermesvoice.core.watchlink.ReaderHistory(sessionId,
-                    saved.page.messages.map { ReaderMessageRow(it.rowId, it.role, it.text, it.truncated, it.messageUid, it.timestamp, received = it.received) },
+                    saved.page.messages.map { it.toReaderRow() },
                     nextOlderOffset = saved.page.returned, hasOlder = saved.hasOlder))
                 .takeLast(WatchReaderLimits.MAX_CACHED_SESSIONS)) }
+            // R124 (R121 F10): what this Watch stored is one run: its older rows come from this Watch's own disk first.
+            olderOnDisk += sessionId
         }
         val reqId = newRequestId()
         updateReader { it.select(sessionId, reqId) }
@@ -964,16 +1231,56 @@ class WatchApp : Application() {
         request?.let(::dispatch)
     }
 
+    /**
+     * The next older rows of the selected conversation. R124 (R121 F10): with no bound on how far back: at the in-memory bound the newest
+     * rows held leave memory (they stay on this Watch's disk and come back with the newest page), so the walk goes on. A conversation whose
+     * shown history came from this Watch's own disk ([olderOnDisk]) takes its older rows from that disk first, off the main thread and also
+     * without the Phone; only past what it kept is the Phone asked, with the same request.
+     */
     fun loadOlder() {
         val reqId = newRequestId()
-        var request: ReaderRequest? = null
+        var asked: com.rumi.hermesvoice.core.watchlink.ReaderHistory? = null
         updateReader { state ->
-            val next = state.requestOlder(reqId)
-            val history = next?.selectedHistory
-            request = history?.let { ReaderRequest(reqId, ReaderKind.HISTORY, it.sessionId, offset = it.nextOlderOffset) }
+            val next = state.slidOlder().requestOlder(reqId)
+            asked = next?.selectedHistory
             next ?: state
         }
-        request?.let(::dispatch)
+        val history = asked ?: return
+        val floor = history.messages.minOfOrNull { it.rowId }
+        if (history.sessionId !in olderOnDisk || floor == null) {
+            dispatch(ReaderRequest(reqId, ReaderKind.HISTORY, history.sessionId, offset = history.nextOlderOffset))
+            return
+        }
+        scope.launch {
+            val saved = try { recentBodies.older(history.sessionId, floor, WatchReaderLimits.MAX_PAGE_MESSAGES) }
+                catch (cancelled: CancellationException) { throw cancelled }
+                catch (_: Exception) { null }
+            val pending = _reader.value.pendingHistoryRequest(reqId)?.takeIf { it.sessionId == _reader.value.selectedSessionId } ?: return@launch
+            val rows = saved?.page?.messages.orEmpty().filter { it.rowId < floor }.map { it.toReaderRow() }
+            if (saved == null || rows.isEmpty()) {
+                dispatch(ReaderRequest(reqId, ReaderKind.HISTORY, pending.sessionId, offset = pending.nextOlderOffset))
+                return@launch
+            }
+            updateReader { state ->
+                val current = state.pendingHistoryRequest(reqId) ?: return@updateReader state
+                val known = current.messages.mapTo(HashSet()) { it.rowId }
+                val merged = (rows.filter { it.rowId !in known } + current.messages).sortedBy { it.rowId }
+                state.copy(histories = state.histories.map {
+                    if (it.pendingReqId != reqId) it
+                    else current.copy(messages = merged, status = LoadStatus.READY, error = null, pendingReqId = null, loadingOlder = false,
+                        hasOlder = saved.hasOlder, nextOlderOffset = maxOf(current.nextOlderOffset, saved.page.returned))
+                })
+            }
+            Log.i(TAG, "reader older rows from this watch's disk rows=${rows.size}")
+        }
+    }
+
+    /** R124 (R121 F10): the selected history with room for one more older page: at the in-memory bound its newest rows leave memory. */
+    private fun WatchReaderState.slidOlder(): WatchReaderState {
+        val history = selectedHistory ?: return this
+        if (!history.olderBlocked || history.pendingReqId != null) return this
+        val kept = history.messages.take(WatchReaderLimits.MAX_MESSAGES_PER_SESSION - WatchReaderLimits.MAX_PAGE_MESSAGES)
+        return copy(histories = histories.map { if (it.sessionId == history.sessionId) it.copy(messages = kept) else it })
     }
 
     /**
@@ -982,6 +1289,7 @@ class WatchApp : Application() {
      * real switch is reader navigation and, like selecting a conversation, ends the Watch Live locally first (accepted Hermes work goes on).
      */
     fun toggleReaderSurface() {
+        if (_reader.value.surface == ReaderSurface.FIXED) return closeFixedReader()
         // Only the browser and a selected conversation's history exist: with nothing selected the browser stays.
         if (_reader.value.surface == ReaderSurface.SESSIONS && _reader.value.selectedHistory == null) return
         live.navigationChanged()
@@ -1013,8 +1321,13 @@ class WatchApp : Application() {
                 if (history.sessionId != response.sessionId || history.sessionId != pending.selectedSessionId) return
                 if (response.ok && response.offset != (if (history.loadingOlder) history.nextOlderOffset else 0)) return
             }
+            ReaderKind.ROUTING, ReaderKind.LIVE -> {
+                val open = pending.fixed?.takeIf { it.history.pendingReqId == response.reqId && ReaderKind.of(it.kind) == response.kind } ?: return
+                if (response.ok && (response.scope == null || response.offset != (if (open.history.loadingOlder) open.history.nextOlderOffset else 0))) return
+            }
         }
         readerTargets.remove(response.reqId, sourceNodeId)
+        val storeSince = if (response.kind == ReaderKind.HISTORY) readerStoreEpochs.remove(response.reqId) else null
         val bodyNamespace=response.bodyScope?:response.scope
         val changedScope = (response.scope != null && readerTitleScope != null && response.scope != readerTitleScope) ||
             (bodyNamespace!=null && readerBodyScope!=null && bodyNamespace!=readerBodyScope)
@@ -1022,7 +1335,7 @@ class WatchApp : Application() {
         if (changedScope || signedOut) {
             invalidateReaderTitles(sourceNodeId, response.scope)
             readerBodyScope=if(signedOut) null else bodyNamespace
-            if (response.kind == ReaderKind.HISTORY) {
+            if (response.kind != ReaderKind.SESSIONS) {
                 if (signedOut) updateReader { it.copy(sessions = ReaderSessionsState(status = LoadStatus.ERROR, error = response.error)) }
                 else loadSessions()
                 return
@@ -1035,6 +1348,16 @@ class WatchApp : Application() {
             // A legacy peer can display its current result, but cannot authenticate a durable account namespace.
             invalidateReaderTitles(sourceNodeId, clearState = false)
         }
+        // R124 (R121 F06): a history read asked for before "Delete saved chats" shows and stores nothing after it. A conversation on screen is
+        // read again at once; elsewhere its next opening reads again.
+        if (response.kind == ReaderKind.HISTORY && storeSince != null && storeSince != recentBodies.storeEpoch()) {
+            updateReader { state -> state.copy(histories = state.histories.map {
+                if (it.pendingReqId == response.reqId) it.copy(status = LoadStatus.IDLE, error = null, pendingReqId = null, loadingOlder = false) else it }) }
+            Log.i(TAG, "reader history req=${response.reqId.take(12)} not shown: asked for before the saved chats were deleted")
+            if (_reader.value.surface == ReaderSurface.CHAT && _reader.value.selectedSessionId == response.sessionId) refreshSelected()
+            return
+        }
+        val asked = if (response.kind == ReaderKind.HISTORY) pending.pendingHistoryRequest(response.reqId) else null
         updateReader { it.onResponse(response) }
         if (response.kind == ReaderKind.SESSIONS && response.ok) {
             response.removedSessionIds.forEach { recentBodies.evict(it) }
@@ -1043,14 +1366,28 @@ class WatchApp : Application() {
             receivedFinals.eligible(response.sessions.map { it.id }.toSet())
         }
         if (response.ok && response.scope != null) receivedFinals.receive(sourceNodeId, bodyNamespace, response.finals)
-        if (response.kind == ReaderKind.HISTORY && response.ok && response.scope != null &&
-            pending.pendingHistoryRequest(response.reqId)?.loadingOlder == false) {
+        if (asked != null && response.ok && !asked.loadingOlder) {
+            // R124 (R121 F10): a newest page that does not meet the rows shown leaves rows above the stored ones unread: older rows of this
+            // conversation then come from the Phone, which reads that gap first.
+            val shown = asked.messages.mapTo(HashSet()) { it.rowId }
+            if (response.messages.none { it.rowId in shown }) olderOnDisk -= asked.sessionId
+        }
+        if (response.kind == ReaderKind.HISTORY && response.ok && response.scope != null && asked != null) {
             val epoch = bodyGeneration.get()
-            recentBodies.remember(com.rumi.hermesvoice.core.net.HistoryPage(response.sessionId!!,
+            // R124 (R121 F10/F11): older pages are kept too, and the rows the Phone names hidden leave this Watch's disk by their identity.
+            val page = com.rumi.hermesvoice.core.net.HistoryPage(response.sessionId!!,
                 response.messages.map { com.rumi.hermesvoice.core.net.HistoryMessage(it.rowId, it.role, it.text, it.timestamp, it.truncated, it.messageUid, finishReason = if(it.received) null else "nonfinal") },
-                response.nextOffset), response.hasOlder) {
+                response.nextOffset, suppressed = response.hidden)
+            val current = {
                 bodyGeneration.get() == epoch && readerTitlePhone == sourceNodeId && readerTitleScope == response.scope && readerBodyScope==bodyNamespace
             }
+            if (asked.loadingOlder) recentBodies.rememberOlder(page, response.hasOlder, storeSince, current)
+            else recentBodies.remember(page, response.hasOlder, storeSince, current)
+        }
+        if (response.kind == ReaderKind.LIVE && response.ok && response.scope != null) {
+            // C136 (A05): the Phone answers again: its pages, not this Watch's copy, are shown from here on.
+            liveMirrorShown = false
+            keepLiveMirror(sourceNodeId, response, older = pending.fixed?.history?.loadingOlder == true)
         }
         if (response.kind == ReaderKind.HISTORY && response.error == ReaderError.NOT_OWNED) {
             recentBodies.invalidate()
@@ -1100,6 +1437,7 @@ class WatchApp : Application() {
     private fun readerRequestPending(request: ReaderRequest): Boolean {
         val pending = _reader.value
         if (request.kind == ReaderKind.SESSIONS) return pending.sessions.pendingReqId == request.reqId
+        if (request.kind == ReaderKind.ROUTING || request.kind == ReaderKind.LIVE) return pending.fixed?.history?.pendingReqId == request.reqId
         val selected = pending.selectedSessionId ?: return false
         return pending.pendingHistoryRequest(request.reqId)?.sessionId == selected
     }
@@ -1117,6 +1455,7 @@ class WatchApp : Application() {
      * an unknown delivery and is never sent again.
      */
     private fun dispatch(request: ReaderRequest) {
+        if (request.kind == ReaderKind.HISTORY) readerStoreEpochs[request.reqId] = recentBodies.storeEpoch()
         scope.launch {
             val startedAt = SystemClock.elapsedRealtime()
             val elapsedMs = { SystemClock.elapsedRealtime() - startedAt }
@@ -1147,7 +1486,7 @@ class WatchApp : Application() {
                     val changedPhone = readerTitlePhone != null && readerTitlePhone != node
                     observeReaderPhone(node)
                     if (changedPhone) {
-                        if (request.kind == ReaderKind.HISTORY) { loadSessions(); return@launch }
+                        if (request.kind != ReaderKind.SESSIONS) { loadSessions(); return@launch }
                         updateReader { it.requestSessions(request.reqId) }
                     }
                     readerTargets[request.reqId] = node
@@ -1424,13 +1763,17 @@ class WatchApp : Application() {
         private const val TAG = "HermesVoiceWatch"
         private const val PREFS = "hermes_voice_watch"
         private const val KEY_SETTINGS = "settings_json"
+        private const val LIVE_ACCOUNT_KEY = "live_account_v1"
         /** The ACK error of a clip refused or stopped because the Phone's headset is the only output (never "played"). */
         const val PRIVATE_HEADSET = "private_headset"
+        /** R124 (R121 F03): the Watch's auxiliary status when its disk refused to keep what it showed. */
+        const val SAVE_FAILURE = "Couldn't save on this watch."
         private const val ACK_HOLD_MS = 10_000L
         private const val PROGRESS_INTERVAL_MS = 5_000L
         private const val PROGRESS_SEND_MS = 4_000L
         private const val READ_WAIT_SLACK_MS = 2_000L
         private const val DIAG_SEND_MS = 5_000L
+        private const val FIXED_POLL_MS = 2_000L
 
         fun from(context: Context): WatchApp = context.applicationContext as WatchApp
     }

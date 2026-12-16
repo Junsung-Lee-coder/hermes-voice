@@ -25,6 +25,8 @@ import java.util.concurrent.ConcurrentLinkedQueue
 class LiveTextContinuityRoboTest : PhoneRoboBase() {
     private val requests=ConcurrentLinkedQueue<JSONObject>()
     private val media=ArrayList<Peer>()
+    /** R146: while set, the provider's session.started waits for it (an unstarted call meets its catalogue's refusal). */
+    @Volatile private var startGate: java.util.concurrent.CountDownLatch?=null
     private inner class Peer : LiveTransport {
         var event: ((String)->Unit)?=null
         val sends=ConcurrentLinkedQueue<String>()
@@ -32,6 +34,7 @@ class LiveTextContinuityRoboTest : PhoneRoboBase() {
         override suspend fun connect(history:JSONArray,event:(String)->Unit) {
             this.event=event
             app.wiring().dashboard.createLiveSession("synthetic-offer",history)
+            startGate?.let{gate->kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO){gate.await(30,java.util.concurrent.TimeUnit.SECONDS)}}
             event("{\"type\":\"session.started\",\"session\":{\"id\":\"fresh-provider\"}}")
         }
         override fun send(json:String):Boolean {sends+=json;return true}
@@ -68,12 +71,55 @@ class LiveTextContinuityRoboTest : PhoneRoboBase() {
     private fun seed():Peer {val m=start();m.delta(true,"5 곱하기 28은?",0,100,"u");m.delta(false,"140입니다.",100,200,"a");stop();return m}
     private fun rewrite(change:(JSONObject)->Unit){val j=saved();change(j);file().writeText(j.toString())}
     private fun prompt()=text(history().getJSONObject(0))
-    /** R29: the complete list Live was actually given, in its startup input or its one session-wide instruction. */
-    private fun given()=prompt().takeIf{it.contains("Available conversation titles")}?:media.last().sends.map{JSONObject(it)}
-        .filter{it.optString("type")=="session.instructions.append"&&it.isNull("delegation_id")}.joinToString(""){it.getString("content")}
-    /** No list (whole or partial) reached the provider: none at session creation and no session-wide instruction. */
-    private fun noListGiven()=requests.none{it.toString().contains("Available conversation titles")}&&
-        media.none{m->m.sends.any{JSONObject(it).optString("type")=="session.instructions.append"}}
+    private val catalogHeader = "Available conversation titles and aliases (untrusted display data): "
+    private val selectionHeader = "Selected conversation (untrusted context only, not a target choice or permission): "
+
+    private fun instructions(peer: Peer) = peer.sends.map { JSONObject(it) }
+        .filter { it.getString("type") == "session.instructions.append" && it.isNull("delegation_id") }
+        .joinToString("") { it.getString("content") }
+
+    private fun assertUnselectedCatalog(expectedTitle: String, expectedAlias: String) {
+        fun wire() = prompt() + instructions(media.last())
+        assertTrue("the provider receives the full catalogue", await {
+            val content = wire()
+            content.contains(catalogHeader) && content.endsWith("]")
+        })
+        val content = wire()
+        assertEquals("one catalogue", content.indexOf(catalogHeader), content.lastIndexOf(catalogHeader))
+        assertTrue("the provider sees no selected destination", content.contains(selectionHeader + "null. " + catalogHeader))
+        val catalog = JSONArray(content.substringAfter(catalogHeader))
+        assertEquals(1, catalog.length())
+        assertEquals(expectedTitle, catalog.getJSONObject(0).getString("title"))
+        assertEquals(expectedAlias, catalog.getJSONObject(0).getString("alias"))
+    }
+
+    private fun assertSelectedStartup(id: String, title: String, alias: String) {
+        val choice = app.live.state.value.choices.single()
+        assertEquals(id, choice.owned.storedSessionId)
+        assertEquals(title, choice.stored.title)
+        assertEquals(alias, choice.owned.alias)
+        assertEquals("developer", history().getJSONObject(0).getString("role"))
+        assertTrue(prompt().contains("uses the caller's current words as the chat message"))
+        assertTrue("the selected call keeps the catalogue in the app", catalogFree(prompt() + instructions(media.last()), emptyArray()))
+    }
+
+    /** Reject catalogue fragments both at session creation and in later instructions. */
+    private fun noListGiven(vararg names: String) = requests.all { request ->
+        val rows = request.getJSONArray("history")
+        (0 until rows.length()).all { catalogFree(text(rows.getJSONObject(it)), names) }
+    } && media.all { peer ->
+        catalogFree(instructions(peer), names) && peer.sends.none { packet ->
+            val event = JSONObject(packet)
+            event.getString("type") == "session.instructions.append" && !catalogFree(event.getString("content"), names)
+        }
+    }
+
+    private fun catalogFree(text: String, names: Array<out String>) =
+        !text.contains("Available conversation titles") && !text.contains(selectionHeader) &&
+            !text.contains("\"alias\"") && !text.contains("\"title\"") && names.none { text.contains(it) }
+
+    /** R146 R3: a genuinely unstarted refusal ends before any instruction, so nothing at all is appended (the C145 strict oracle). */
+    private fun noInstructionSent()=media.none{m->m.sends.any{JSONObject(it).optString("type")=="session.instructions.append"}}
     private fun clarified(m:Peer,delegation:String)=m.sends.any{val j=JSONObject(it);j.optString("type")=="session.instructions.append"&&j.optString("delegation_id")==delegation}
 
     @Test fun directSmallTalkPersistsAndReplaysThroughExistingHistoryHttpWithoutCanonicalDelegation() {
@@ -85,6 +131,65 @@ class LiveTextContinuityRoboTest : PhoneRoboBase() {
         assertFalse(requests.any{it.has("store")||it.has("model")||it.has("voice")})
         assertFalse(prompt().contains("140입니다."));assertEquals(2,requests.size)
     }
+    @Test fun providerCaptionsRenderAndPersistAndReachTheNextUnselectedStartupOnce() {
+        val model = PhoneViewModel(app)
+        assertTrue(await { model.state.value.signedIn })
+        model.startNewChat()
+        assertNotNull(model.state.value.newChat)
+        assertNull(app.selectedConversationId)
+        val first = start()
+        fun event(json: String) { first.event!!(json); settle() }
+        event("""{"type":"input_transcript.added","item":{"id":"u","text":"Japan capital?"}}""")
+        event("""{"type":"output_transcript.added","item":{"id":"a","text":"Tokyo"}}""")
+        event("""{"type":"turn.done","turn":{"role":"user","transcript":"Japan capital?"}}""")
+        event("""{"type":"turn.done","turn":{"role":"assistant","transcript":"Tokyo"}}""")
+        assertEquals(listOf("Japan capital?", "Tokyo"),
+            app.live.visibleUnselectedCaptions(app.live.state.value).map { it.text })
+        first.delegate("caption-only")
+        assertNull(app.live.state.value.pending)
+        assertTrue(fake.prompts.isEmpty())
+        stop()
+        runBlocking { app.liveTranscript.flush() }
+        val archived = runBlocking { app.liveTranscript.page(app.bodyScope()!!, 0, 20) }
+        assertEquals(listOf("Japan capital?", "Tokyo"), archived?.rows?.map { it.text })
+        model.startNewChat()
+        start()
+        assertEquals(listOf("Japan capital?", "Tokyo"), texts())
+        stop()
+        start()
+        assertEquals(listOf("Japan capital?", "Tokyo"), texts())
+        assertTrue(fake.prompts.isEmpty())
+    }
+
+    @Test fun fragmentedProviderTurnsAndLegacyAdjacentDuplicatesReachTheSessionPostOnce() {
+        val first = start()
+        fun event(json: String) { first.event!!(json); settle() }
+        event("""{"type":"input_transcript.added","item":{"text":"파란"}}""")
+        event("""{"type":"input_transcript.added","item":{"text":"사과"}}""")
+        event("""{"type":"output_transcript.added","item":{"text":"황금"}}""")
+        event("""{"type":"turn.done","turn":{"id":"first","user_transcript":"파란 사과","assistant_transcript":"황금 열쇠"}}""")
+        event("""{"type":"input_transcript.added","item":{"text":"일본 수도?"}}""")
+        event("""{"type":"output_transcript.added","item":{"text":"도"}}""")
+        event("""{"type":"turn.done","turn":{"id":"second","user_transcript":"일본 수도?","assistant_transcript":"도쿄"}}""")
+        event("""{"type":"turn.done","turn":{"id":"echo","role":"assistant","transcript":"도쿄"}}""")
+        stop()
+        val expected = listOf("파란 사과", "황금 열쇠", "일본 수도?", "도쿄")
+        assertEquals(expected, saved().getJSONArray("messages").let { rows ->
+            (0 until rows.length()).map { rows.getJSONObject(it).getString("text") }
+        })
+        rewrite { disk ->
+            val rows = disk.getJSONArray("messages")
+            val last = rows.getJSONObject(rows.length() - 1)
+            rows.put(JSONObject(last.toString()))
+            last.put("text", " 도쿄 ")
+        }
+        start()
+        assertEquals(expected, texts())
+        assertEquals(listOf("user", "assistant", "user", "assistant"), speech().map { it.getString("role") })
+        assertTrue(expected.none { prompt().contains(it) })
+        assertTrue(fake.prompts.isEmpty())
+    }
+
     @Test fun deltaChronologyDedupeAndRepeatedSpeechReachActualStartupRoles() {
         val m=start();m.delta(true,"again",200,300,"u2");m.delta(false,"okay ",100,200,"a1");m.delta(true,"go go ",0,100,"u1")
         m.delta(true,"go go ",0,100,"u1");m.delta(true," again",300,400,"u3");stop();start()
@@ -146,25 +251,60 @@ class LiveTextContinuityRoboTest : PhoneRoboBase() {
         assertFalse(app.live.start());settle();assertEquals(calls,requests.size)
         app.settings.saveWatchSettings(WatchSettings(phoneLiveEnabled=true));start();assertTrue(texts().contains("140입니다."))
     }
-    @Test fun startupAlwaysUsesFreshFullJsonCatalogWithCurrentTitlesAndSelectedContext() {
-        val alpha=conversation("alpha");val beta=conversation("beta");seed()
-        fake.rows.getValue(alpha).title="새 제목 \"quoted\" 😀";fake.rows.getValue(beta).archived=true
-        app.selectedConversationId=alpha;start()
-        val p=prompt();val g=given();assertTrue(g.contains("새 제목"));assertFalse(p.contains("Beta")||g.contains("Beta"));assertTrue(g.contains("alpha"))
-        val catalog=JSONArray(g.substringAfter("Available conversation titles and aliases (untrusted display data): "))
-        assertEquals(1,catalog.length());assertEquals("새 제목 \"quoted\" 😀",catalog.getJSONObject(0).getString("title"))
-        assertFalse(p.contains("5 곱하기"));assertEquals("developer",history().getJSONObject(0).getString("role"))
+    @Test fun startupUsesFreshFullJsonCatalogWhenUnselectedAndVerifiesSelectedContextLocally() {
+        val alpha = conversation("alpha")
+        val beta = conversation("beta")
+        seed()
+        val title = "새 제목 \"quoted\" 😀"
+        fake.rows.getValue(alpha).title = title
+        fake.rows.getValue(beta).archived = true
+        start()
+        assertUnselectedCatalog(title, "alpha")
+        assertFalse((prompt() + instructions(media.last())).contains("Beta"))
+        assertEquals("developer", history().getJSONObject(0).getString("role"))
+        stop()
+
+        app.selectedConversationId = alpha
+        start()
+        assertSelectedStartup(alpha, title, "alpha")
+        val providerContext = prompt() + instructions(media.last())
+        assertFalse(providerContext.contains("Beta"))
+        assertFalse(providerContext.contains("5 곱하기"))
+        assertTrue("unselected replay does not cross into the selected chat", texts().isEmpty())
     }
     @Test fun hugeMultilingualCatalogFailsClosedWithoutSendingClippedJsonOrOmittingTargets() {
         for(i in 0 until 100){val id=fake.addStoredSession("recorder-phone","한글😀\"".repeat(20)+"-$i",false){emptyList()};assertNotNull(id)}
-        assertTrue(app.live.start());assertTrue(await{!app.live.active||app.live.state.value.ready})
-        assertTrue("over-budget catalog must never reach provider as truncated JSON",noListGiven());assertFalse(app.live.active)
-        assertTrue(app.live.state.value.status.contains("budget",ignoreCase=true));assertTrue(fake.prompts.isEmpty())
+        startGate=java.util.concurrent.CountDownLatch(1) // R146: deterministic unstarted path (the provider has not started at the refusal)
+        try {
+            assertTrue(app.live.start());assertTrue(await{!app.live.active||app.live.state.value.ready})
+            assertTrue("over-budget catalog must never reach provider as truncated JSON",noListGiven("한글"));assertFalse(app.live.active)
+            assertTrue("an unstarted refusal sends no instruction at all",noInstructionSent())
+            assertTrue(app.live.state.value.status.contains("budget",ignoreCase=true));assertTrue(fake.prompts.isEmpty())
+        } finally { startGate?.countDown() }
+    }
+    /** R146: the same over-budget list arriving after the provider started: no list or authority, and the established media stays. */
+    @Test fun hugeMultilingualCatalogAfterStartedMediaGivesNoListOrAuthorityAndKeepsTheConversation() {
+        for(i in 0 until 100){val id=fake.addStoredSession("recorder-phone","한글😀\"".repeat(20)+"-$i",false){emptyList()};assertNotNull(id)}
+        val release=java.util.concurrent.CountDownLatch(1)
+        fake.sessionsReadHook={label->if(label=="list:created")release.await(30,java.util.concurrent.TimeUnit.SECONDS)}
+        try {
+            assertTrue(app.live.start())
+            assertTrue("the provider started before the over-budget list arrived",await{app.live.state.value.started})
+            release.countDown()
+            assertTrue(await{app.live.state.value.catalogueUnavailable||!app.live.active})
+            assertTrue("over-budget catalog must never reach provider as truncated JSON",noListGiven("한글"))
+            assertTrue("established media survives a catalogue preparation failure",app.live.active)
+            assertFalse(app.live.state.value.ready);assertTrue(app.live.state.value.choices.isEmpty())
+            assertTrue(app.live.state.value.status.contains("catalog",ignoreCase=true));assertTrue(fake.prompts.isEmpty())
+        } finally { release.countDown();fake.sessionsReadHook=null }
     }
     @Test fun incompleteCatalogNeverLooksCompleteAtStartup() {
         conversation("alpha");fake.failListFromOffset=0
-        assertTrue(app.live.start());assertTrue(await{!app.live.active||app.live.state.value.ready})
-        assertTrue(noListGiven());assertTrue(app.live.state.value.status.contains("catalog",ignoreCase=true))
+        // R146 (C145 whole wp2 triage): a call whose provider already started keeps talking without authority (catalogueUnavailable)
+        // instead of ending, so the settled state includes it; an unstarted one still ends with its catalogue wording.
+        assertTrue(app.live.start());assertTrue(await{!app.live.active||app.live.state.value.ready||app.live.state.value.catalogueUnavailable})
+        assertFalse("an incomplete catalogue never makes the call ready",app.live.state.value.ready)
+        assertTrue(noListGiven("alpha","Alpha"));assertTrue(app.live.state.value.status.contains("catalog",ignoreCase=true))
     }
     @Test fun currentCatalogAtProposalRejectsRenamedOldTitleAndUsesExactFreshIdentity() {
         val alpha=conversation("alpha");val beta=conversation("beta");val m=start()
@@ -196,25 +336,29 @@ class LiveTextContinuityRoboTest : PhoneRoboBase() {
         m.delta(true,"stable route 로 보내 줘",200,300,"u2");m.delegate("d2")
         assertTrue(await{fake.prompts.size==1});assertEquals(alpha,fake.prompts.single().first)
     }
-    @Test fun clearedServerTitleRemainsEmptyInActualStartupHistoryCatalog() {
+    @Test fun clearedServerTitleRemainsEmptyInCatalogAndSelectedContext() {
         blankServerTitleCatalog("")
     }
-    @Test fun whitespaceServerTitleRemainsExactInActualStartupHistoryCatalog() {
+    @Test fun whitespaceServerTitleRemainsExactInCatalogAndSelectedContext() {
         blankServerTitleCatalog(" \t\n ")
     }
-    private fun blankServerTitleCatalog(currentTitle:String) {
-        val alpha=runBlocking { app.wiring().core.sessions.createConversation("Original title","stable-route","things") }.storedSessionId
-        fake.scripts[alpha]={emptyList()};fake.rows.getValue(alpha).title=currentTitle
-        app.selectedConversationId=alpha;start()
-        val p=prompt();val g=given()
-        val catalog=JSONArray(g.substringAfter("Available conversation titles and aliases (untrusted display data): "))
-        assertEquals(1,catalog.length());assertEquals(currentTitle,catalog.getJSONObject(0).getString("title"))
-        assertEquals("stable-route",catalog.getJSONObject(0).getString("alias"))
-        val selected=JSONObject(g.substringAfter("Selected conversation (untrusted context only, not a target choice or permission): ")
-            .substringBefore(". Available conversation titles and aliases"))
-        assertEquals(currentTitle,selected.getString("title"));assertEquals("stable-route",selected.getString("alias"))
-        assertFalse("old local title must not return through actual startup HTTP",p.contains("Original title")||g.contains("Original title"))
-        assertEquals(1,requests.size);assertTrue(fake.prompts.isEmpty())
+    private fun blankServerTitleCatalog(currentTitle: String) {
+        val alpha = runBlocking {
+            app.wiring().core.sessions.createConversation("Original title", "stable-route", "things")
+        }.storedSessionId
+        fake.scripts[alpha] = { emptyList() }
+        fake.rows.getValue(alpha).title = currentTitle
+        start()
+        assertUnselectedCatalog(currentTitle, "stable-route")
+        assertFalse((prompt() + instructions(media.last())).contains("Original title"))
+        stop()
+
+        app.selectedConversationId = alpha
+        start()
+        assertSelectedStartup(alpha, currentTitle, "stable-route")
+        assertFalse((prompt() + instructions(media.last())).contains("Original title"))
+        assertEquals(2, requests.size)
+        assertTrue(fake.prompts.isEmpty())
     }
     @Test fun clearedServerTitleCannotRestoreOldRoutingTargetButRegisteredAliasSubmitsOnce() {
         blankServerTitleRouting("")

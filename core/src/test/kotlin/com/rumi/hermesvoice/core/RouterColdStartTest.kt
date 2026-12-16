@@ -353,7 +353,7 @@ class RouterColdStartTest {
     @Test
     fun `a lost create answer and a lost config answer both end promptly as intended (graceful close frame)`() {
         CoreHarness().use { h ->
-            h.fake.createBehavior = { p -> if (p.optString("source") == AppSources.CONVERSATION) "drop_after_create" else "ok" }
+            h.fake.createBehavior = { p -> if (p.optString("source") == "gui") "drop_after_create" else "ok" }
             h.fake.sourceScripts[AppSources.ROUTER] = { listOf(FakeHermesDashboard.complete(create)) }
             val started = System.nanoTime()
             val (outcome, _) = phoneTurn(h, "drop-create-1")

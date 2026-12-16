@@ -91,7 +91,7 @@ class WatchDirectSessionR42RoboTest : PhoneRoboBase() {
                 hold?.await(10, TimeUnit.SECONDS)
                 if (sessionCode != 200) return okhttp3.mockwebserver.MockResponse().setResponseCode(sessionCode).setHeader("Content-Type", "application/json").setBody("{\"ok\":false,\"detail\":\"provider private words\"}")
                 return okhttp3.mockwebserver.MockResponse().setHeader("Content-Type", "application/json")
-                    .setBody(JSONObject().put("ok", true).put("session", JSONObject().put("id", "fixture")).put("transport", JSONObject().put("type", "webrtc").put("sdp", PROVIDER_ANSWER)).toString())
+                    .setBody(JSONObject().put("ok", true).put("session", JSONObject().put("id", "fixture").put("model", "gpt-live")).put("transport", JSONObject().put("type", "webrtc").put("sdp", PROVIDER_ANSWER)).toString())
             }
         }
     }
@@ -148,9 +148,10 @@ class WatchDirectSessionR42RoboTest : PhoneRoboBase() {
         incoming("microphone", "true")
         assertTrue("the Watch's own capture makes the call genuinely listen", await { app.live.state.value.listening })
         fun greetings() = ops("send").count { JSONObject(it.body).optString("type") == "session.commentary.append" }
-        assertTrue("the ready greeting goes to the Watch's data channel", await { greetings() == 1 })
+        assertTrue(com.rumi.hermesvoice.phone.live.LiveStartupInput.greets(sessions.single().getJSONArray("history")))
+        assertEquals(0, greetings())
         incoming("microphone", "false"); incoming("microphone", "true"); settle()
-        assertEquals("once per call", 1, greetings())
+        assertEquals("no commentary on readiness", 0, greetings())
         assertEquals("never a second session request", 1, sessions.size)
         assertNoPhoneMedia()
     }

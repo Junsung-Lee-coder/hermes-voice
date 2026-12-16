@@ -157,13 +157,14 @@ class LiveCatalogInFlightScanRoboTest : PhoneRoboBase() {
         assertTrue(liveSetupEvents().isEmpty())
     }
 
-    @Test fun L25_04_aFailedPageOfLivesOwnCatalogGivesTheIncompleteVerdictAndNoRouteWhileThePhoneListReportsItsOwn() {
+    @Test fun L25_04_aFailedPageOfLivesOwnCatalogKeepsStartedMediaWithoutPartialAuthorityWhileThePhoneListReportsItsOwn() {
         catalogue(); holdFrom(100); fake.failListFromOffset = 200
         val model = phoneListReading()
         startWhileListIsHeld()
+        assertTrue(await(20_000) { app.live.state.value.started })
         release.countDown()
-        assertTrue(await(30_000) { !app.live.active })
-        assertTrue(app.live.state.value.status, app.live.state.value.status.startsWith("Live conversation catalog is incomplete"))
+        assertTrue(await(30_000) { app.live.state.value.catalogueUnavailable })
+        assertTrue(app.live.active); assertFalse(app.live.state.value.ready); assertTrue(app.live.state.value.choices.isEmpty())
         assertEquals("the incomplete catalog acquires nothing more (R29: the one route and media acquired beside the read)", listOf("route", "transport"), steps.toList())
         assertEquals(1, liveSetupEvents().size); assertEquals("live_catalog", liveSetupEvents().single().stage?.wire)
         assertEquals("Live's own read stopped at the failed page", created(0, 100, 200), listReads().filter { it.order == "created" })

@@ -83,6 +83,29 @@ open class PhoneRoboBase {
     lateinit var app: PhoneApp
     lateinit var fake: FakeHermesDashboard
     var controller: ActivityController<MainActivity>? = null
+    private var testExpectedEndpoint = ""
+    /** Failure-only observation for the preserved whole-cohort endpoint refusal. It changes no
+     * setup, assertions, timeouts or successful execution, and never prints a URL or credentials. */
+    @get:org.junit.Rule val endpointFailureObservation = object : org.junit.rules.TestWatcher() {
+        override fun failed(error: Throwable, description: org.junit.runner.Description) {
+            if (error.stackTrace.none { it.className.contains("HermesDashboardEndpoint") && it.methodName == "parse" }) return
+            runCatching {
+                val actual = app.settings.dashboardUrl
+                fun hostClass(raw: String): String {
+                    val host = java.net.URI(raw).host.orEmpty().removePrefix("[").removeSuffix("]")
+                    return when {
+                        host in setOf("127.0.0.1", "::1", "localhost") -> "LOOPBACK"
+                        host.endsWith(".invalid") -> "SYNTHETIC_INVALID"
+                        host.isBlank() -> "ABSENT"
+                        else -> "OTHER"
+                    }
+                }
+                println("R29_ENDPOINT_FAILURE " + org.json.JSONObject().put("same_as_fixture", actual == testExpectedEndpoint)
+                    .put("actual_host_class", hostClass(actual)).put("fixture_host_class", hostClass(testExpectedEndpoint))
+                    .put("actual_scheme", java.net.URI(actual).scheme).put("fixture_scheme", java.net.URI(testExpectedEndpoint).scheme))
+            }
+        }
+    }
 
     private fun stubWearable() {
         mockkStatic(Wearable::class)
@@ -100,6 +123,19 @@ open class PhoneRoboBase {
         every { Wearable.getChannelClient(any<Context>()) } returns channels
         every { Wearable.getDataClient(any<Context>()) } returns data
         every { Wearable.getDataClient(any<android.app.Activity>()) } returns data
+    }
+
+    /** Synthetic Watch-role observation, then the real public control admission (no direct controller-start bypass). */
+    fun startWatchLive(nodeId: String, recognized: String? = null): Boolean {
+        val node = mockk<com.google.android.gms.wearable.Node>(); every { node.id } returns nodeId
+        val info = mockk<CapabilityInfo>(); every { info.nodes } returns setOf(node)
+        val client = mockk<CapabilityClient>(); every { client.getCapability(any(), any()) } returns Tasks.forResult(info)
+        every { Wearable.getCapabilityClient(any<Context>()) } returns client
+        val request = org.json.JSONObject().put("v", 1).put("op", "start").put("id", java.util.UUID.randomUUID().toString())
+            .put(com.rumi.hermesvoice.core.live.WatchDirectLive.START, true)
+        if (recognized != null) request.put("recognized", recognized)
+        app.liveWatch.receive(nodeId, request.toString().toByteArray())
+        return await { app.live.state.value.ready && app.live.state.value.origin == com.rumi.hermesvoice.core.VoiceOrigin.WATCH && app.liveWatch.canReopen(nodeId) }
     }
 
     fun idle(ms: Long = 50) = shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(ms))
@@ -128,7 +164,8 @@ open class PhoneRoboBase {
         app = RuntimeEnvironment.getApplication() as PhoneApp
         stubWearable()
         fake = FakeHermesDashboard()
-        app.settings.dashboardUrl = fake.baseUrl
+        testExpectedEndpoint = fake.baseUrl
+        app.settings.dashboardUrl = testExpectedEndpoint
         if (authenticated) app.tokens.save(HermesBearerSession(fake.accessToken, fake.refreshToken, null, "basic", "jun"))
     }
 

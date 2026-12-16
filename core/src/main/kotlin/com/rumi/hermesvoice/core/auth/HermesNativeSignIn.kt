@@ -2,15 +2,18 @@ package com.rumi.hermesvoice.core.auth
 
 import com.rumi.hermesvoice.core.HermesProtocolException
 import java.io.Closeable
-import java.io.InputStream
+import java.io.IOException
 import java.net.InetAddress
 import java.net.ServerSocket
+import java.net.Socket
+import java.net.SocketException
 import java.net.SocketTimeoutException
 import java.net.URLDecoder
 import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.Base64
+import java.util.concurrent.TimeUnit
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import org.json.JSONObject
@@ -25,16 +28,25 @@ data class HermesBearerSession(
     val expiresAt: Long?,
     val provider: String,
     val userId: String,
+    internal val liveProfileLogin: String? = null,
 ) {
     override fun toString(): String = "HermesBearerSession(provider=$provider, userId=$userId, expiresAt=$expiresAt)"
 
     fun toJson(): String = JSONObject().put("access_token", accessToken).put("refresh_token", refreshToken)
-        .put("expires_at", expiresAt ?: JSONObject.NULL).put("provider", provider).put("user_id", userId).toString()
+        .put("expires_at", expiresAt ?: JSONObject.NULL).put("provider", provider).put("user_id", userId)
+        .put("live_profile_login", liveProfileLogin).toString()
 
     companion object {
         /** Parses `_bearer_payload` (`/auth/native/token` and `/auth/native/refresh`). */
-        fun fromJson(raw: String): HermesBearerSession {
+        fun fromJson(raw: String): HermesBearerSession = decode(JSONObject(raw))
+
+        /** The local endpoint/selector binding is written by this app and never accepted from the dashboard JSON. */
+        fun fromStoredJson(raw: String): HermesBearerSession {
             val json = JSONObject(raw)
+            return decode(json).copy(liveProfileLogin = json.opt("live_profile_login") as? String)
+        }
+
+        private fun decode(json: JSONObject): HermesBearerSession {
             val access = json.optString("access_token")
             val refresh = json.optString("refresh_token")
             if (access.isBlank()) throw HermesProtocolException("token response is missing access_token")
@@ -180,57 +192,101 @@ object LoopbackCallbackParser {
  */
 class LoopbackCallbackServer(private val path: String = HermesNativeSignIn.CALLBACK_PATH) : Closeable {
     private val socket = ServerSocket(0, 4, InetAddress.getByName("127.0.0.1"))
+    private val clientLock = Any()
+    private var activeClient: Socket? = null
 
     val redirectUri: String get() = "http://127.0.0.1:${socket.localPort}$path"
 
     fun awaitCallback(expectedState: String, timeoutMs: Long): LoopbackCallbackResult {
-        val deadline = System.currentTimeMillis() + timeoutMs
+        val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs.coerceAtLeast(0))
         while (true) {
-            val remaining = deadline - System.currentTimeMillis()
+            val remaining = deadline - System.nanoTime()
             if (remaining <= 0) return LoopbackCallbackResult.Failed("timeout")
-            socket.soTimeout = remaining.coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+            socket.soTimeout = socketTimeoutMs(remaining)
             val client = try {
                 socket.accept()
             } catch (_: SocketTimeoutException) {
-                return LoopbackCallbackResult.Failed("timeout")
+                continue
             }
-            client.use { connection ->
-                connection.soTimeout = 5_000
-                val requestLine = readLine(connection.getInputStream()) ?: ""
-                val parts = requestLine.split(' ')
-                val result = if (parts.size >= 2 && parts[0] == "GET") {
-                    LoopbackCallbackParser.parse(parts[1], path, expectedState)
-                } else {
-                    null
+            var result: LoopbackCallbackResult? = null
+            try {
+                client.use { connection ->
+                    synchronized(clientLock) {
+                        if (socket.isClosed) throw SocketException("Loopback callback server is closed")
+                        activeClient = connection
+                    }
+                    val requestLine = readLine(connection, deadline) ?: return@use
+                    val parts = requestLine.split(' ')
+                    if (parts.size >= 2 && parts[0] == "GET") {
+                        result = try {
+                            LoopbackCallbackParser.parse(parts[1], path, expectedState)
+                        } catch (_: IllegalArgumentException) {
+                            // Malformed URL encoding in this request.
+                            return@use
+                        }
+                    }
+                    respond(connection, result)
                 }
-                val (status, body) = when (result) {
-                    null -> "404 Not Found" to "Not found."
-                    is LoopbackCallbackResult.Code -> "200 OK" to "Signed in. You can return to Hermes Voice."
-                    is LoopbackCallbackResult.Failed -> "400 Bad Request" to "Sign-in failed. Return to Hermes Voice and retry."
-                }
-                val html = "<!doctype html><meta charset=utf-8><title>Hermes Voice</title><p>$body</p>"
-                val bytes = html.toByteArray(StandardCharsets.UTF_8)
-                connection.getOutputStream().apply {
-                    write(("HTTP/1.1 $status\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\n" +
-                        "Content-Length: ${bytes.size}\r\nConnection: close\r\n\r\n").toByteArray(StandardCharsets.US_ASCII))
-                    write(bytes)
-                    flush()
-                }
-                if (result != null) return result
+            } catch (error: IOException) {
+                if (socket.isClosed) throw error
+                // A browser may preconnect, reset, or close before reading its response.
+            } finally {
+                synchronized(clientLock) { activeClient = null }
+            }
+            // A complete callback remains usable even if the browser closes before reading the response.
+            result?.let { return it }
+        }
+    }
+
+    override fun close() {
+        synchronized(clientLock) {
+            try {
+                socket.close()
+            } finally {
+                activeClient?.close()
             }
         }
     }
 
-    override fun close() = socket.close()
+    private fun respond(connection: Socket, result: LoopbackCallbackResult?) {
+        val (status, body) = when (result) {
+            null -> "404 Not Found" to "Not found."
+            is LoopbackCallbackResult.Code -> "200 OK" to "Signed in. You can return to Hermes Voice."
+            is LoopbackCallbackResult.Failed -> "400 Bad Request" to "Sign-in failed. Return to Hermes Voice and retry."
+        }
+        val html = "<!doctype html><meta charset=utf-8><title>Hermes Voice</title><p>$body</p>"
+        val bytes = html.toByteArray(StandardCharsets.UTF_8)
+        connection.getOutputStream().apply {
+            write(("HTTP/1.1 $status\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\n" +
+                "Content-Length: ${bytes.size}\r\nConnection: close\r\n\r\n").toByteArray(StandardCharsets.US_ASCII))
+            write(bytes)
+            flush()
+        }
+    }
 
-    private fun readLine(input: InputStream): String? {
+    private fun readLine(connection: Socket, deadline: Long): String? {
+        val now = System.nanoTime()
+        val readDeadline = now + minOf(deadline - now, TimeUnit.SECONDS.toNanos(2))
+        val input = connection.getInputStream().buffered()
         val buffer = StringBuilder()
+        var previousTimeout = 0
         while (buffer.length < 8192) {
+            val remaining = readDeadline - System.nanoTime()
+            if (remaining <= 0) return null
+            val timeout = socketTimeoutMs(remaining)
+            if (timeout != previousTimeout) {
+                connection.soTimeout = timeout
+                previousTimeout = timeout
+            }
             val next = input.read()
-            if (next < 0) return buffer.toString().ifEmpty { null }
-            if (next == '\n'.code) return buffer.toString().trimEnd('\r')
-            buffer.append(next.toChar())
+            if (next < 0) return null
+            val character = next.toChar()
+            if (character == '\n') return buffer.toString().trimEnd('\r')
+            buffer.append(character)
         }
-        return buffer.toString()
+        return null
     }
+
+    private fun socketTimeoutMs(remainingNanos: Long): Int =
+        (TimeUnit.NANOSECONDS.toMillis(remainingNanos - 1) + 1).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
 }

@@ -154,7 +154,10 @@ class WakeController(
             }
             wake.onError(gen, error)
         }
-        override fun onResults(results: Bundle?) { if (guard.isCurrent(token)) onRecognized(gen, results, final = true) }
+        override fun onResults(results: Bundle?) {
+            if (guard.isCurrent(token)) onRecognized(gen, results, final = true)
+            else Log.i(TAG, "wake recognizer final ignored gen=$gen reason=released")
+        }
         override fun onPartialResults(partialResults: Bundle?) { if (guard.isCurrent(token)) onRecognized(gen, partialResults, final = false) }
     }
 

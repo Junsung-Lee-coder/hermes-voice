@@ -26,6 +26,8 @@ enum class WatchLiveSetupStep(val n: Int, val stage: DiagStage, val fail: DiagFa
     NOT_ADMITTED(6, DiagStage.LIVE_INPUT, DiagFail.TIMEOUT),
     /** The microphone permission (auth) or Watch Live (cancelled) changed while the call was being admitted. */
     ELIGIBILITY_CHANGED(7, DiagStage.LIVE_INPUT, DiagFail.AUTH),
+    /** The Watch standby service stopped providing the microphone type for this call. */
+    BACKGROUND_MICROPHONE_LOST(8, DiagStage.LIVE_INPUT, DiagFail.CANCELLED),
     /** Opening the Watch communication audio route threw. */
     ROUTE_THREW(10, DiagStage.LIVE_ROUTE),
     /** The route refused: a private (Phone) audio output is selected. */
@@ -103,5 +105,11 @@ enum class WatchLiveSetupStep(val n: Int, val stage: DiagStage, val fail: DiagFa
     /** B: the Watch's own WebRTC audio device module, peer, offer or ICE gathering failed before the offer. */
     DIRECT_PEER(62, DiagStage.LIVE_MEDIA),
     /** B: a provider event the Phone acts on could not be handed to the Phone. */
-    DIRECT_EVENTS(63, DiagStage.LIVE_RELAY, DiagFail.BUSY)
+    DIRECT_EVENTS(63, DiagStage.LIVE_RELAY, DiagFail.BUSY),
+    /** Direct answer received by the adapter, before its final authority check. */
+    DIRECT_ANSWER_RECEIVED(64, DiagStage.LIVE_ANSWER),
+    /** Native setRemoteDescription has been entered. */
+    DIRECT_REMOTE_DESCRIPTION(65, DiagStage.LIVE_ANSWER),
+    /** Native setRemoteDescription completed successfully. */
+    DIRECT_REMOTE_DESCRIPTION_APPLIED(66, DiagStage.LIVE_ANSWER)
 }

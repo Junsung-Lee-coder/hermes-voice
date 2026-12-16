@@ -63,7 +63,7 @@ class ChatPaneUiTest {
         }
         rule.setContent {
             HermesVoiceTheme(dark = true) {
-                PhoneChrome(title = "Fixture", tab = Tab.CHAT, onBack = {}, statusLines = emptyList(),
+                PhoneChrome(title = "Fixture", tab = Tab.CHAT, onBack = {},
                     talkBar = { TalkBar(PhoneUiState(signedIn = true)) {} }) {
                     ChatPane(
                         sessionKey = f.session, history = f.history, hasOlder = f.hasOlder, draft = f.draft,

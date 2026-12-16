@@ -57,12 +57,12 @@ class RoutingCreateTest {
 
     private fun conversations(h: CoreHarness) = h.registry.all().filter { it.role == OwnedRole.CONVERSATION }
     private fun creates(h: CoreHarness, source: String = AppSources.CONVERSATION) =
-        h.fake.rpcLog.toList().count { it.optString("method") == "session.create" && it.getJSONObject("params").optString("source") == source }
+        h.fake.rpcLog.toList().count { it.optString("method") == "session.create" && it.getJSONObject("params").optString("source") == (if (source == AppSources.ROUTER) "tool" else "gui") }
 
     // ── contract v2 ──────────────────────────────────────────────────────────────────────────
 
     private val allowlist = DestinationAllowlist.create(listOf(DestinationEntry("work", "sess_work", "Work")), "sess_router")
-    private fun parse(text: String) = RoutingContract.parse(text, "complete", allowlist)
+    private fun parse(text: String) = RoutingContract.parse(SyntheticRouter.routedReply(text, "<<<TRANSCRIPT\nwords\nTRANSCRIPT>>>"), "complete", allowlist)
     private fun reason(text: String) = (parse(text) as RoutingParseResult.Rejected).reason
 
     @Test
@@ -78,9 +78,9 @@ class RoutingCreateTest {
         assertEquals(CreateIntent("Trip to Jeju", "jeju-trip", ""), tidy.intent)
         val empty = DestinationAllowlist.create(emptyList(), "sess_router")
         val prompt = RoutingContract.buildRoutingPrompt("plant tomatoes", empty)
-        assertTrue(prompt.contains("routing request v2") && prompt.contains("\"action\":\"route\"") &&
+        assertTrue(prompt.contains("routing request v${RoutingContract.VERSION}") && prompt.contains("\"action\":\"route\"") &&
             prompt.contains("\"action\":\"create\"") && prompt.contains("(none yet)") && prompt.contains("Prefer an existing destination"))
-        assertTrue(RoutingContract.parse(create, "complete", empty) is RoutingParseResult.Accepted)
+        assertTrue(RoutingContract.parse(SyntheticRouter.routedReply(create, "<<<TRANSCRIPT\nwords\nTRANSCRIPT>>>"), "complete", empty) is RoutingParseResult.Accepted)
         assertEquals("routing_destination_not_allowlisted", (RoutingContract.parse("""{"destination":"work","ack":"x"}""", "complete", empty)
             as RoutingParseResult.Rejected).reason)
     }
@@ -211,7 +211,7 @@ class RoutingCreateTest {
         CoreHarness().use { h ->
             val work = runBlocking { h.core.sessions.createConversation("Work", "work", "") }
             router(h) { create }
-            h.fake.createBehavior = { if (it.optString("source") == AppSources.CONVERSATION) "rpc_error" else "ok" }
+            h.fake.createBehavior = { if (it.optString("source") == "gui") "rpc_error" else "ok" }
             val turn = run(h, "t-fail")
             val outcome = turn.outcome as VoiceTurnOutcome.NotDelivered
             assertEquals(VoiceTurnStage.CREATING, outcome.stage)
@@ -231,7 +231,7 @@ class RoutingCreateTest {
     fun `a created row that is not provably the app's is not registered, acknowledged or used`() {
         CoreHarness().use { h ->
             router(h) { create }
-            h.fake.createBehavior = { if (it.optString("source") == AppSources.CONVERSATION) "wrong_source" else "ok" }
+            h.fake.createBehavior = { if (it.optString("source") == "gui") "wrong_source" else "ok" }
             val turn = run(h, "t-unverified")
             val outcome = turn.outcome as VoiceTurnOutcome.NotDelivered
             assertTrue(outcome.reason, outcome.reason.startsWith("create_unverified"))
@@ -338,7 +338,7 @@ class RoutingCreateTest {
         val first = CoreHarness()
         try {
             router(first) { create }
-            first.fake.createBehavior = { if (it.optString("source") == AppSources.CONVERSATION) "drop_after_create" else "ok" }
+            first.fake.createBehavior = { if (it.optString("source") == "gui") "drop_after_create" else "ok" }
             val turn = run(first, "t-ambiguous")
             val outcome = turn.outcome as VoiceTurnOutcome.NotDelivered
             assertEquals(VoiceTurnStage.CREATING, outcome.stage)

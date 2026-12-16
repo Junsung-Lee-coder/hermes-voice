@@ -108,6 +108,10 @@ class LiveDeviceInputRoboTest {
         keyReads?.let{it[0]+=FakeAndroidKeyStore.keyReadsOnThisThread()-before}
         return ByteArray(b.capacity()).also{b.duplicate().apply{clear();get(it)}}
     }
+    private fun demandPhone(){
+        assertArrayEquals("first ADM demand must be silent",ByteArray(960),fill())
+        assertTrue("exact input re-admitted asynchronously",w.await{w.app.live.state.value.inputActive})
+    }
     private fun phone(){
         w.app.settings.saveWatchSettings(w.app.settings.watchSettings().copy(phoneLiveEnabled=true))
         w.app.live.routeFactory={object:LiveRoute{override fun open()=true;override fun valid()=true;override fun close(){}}}
@@ -126,6 +130,7 @@ class LiveDeviceInputRoboTest {
     }
     @Test fun idleLateFinalKeepsWatchOriginButRechecksNowUnavailableHeadsetInputWithoutResubmission(){
         var now=1000L;w.app.live.monotonicMs={now}
+        w.app.settings.saveWatchSettings(w.app.settings.watchSettings().copy(lateReplyLiveMic=true)) // the microphone of a late reply is the owner's opt-in
         val p=open();admitInput(p);fgs!!();assertTrue(w.await{starts.get()==1});fill();incoming(p,"connected")
         assertTrue(w.await{w.app.live.state.value.ready});val target=w.app.live.state.value.choices.single().owned.storedSessionId
         w.app.live.bindSession(target);assertTrue(w.await{w.app.live.state.value.boundSessionId==target})
@@ -139,17 +144,57 @@ class LiveDeviceInputRoboTest {
         assertTrue(w.await{w.app.live.state.value.status.contains("Watch microphone")&&w.app.live.state.value.status.contains("unavailable")})
         assertEquals(VoiceOrigin.WATCH,w.app.live.state.value.origin);assertEquals(1,starts.get());assertTrue(w.fake.prompts.isEmpty())
     }
-    @Test fun phoneOriginAlsoUsesTheVerifiedSelectedHeadsetInput(){phone();assertTrue(w.await{starts.get()==1});assertArrayEquals(pcm,fill());assertEquals(VoiceOrigin.PHONE,w.app.live.state.value.origin)}
+    private fun lateCall(optedIn:Boolean){
+        w.app.settings.saveWatchSettings(w.app.settings.watchSettings().copy(phoneLiveEnabled=true,lateReplyLiveMic=optedIn))
+        w.app.live.backgroundMicAdmitted={true}
+        w.app.live.routeFactory={object:LiveRoute{override fun open()=true;override fun valid()=true;override fun close(){}}}
+        w.conversation("phone-alpha");assertTrue(w.app.live.resumeFromIdle(null))
+    }
+    @Test fun L01_offALatePlaybackMakesNoRealRecorderAndFeedsZeroPcm(){
+        lateCall(false)
+        assertTrue(w.await{w.javaClass.getDeclaredField("inputCallback").apply{isAccessible=true}.get(w)!=null})
+        assertEquals(0,starts.get());assertTrue(w.app.live.state.value.listenOnly);assertFalse(w.app.phoneMic.occupied)
+        assertTrue("no microphone byte",fill().all{it==0.toByte()});assertEquals(0,reads.get())
+    }
+    @Test fun L02_onThenOffStopsTheRealRecorderAndTheCallGoesOn(){
+        lateCall(true)
+        demandPhone();assertArrayEquals(pcm,fill())
+        PhoneViewModel(w.app).setLateReplyLiveMic(false)
+        assertTrue("the real recorder is released",w.await{releases.get()==2})
+        assertTrue(w.app.live.active);assertTrue(w.app.live.state.value.listenOnly)
+        assertTrue("no microphone byte after it",fill().all{it==0.toByte()})
+    }
+    @Test fun L03_aFailedRecorderReleaseKeepsTheMicrophoneExcludedAfterOff(){
+        lateCall(true)
+        demandPhone();assertArrayEquals(pcm,fill());assertTrue(w.app.phoneMic.occupied)
+        every{record.release()}throws IllegalStateException("synthetic native release failure")
+        PhoneViewModel(w.app).setLateReplyLiveMic(false)
+        assertTrue(w.await{w.app.live.state.value.listenOnly})
+        assertTrue("the call goes on",w.app.live.active)
+        assertTrue("release unconfirmed: no other microphone owner",w.app.phoneMic.occupied)
+        assertTrue("no microphone byte after it",fill().all{it==0.toByte()})
+    }
+    @Test fun R10_aResidentHoldingPlaybackAdmitsPrivateOutputWithNoNewServiceRequest(){
+        val c=Robolectric.buildService(PhoneLiveVoiceService::class.java,PhoneLiveVoiceService.resident(w.app,true)).create();services+=c
+        c.get().onStartCommand(PhoneLiveVoiceService.resident(w.app,true),0,1);assertTrue(c.get().resident)
+        open();w.settle()
+        var output=false;var next=shadowOf(w.app).nextStartedService
+        while(next!=null){if(next.getBooleanExtra("output_only",false))output=true;next=shadowOf(w.app).nextStartedService}
+        assertFalse("the resident already holds playback",output)
+        val remote=PhoneLiveWatchControl::class.java.getDeclaredField("remote").apply{isAccessible=true}.get(w.app.liveWatch) as WatchLiveTransport
+        assertEquals("admitted by it",true,WatchLiveTransport::class.java.getDeclaredField("privateAdmitted").apply{isAccessible=true}.get(remote))
+    }
+    @Test fun phoneOriginAlsoUsesTheVerifiedSelectedHeadsetInput(){phone();demandPhone();assertArrayEquals(pcm,fill());assertEquals(VoiceOrigin.PHONE,w.app.live.state.value.origin)}
     /** R33: [n] frames through the real ADM callback on this (the vendor audio) thread; the session key fetches made inside those
      *  callbacks only (the main looper the harness pumps between frames is not counted). */
     private fun keyReadsFor(n:Int,expected:ByteArray):Int{fill();val reads=intArrayOf(0);repeat(n){assertArrayEquals(expected,fill(reads))};return reads[0]}
     @Test fun K01_aCapturedPhoneFrameOnThePinnedAdmThreadFetchesNoSessionKey(){
-        phone();assertTrue(w.await{starts.get()==1});assertArrayEquals(pcm,fill())
+        phone();demandPhone();assertArrayEquals(pcm,fill())
         assertEquals("100 captured 10 ms frames (the callback is the uplink's only pacer) must not decrypt the session",0,keyReadsFor(100,pcm))
         assertTrue(w.app.live.active)
     }
     @Test fun K02_aMutedPhoneFrameOnThePinnedAdmThreadFetchesNoSessionKeyEither(){
-        phone();assertTrue(w.await{starts.get()==1});assertArrayEquals(pcm,fill());w.app.live.setMuted(true);w.settle()
+        phone();demandPhone();assertArrayEquals(pcm,fill());w.app.live.setMuted(true);w.settle()
         assertEquals("100 muted frames hand on silence without decrypting the session",0,keyReadsFor(100,ByteArray(960)))
     }
     @Test fun K03_aWatchOriginHeadsetFrameFetchesNoSessionKey(){
@@ -157,27 +202,27 @@ class LiveDeviceInputRoboTest {
         assertEquals("the Watch relay's guard is just as hot on this thread",0,keyReadsFor(100,pcm))
     }
     @Test fun K04_aSignOutDuringTheCallStillStopsPcmFromTheVeryNextFrame(){
-        phone();assertTrue(w.await{starts.get()==1});assertArrayEquals(pcm,fill())
+        phone();demandPhone();assertArrayEquals(pcm,fill())
         w.app.tokens.clear()
         repeat(3){assertArrayEquals("no PCM under a changed authority, from the very next frame",ByteArray(960),fill())};assertTrue(w.fake.prompts.isEmpty())
     }
     @Test fun K06_theRealAdapterObservesEveryFrameItsCallbackHandedWhileStartedZeroOrNot(){
-        phone();assertTrue(w.await{w.app.live.state.value.started});assertArrayEquals(pcm,fill())
-        repeat(49){fill()};w.app.live.setMuted(true);w.settle();repeat(25){assertArrayEquals(ByteArray(960),fill())}
+        phone();assertTrue(w.await{w.app.live.state.value.started});demandPhone();assertArrayEquals(pcm,fill())
+        repeat(48){fill()};w.app.live.setMuted(true);w.settle();repeat(25){assertArrayEquals(ByteArray(960),fill())}
         w.app.live.end();assertArrayEquals("a frame after its audio stopped",ByteArray(960),fill())
         assertTrue("the ended call's media numbers",w.await{w.app.diagnostics.log.snapshot().any{it.code.wire=="live_rtp_sent"}})
         w.app.diagnostics.log.snapshot().single{it.code.wire=="live_rtp_sent"}.let{
-            assertEquals("75 handed 10 ms frames while started, captured or muted, none after its audio stopped",750L,it.ms);assertNull("the synthetic stats expose no packet count",it.n)
+            assertEquals("75 handed 10 ms frames including initial silence while started, captured or muted, none after its audio stopped",750L,it.ms);assertNull("the synthetic stats expose no packet count",it.n)
         }
     }
     @Test fun K05_aSameIdentityTokenRefreshKeepsTheCallAndItsPcm(){
-        phone();assertTrue(w.await{starts.get()==1});assertArrayEquals(pcm,fill())
+        phone();demandPhone();assertArrayEquals(pcm,fill())
         w.app.tokens.save(com.rumi.hermesvoice.core.auth.HermesBearerSession("refreshed-access",w.fake.refreshToken,null,"basic","jun"))
         repeat(3){assertArrayEquals("the same account and generation keep their scope",pcm,fill())};assertTrue(w.app.live.active)
     }
     @Test fun phoneOriginOutputOnlyFallbackIsItsOwnVerifiedBuiltInNotAnotherHeadset(){
         source=endpoint(11,AudioDeviceInfo.TYPE_BUILTIN_MIC,true,"");actual=source;phone()
-        assertTrue(w.await{starts.get()==1});assertArrayEquals(pcm,fill());verify{record.setPreferredDevice(source)}
+        demandPhone();assertArrayEquals(pcm,fill());verify{record.setPreferredDevice(source)}
         assertTrue(w.app.live.state.value.status.contains("Phone microphone"))
     }
     @Test fun bluetoothSourceWithDifferentAddressIsUnavailableNotPhysicalMicAbsence(){
@@ -245,22 +290,23 @@ class LiveDeviceInputRoboTest {
         val bottom=endpoint(14,AudioDeviceInfo.TYPE_BUILTIN_MIC,true,"bottom");val back=endpoint(16,AudioDeviceInfo.TYPE_BUILTIN_MIC,true,"back")
         builtInOnly(bottom,back);actual=back;phone()
         assertTrue("bottom and back built-in sources still admit the original Phone microphone",w.await{starts.get()==1})
+        demandPhone()
         assertArrayEquals("PCM only after the actually routed built-in source is pinned",pcm,fill())
-        verify(exactly=0){record.setPreferredDevice(any())}
+        verify(exactly=1){record.setPreferredDevice(back)};verify(exactly=0){record.setPreferredDevice(bottom)}
         assertTrue(w.app.live.state.value.status,w.app.live.state.value.status.contains("Phone microphone"))
         actual=bottom
         assertArrayEquals("another built-in source is never spliced mid-call",ByteArray(960),fill())
-        assertTrue(w.await{!w.app.live.active});assertEquals(1,starts.get());assertTrue(w.fake.prompts.isEmpty())
+        assertTrue(w.await{!w.app.live.active});assertEquals(2,starts.get());assertTrue(w.fake.prompts.isEmpty())
     }
     @Test fun unmuteReopensOnlyThePinnedBuiltInAndRefusesTheOtherInsteadOfRepinning(){
         val bottom=endpoint(14,AudioDeviceInfo.TYPE_BUILTIN_MIC,true,"bottom");val back=endpoint(16,AudioDeviceInfo.TYPE_BUILTIN_MIC,true,"back")
         builtInOnly(bottom,back);actual=back;phone()
-        assertTrue(w.await{starts.get()==1});assertArrayEquals(pcm,fill())
-        w.app.live.setMuted(true);assertTrue(w.await{releases.get()==1});w.app.live.setMuted(false)
-        assertTrue("unmute reopens the same pinned source",w.await{starts.get()==2});verify{record.setPreferredDevice(back)};assertArrayEquals(pcm,fill())
-        w.app.live.setMuted(true);assertTrue(w.await{releases.get()==2});actual=bottom;w.app.live.setMuted(false)
+        demandPhone();assertArrayEquals(pcm,fill())
+        w.app.live.setMuted(true);assertTrue(w.await{releases.get()==2});w.app.live.setMuted(false);demandPhone()
+        assertTrue("unmute reopens the same pinned source",w.await{starts.get()==3});verify{record.setPreferredDevice(back)};assertArrayEquals(pcm,fill())
+        w.app.live.setMuted(true);assertTrue(w.await{releases.get()==3});actual=bottom;w.app.live.setMuted(false);assertArrayEquals(ByteArray(960),fill())
         assertTrue("a different built-in after unmute ends input instead of being pinned",w.await{!w.app.live.active})
-        assertTrue(w.await{releases.get()==3});assertEquals(3,starts.get());assertTrue(w.fake.prompts.isEmpty())
+        assertTrue(w.await{releases.get()==4});assertEquals(4,starts.get());assertTrue(w.fake.prompts.isEmpty())
     }
     @Test fun routedBuiltInThatLeftTheCurrentDeviceSetIsRefusedBeforePcmAndObservedAsInputSetup(){
         val bottom=endpoint(14,AudioDeviceInfo.TYPE_BUILTIN_MIC,true,"bottom");val back=endpoint(16,AudioDeviceInfo.TYPE_BUILTIN_MIC,true,"back")
@@ -394,7 +440,11 @@ class LiveDeviceInputRoboTest {
     @Test fun watchProviderIceGatherTimeoutKeepsItsMediaStageAndEndsOnceWithoutRetry(){
         val posts=java.util.concurrent.ConcurrentLinkedQueue<String>()
         heldSession(java.util.concurrent.CountDownLatch(1),java.util.concurrent.CountDownLatch(0),posts);w.app.settings.useHeadset=false;iceNeverGathers();open()
-        assertTrue("the provider's own media setup timeout ends Live, not the later relay deadline",w.await(25_000){!w.app.live.active})
+        assertTrue("provider media setup started",w.await{wf<Any?>("inputCallback")!=null})
+        w.idle(29_000)
+        assertTrue(w.app.live.active)
+        w.idle(1_000)
+        assertTrue("the provider ICE timeout ends Live before the relay deadline",w.await{!w.app.live.active})
         assertEquals("one Live setup observation",1,liveSetupEvents().size);val e=liveSetupEvents().single()
         assertEquals("watch",e.origin?.wire);assertEquals("live_media",e.stage?.wire);assertEquals("timeout",e.cause?.wire);assertEquals("timeout",e.fail?.wire)
         assertTrue(w.app.live.state.value.status,w.app.live.state.value.status.contains("Live setup timed out"))
@@ -405,15 +455,89 @@ class LiveDeviceInputRoboTest {
         heldSession(java.util.concurrent.CountDownLatch(1),java.util.concurrent.CountDownLatch(0),posts);w.app.settings.useHeadset=false;iceNeverGathers();open()
         assertTrue("provider media setup started",w.await{wf<Any?>("inputCallback")!=null})
         w.app.live.end();assertFalse(w.app.live.active)
-        assertFalse("no observation even after the media timeout would have elapsed",w.await(14_000){liveSetupEvents().isNotEmpty()})
+        w.idle(31_000); w.settle()
+        assertTrue("no observation even after the media timeout would have elapsed",liveSetupEvents().isEmpty())
         assertFalse(w.app.live.active);assertTrue(w.app.live.state.value.status,w.app.live.state.value.status.startsWith("Live ended"));assertTrue(posts.isEmpty())
+    }
+    @Test fun heldOfferReleasesProbeAndFirstDemandCannotRepinAnotherBuiltIn(){
+        val entered=java.util.concurrent.CountDownLatch(1);val release=java.util.concurrent.CountDownLatch(1)
+        val posts=java.util.concurrent.ConcurrentLinkedQueue<String>()
+        val bottom=endpoint(14,AudioDeviceInfo.TYPE_BUILTIN_MIC,true,"bottom")
+        val back=endpoint(16,AudioDeviceInfo.TYPE_BUILTIN_MIC,true,"back")
+        builtInOnly(bottom,back);actual=back;heldSession(entered,release,posts)
+        try{
+            phone();assertTrue(w.await{entered.count==0L})
+            assertEquals(1,starts.get());assertEquals(1,releases.get());verify(exactly=1){record.stop()}
+            assertFalse(w.app.live.state.value.inputActive);assertEquals(0,reads.get())
+            verify(exactly=0){record.setPreferredDevice(any())}
+            actual=bottom
+            assertArrayEquals(ByteArray(960),fill())
+            assertTrue(w.await{!w.app.live.active})
+            verify(exactly=1){record.setPreferredDevice(back)}
+            assertEquals(2,starts.get());assertEquals(2,releases.get());assertEquals(0,reads.get())
+            assertEquals(1,posts.size)
+        }finally{release.countDown()}
+    }
+    @Test fun mutedAndEndedCallbacksNeverReopenTheProbe(){
+        builtInPhoneOnly();phone();assertTrue(w.await{w.app.live.state.value.started})
+        w.app.live.setMuted(true);assertArrayEquals(ByteArray(960),fill());w.settle()
+        w.app.live.setMuted(false);w.settle();assertEquals(1,starts.get())
+        w.app.live.end();assertArrayEquals(ByteArray(960),fill());w.settle()
+        assertEquals(1,starts.get());assertEquals(1,releases.get());assertEquals(0,reads.get())
+    }
+    @Test fun demandNeverWaitsForTheFactoryAndStopFencesItsLateRecorder(){
+        builtInPhoneOnly();phone();assertTrue(w.await{w.app.live.state.value.started})
+        val entered=java.util.concurrent.CountDownLatch(1);val release=java.util.concurrent.CountDownLatch(1)
+        val builds=AtomicInteger()
+        every{anyConstructed<AudioRecord.Builder>().build()}answers{
+            builds.incrementAndGet();entered.countDown()
+            check(release.await(5,java.util.concurrent.TimeUnit.SECONDS));record
+        }
+        try{
+            assertArrayEquals(ByteArray(960),fill());assertTrue(w.await{entered.count==0L})
+            repeat(3){assertArrayEquals(ByteArray(960),fill())}
+            w.app.live.end();assertFalse(w.app.live.active)
+        }finally{release.countDown()}
+        assertTrue(w.await{releases.get()==2})
+        assertEquals(1,builds.get());assertEquals(1,starts.get());assertEquals(0,reads.get())
+    }
+    @Test fun invalidFirstDemandReportsOnlyFormatNumbersAndDoesNotOpenCapture(){
+        builtInPhoneOnly();phone();assertTrue(w.await{w.app.live.state.value.started})
+        val callback=wf<JavaAudioDeviceModule.AudioBufferCallback>("inputCallback")
+        val buffer=ByteBuffer.allocateDirect(320)
+        repeat(2){
+            buffer.clear();buffer.put(ByteArray(320){7});buffer.rewind()
+            callback.onBuffer(buffer,3,2,16000,0,0)
+            assertArrayEquals(ByteArray(320),ByteArray(320).also{buffer.get(it)})
+        }
+        assertTrue(w.await{!w.app.live.active})
+        assertEquals(1,starts.get());assertEquals(0,reads.get())
+        assertEquals(listOf("stage=PHONE_MEDIA reason=FORMAT format=3 channels=2 rate=16000 capacity=320"),
+            org.robolectric.shadows.ShadowLog.getLogsForTag(PHONE_LIVE_DIAGNOSTICS_TAG).map{it.msg}.filter{it.startsWith("stage=PHONE_MEDIA ")})
+    }
+    @Test fun unprofiledPhoneSessionRejectionNeverReplaysTheOffer(){
+        val posts=java.util.concurrent.ConcurrentLinkedQueue<String>()
+        heldSession(java.util.concurrent.CountDownLatch(1),java.util.concurrent.CountDownLatch(0),posts,401)
+        builtInPhoneOnly();phone();assertTrue(w.await{!w.app.live.active})
+        assertEquals(1,posts.size);assertEquals(1,releases.get());assertEquals(0,reads.get())
+    }
+    @Test fun readErrorReportsOnlyTheFirstNumericCauseBeforeRelease(){
+        builtInPhoneOnly();phone();demandPhone()
+        every{record.read(any<ByteArray>(),any(),any(),any())}returns AudioRecord.ERROR_DEAD_OBJECT
+        fun reasons()=org.robolectric.shadows.ShadowLog.getLogsForTag(PHONE_LIVE_DIAGNOSTICS_TAG)
+            .map{it.msg}.filter{it.startsWith("stage=PHONE_MEDIA ")}
+        val expected=listOf("stage=PHONE_MEDIA reason=READ_ERROR count="+AudioRecord.ERROR_DEAD_OBJECT)
+        var beforeRelease=emptyList<String>()
+        every{record.release()}answers{beforeRelease=reasons();Unit}
+        assertArrayEquals(ByteArray(960),fill());assertTrue(w.await{!w.app.live.active})
+        assertEquals(expected,beforeRelease);assertEquals(expected,reasons())
     }
     @Test fun phoneInputRouteLossBeforeReadyIsObservedOnceAsInputSetup(){
         val entered=java.util.concurrent.CountDownLatch(1);val release=java.util.concurrent.CountDownLatch(1);val posts=java.util.concurrent.ConcurrentLinkedQueue<String>()
         heldSession(entered,release,posts);builtInPhoneOnly()
         try{
             phone();assertTrue(w.await{entered.count==0L});assertFalse(w.app.live.state.value.ready)
-            assertArrayEquals(pcm,fill());actual=endpoint(12,AudioDeviceInfo.TYPE_BUILTIN_MIC,true,"")
+            demandPhone();assertArrayEquals(pcm,fill());actual=endpoint(12,AudioDeviceInfo.TYPE_BUILTIN_MIC,true,"")
             assertArrayEquals("no PCM from another route",ByteArray(960),fill())
             assertTrue(w.await{!w.app.live.active})
         }finally{release.countDown()}
@@ -421,7 +545,7 @@ class LiveDeviceInputRoboTest {
         assertTrue(w.app.live.state.value.status,w.app.live.state.value.status.contains("route lost"))
         assertEquals("one Live setup observation",1,liveSetupEvents().size);val e=liveSetupEvents().single()
         assertEquals("live_input",e.stage?.wire);assertEquals("local",e.cause?.wire);assertEquals("phone",e.origin?.wire)
-        assertEquals("never retried",1,posts.size);assertEquals(1,starts.get())
+        assertEquals("never retried",1,posts.size);assertEquals(2,starts.get())
     }
     @Test fun phoneAudioBusyAtAdmissionIsObservedOnceAsRouteSetupRefusal(){
         builtInPhoneOnly()
@@ -445,7 +569,7 @@ class LiveDeviceInputRoboTest {
     }
     @Test fun inputRouteLossAfterReadyStaysRuntimeWithoutASetupObservation(){
         builtInPhoneOnly();phone();assertTrue(w.await{w.app.live.state.value.ready})
-        assertArrayEquals(pcm,fill());actual=endpoint(12,AudioDeviceInfo.TYPE_BUILTIN_MIC,true,"")
+        demandPhone();assertArrayEquals(pcm,fill());actual=endpoint(12,AudioDeviceInfo.TYPE_BUILTIN_MIC,true,"")
         assertArrayEquals(ByteArray(960),fill());assertTrue(w.await{!w.app.live.active})
         assertTrue(w.app.live.state.value.status,w.app.live.state.value.status.contains("route lost"))
         w.settle();assertTrue(liveSetupEvents().isEmpty())

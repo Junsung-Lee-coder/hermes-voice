@@ -43,6 +43,36 @@ class ReplyAlertNotifier(private val context: Context) : ReplyAlertPort {
         }
     }
 
+    /** What Live could not say about work it delegated. It belongs to no reply, so it opens the app; a newer one about the same work ([tag]) replaces it. */
+    fun showLiveNotice(tag: String, text: String, quiet: Boolean): Boolean {
+        val manager = context.getSystemService(NotificationManager::class.java) ?: return false
+        return try {
+            if (!allowed(manager, quiet)) return false
+            val channelId = if (quiet) ReplyAlertContent.QUIET_CHANNEL_ID else ReplyAlertContent.CHANNEL_ID
+            val open = PendingIntent.getActivity(context, LIVE_NOTICE_ID, Intent(context, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP), PendingIntent.FLAG_IMMUTABLE)
+            val publicVersion = NotificationCompat.Builder(context, channelId).setSmallIcon(R.drawable.ic_stat_voice).setContentTitle(ReplyAlertContent.PUBLIC_TITLE).setContentText(ReplyAlertContent.PUBLIC_BODY).build()
+            val builder = NotificationCompat.Builder(context, channelId).setSmallIcon(R.drawable.ic_stat_voice).setContentTitle("Live could not say this").setContentText(text)
+                .setStyle(NotificationCompat.BigTextStyle().bigText(text)).setCategory(NotificationCompat.CATEGORY_MESSAGE)
+                .setPriority(if (quiet) NotificationCompat.PRIORITY_LOW else NotificationCompat.PRIORITY_DEFAULT)
+                .setVisibility(NotificationCompat.VISIBILITY_PRIVATE).setPublicVersion(publicVersion).setContentIntent(open)
+            if (quiet) builder.setSilent(true).setGroupAlertBehavior(NotificationCompat.GROUP_ALERT_SUMMARY)
+            manager.notify(tag, LIVE_NOTICE_ID, builder.build())
+            true
+        } catch (error: RuntimeException) {
+            Log.w(TAG, "live notice not shown: ${error.javaClass.simpleName}")
+            false
+        }
+    }
+
+    /** [tag] null: every one of them, because the account they belonged to is gone. */
+    fun cancelLiveNotice(tag: String?) {
+        try {
+            val manager = context.getSystemService(NotificationManager::class.java) ?: return
+            if (tag != null) manager.cancel(tag, LIVE_NOTICE_ID)
+            else for (posted in manager.activeNotifications) if (posted.id == LIVE_NOTICE_ID && posted.packageName == context.packageName) manager.cancel(posted.tag, posted.id)
+        } catch (error: RuntimeException) { Log.w(TAG, "live notice not cancelled: ${error.javaClass.simpleName}") }
+    }
+
     /**
      * Removes every alert of this app for [storedSessionId] that is still in the notification shade (either reply channel), found
      * from the platform's active notifications alone so it survives a process restart (alerts of the previous build, which carry no
@@ -132,6 +162,7 @@ class ReplyAlertNotifier(private val context: Context) : ReplyAlertPort {
     companion object {
         private const val TAG = "HermesVoiceReply"
         const val NOTIFICATION_ID = 7
+        private const val LIVE_NOTICE_ID = 49
 
         fun createChannel(context: Context) {
             val manager = context.getSystemService(NotificationManager::class.java)

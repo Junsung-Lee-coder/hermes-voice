@@ -18,7 +18,8 @@ class ReplayWiringContractTest {
     fun `the Phone grants playback focus eligibility only to the visible app or its foreground services on Android 15`() {
         val app = source("$phone/PhoneApp.kt")
         assertTrue(app.contains("focusEligible = ::playbackFocusEligible"))
-        assertTrue(app.contains("focusEligible(android.os.Build.VERSION.SDK_INT, activityVisible, PhoneRelayService.foregroundActive, PhoneWakeService.foregroundActive)"))
+        // Live's service counts too: it publishes running only after the platform accepted it (LiveSameSessionR54RoboTest's G02 exercises that).
+        assertTrue(app.contains("focusEligible(android.os.Build.VERSION.SDK_INT, activityVisible, PhoneRelayService.foregroundActive || com.rumi.hermesvoice.phone.live.PhoneLiveVoiceService.running != null, PhoneWakeService.foregroundActive)"))
         assertFalse("object existence is not foreground admission", app.contains("PhoneRelayService.running != null"))
         assertTrue(source("$phone/PhoneAudio.kt").contains("if (focusEligible()) continuation.resumeWithException(HermesPlaybackTransientException"))
     }

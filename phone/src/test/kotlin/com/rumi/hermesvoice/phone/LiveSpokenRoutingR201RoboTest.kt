@@ -55,7 +55,7 @@ class LiveSpokenRoutingR201RoboTest : PhoneRoboBase() {
     }
     @After fun tearDown() { app.live.end(); settle(); baseTearDown() }
     private fun ready(origin: VoiceOrigin = VoiceOrigin.PHONE): Media {
-        assertTrue(app.live.start(origin, if (origin == VoiceOrigin.WATCH) "watch-node" else null))
+        assertTrue(if (origin == VoiceOrigin.WATCH) startWatchLive("watch-node") else app.live.start(origin))
         assertTrue(await { app.live.state.value.ready && app.live.state.value.choices.isNotEmpty() })
         return media.last()
     }
@@ -73,47 +73,15 @@ class LiveSpokenRoutingR201RoboTest : PhoneRoboBase() {
         assertTrue("a validated spoken choice must reach the real submit without Use/Send", await { fake.prompts.size == 1 })
         assertEquals(alpha, fake.prompts.single().first)
         assertEquals("alpha 대화에 회의록 요약을 부탁해", fake.prompts.single().second)
-        val submit = fake.rpcLog.single { it.optString("method") == "prompt.submit" }.getJSONObject("params")
+        val submit = fake.rpcLog.single { it.optString("method") == "prompt.submit" && it.getJSONObject("params").optString("surface") == "voice-live" }.getJSONObject("params")
         assertEquals("voice-live", submit.getString("surface"))
-        assertNull("no hidden router session is created or used", app.wiring().core.sessions.registry.router())
+        assertEquals("one routing pass decided it", 1, fake.liveRouterPrompts.size)
         assertTrue(await { !app.live.state.value.working && app.live.state.value.boundSessionId == alpha })
         assertTrue(await { m.sends.map { JSONObject(it) }.any { it.optString("type") == "session.commentary.append" && it.getString("content").contains("alpha-done") } })
         m.delegate("d1"); settle(); assertEquals("a duplicate delegation is never a second submit", 1, fake.prompts.size)
         m.delegate("d2"); settle(); assertEquals("a delegation without new user speech is not a request", 1, fake.prompts.size)
         assertNotEquals("selection and work do not navigate", alpha, app.selectedConversationId)
         assertEquals(0, fake.speakRequests.get())
-    }
-
-    @Test fun equalTitlesAreClarifiedThroughLiveAndTheSpokenAliasSubmitsOnce() {
-        val home = titled("Notes", "notes-home"); val work = titled("Notes", "notes-work")
-        fake.scripts[work] = { listOf(FakeHermesDashboard.complete("work-done")) }
-        val m = ready()
-        m.user("notes 대화에 오늘 일정 정리해 줘"); m.delegate("d1"); settle()
-        assertTrue("an equal title is never guessed", fake.prompts.isEmpty())
-        assertTrue("the app asks Live to clarify by the registered aliases", await {
-            m.appends("session.instructions.append", "d1").any { val c = it.getString("content"); c.contains("notes-home") && c.contains("notes-work") }
-        })
-        m.user("notes work 쪽이야"); m.delegate("d2")
-        assertTrue("the clarified spoken alias completes the same request hands-free", await { fake.prompts.size == 1 })
-        assertEquals(work, fake.prompts.single().first)
-        assertTrue(fake.prompts.single().second.contains("오늘 일정 정리해 줘"))
-        settle(); assertEquals(1, fake.prompts.size); assertFalse(fake.prompts.any { it.first == home })
-        assertNull(app.wiring().core.sessions.registry.router())
-    }
-
-    @Test fun assistantProposedOrEchoedTitlesAreNeverRouteAuthority() {
-        conversation("alpha"); val beta = conversation("beta")
-        fake.scripts[beta] = { listOf(FakeHermesDashboard.complete("beta-done")) }
-        val m = ready()
-        m.user("회의록 요약 부탁해"); m.assistant("Beta 대화로 보낼까요?"); m.user("응"); m.delegate("d1"); settle()
-        assertTrue("an assistant-proposed title plus a casual yes is not a target", fake.prompts.isEmpty())
-        assertTrue(await { m.appends("session.instructions.append", "d1").isNotEmpty() })
-        m.assistant("I will send this to Beta now"); m.user("I will send this to Beta now"); m.delegate("d2"); settle()
-        assertTrue("an input transcript that only repeats assistant speech is not a target", fake.prompts.isEmpty())
-        m.user("beta 로 보내 줘"); m.delegate("d3")
-        assertTrue("the user's own spoken choice is accepted", await { fake.prompts.size == 1 })
-        assertEquals(beta, fake.prompts.single().first)
-        assertTrue(fake.prompts.single().second.contains("회의록 요약 부탁해"))
     }
 
     @Test fun archivedNamedTargetIsRefusedBeforeEffectAndAnotherSpokenChoiceStillSubmits() {

@@ -8,6 +8,7 @@ import com.rumi.hermesvoice.core.SessionNotOwnedException
 import com.rumi.hermesvoice.core.net.ArchivedFilter
 import com.rumi.hermesvoice.core.net.HermesConversationPort
 import com.rumi.hermesvoice.core.net.HistoryPage
+import com.rumi.hermesvoice.core.net.LiveSubmitAuthority
 import com.rumi.hermesvoice.core.net.OutgoingAttachment
 import com.rumi.hermesvoice.core.net.SessionRuntimeException
 import com.rumi.hermesvoice.core.net.SessionRuntimeSpec
@@ -57,11 +58,17 @@ interface HermesSessionsApi {
 }
 
 object AppSources {
-    /** Every conversation this app creates is tagged with this Hermes `source`. */
+    /** Immutable markers of sessions created by older app builds. */
     const val CONVERSATION = "recorder-phone"
 
-    /** The routing session gets its own source (and is created hidden) so it never shows in conversation lists. */
     const val ROUTER = "recorder-phone-router"
+    const val CANONICAL_CONVERSATION = "desktop"
+    const val CANONICAL_ROUTER = "tool"
+
+    internal fun accepts(createdSource: String?, role: OwnedRole, locallyCreated: Boolean): Boolean = when (role) {
+        OwnedRole.CONVERSATION -> createdSource == CONVERSATION || (locallyCreated && createdSource == CANONICAL_CONVERSATION)
+        OwnedRole.ROUTER -> createdSource == ROUTER || (locallyCreated && createdSource == CANONICAL_ROUTER)
+    }
 }
 
 enum class OwnedRole { CONVERSATION, ROUTER }
@@ -89,8 +96,8 @@ class RouterCreateException(val reason: String, message: String) : HermesExcepti
 
 /**
  * One session this app created, by its exact stored id. [alias] is how the voice router may name
- * it. For the routing session, [contract] is the routing contract version its hidden seed was
- * written for, and [retired] marks one that was replaced by a newer one (kept: its history stays
+ * it. For the routing session, [contract] is the routing contract version at creation,
+ * and [retired] marks one that was replaced by a newer one (kept: its history stays
  * on the dashboard and it is still this app's, but it is never used again).
  */
 data class OwnedSession(
@@ -105,10 +112,23 @@ data class OwnedSession(
     val retired: Boolean = false,
     /** For the routing session: the [SessionRuntimeSpec.key] verified on it, "" before that. */
     val modelSpec: String = "",
+    /** The ids this conversation had before the server's own compression edges moved it, newest last. */
+    val formerIds: List<String> = emptyList(),
+    /** Durable provenance for canonical source labels shared with other clients. */
+    val locallyCreated: Boolean = false,
 ) {
     fun toJson(): JSONObject = JSONObject().put("id", storedSessionId).put("role", role.name).put("title", title)
         .put("alias", alias).put("description", description).put("archived", archived).put("created_at_ms", createdAtMs)
         .put("contract", contract).put("retired", retired).put("model_spec", modelSpec)
+        .put("locally_created", locallyCreated)
+        .also { json ->
+            if (formerIds.isNotEmpty()) {
+                json.put("former_ids", JSONArray().apply { formerIds.forEach { put(it) } })
+            }
+        }
+
+    /** This conversation under its compression continuation's id, remembering the one it leaves. */
+    fun continuedAs(id: String): OwnedSession = copy(storedSessionId = id, formerIds = (formerIds + storedSessionId).takeLast(MAX_FORMER_IDS))
 
     companion object {
         /** Strict on what identifies a session: a missing or blank id, or an unknown role, is a corrupt entry. */
@@ -123,7 +143,10 @@ data class OwnedSession(
             contract = json.optInt("contract", 1),
             retired = json.optBoolean("retired"),
             modelSpec = json.optString("model_spec"),
+            locallyCreated = json.optBoolean("locally_created"),
+            formerIds = json.optJSONArray("former_ids")?.let { a -> (0 until a.length()).map { a.getString(it) } }.orEmpty(),
         )
+        private const val MAX_FORMER_IDS = 16
     }
 }
 
@@ -245,15 +268,17 @@ data class TurnCreateRecord(
     val description: String,
     val storedSessionId: String = "",
     val createdAtMs: Long = 0L,
+    /** What the router wrote for this conversation, so a replayed turn delivers the same words. */
+    val request: String = "",
 ) {
     fun toJson(): JSONObject = JSONObject().put("turn_id", turnId).put("state", state.name).put("title", title)
-        .put("alias", alias).put("description", description).put("id", storedSessionId).put("created_at_ms", createdAtMs)
+        .put("alias", alias).put("description", description).put("id", storedSessionId).put("created_at_ms", createdAtMs).put("request", request)
 
     companion object {
         fun fromJson(json: JSONObject): TurnCreateRecord = TurnCreateRecord(
             json.getString("turn_id").also { require(it.isNotBlank()) { "blank turn id" } },
             TurnCreateState.valueOf(json.getString("state")), json.optString("title"), json.optString("alias"),
-            json.optString("description"), json.optString("id"), json.optLong("created_at_ms"))
+            json.optString("description"), json.optString("id"), json.optLong("created_at_ms"), json.optString("request"))
     }
 }
 
@@ -350,6 +375,11 @@ class AppSessionRepository(
 ) {
     internal var onConversationCreated: suspend (String) -> Unit = {}
     internal var onConversationVerified: suspend (String,Double) -> Unit = { _,_ -> }
+    /** After a compression rekey is durable: the old id and its continuation, moved only along the server's own compression edge. */
+    internal var onConversationRekeyed: suspend (String,String) -> Unit = { _,_ -> }
+    /** The id a compression rekey moved this conversation to, by the registry's durable record; the same id otherwise. */
+    fun continuationOf(storedSessionId: String): String =
+        registry.all().firstOrNull { it.role == OwnedRole.CONVERSATION && storedSessionId in it.formerIds }?.storedSessionId ?: storedSessionId
     private val verifiedSources = HashSet<String>()
     private val ineligible = HashSet<String>()
     private val journal = TurnCreateJournal(registry.store)
@@ -401,11 +431,11 @@ class AppSessionRepository(
      *    committed (if that fails, the turn ends; after a restart it resumes from CREATED).
      * A repeated call for the same turn returns the same conversation. If an earlier attempt may or
      * may not have created a session, it fails closed as `create_ambiguous` rather than create a
-     * second one: the server offers no idempotency key or lookup for `session.create`. The alias
-     * is the router's suggestion, or that plus a suffix derived from the turn id when it is
+     * second one. The journal records the intent before the RPC and only registers a confirmed
+     * create result. The alias is the router's suggestion, or that plus a suffix derived from the turn id when it is
      * already in use; an existing conversation is never reused in its place.
      */
-    suspend fun createForTurn(turnId: String, intent: CreateIntent): OwnedSession = lock.withLock {
+    suspend fun createForTurn(turnId: String, intent: CreateIntent, request: String = ""): OwnedSession = lock.withLock {
         journal.find(turnId)?.let { record ->
             if (record.state == TurnCreateState.PENDING) {
                 throw RecipientCreateException("create_ambiguous",
@@ -419,10 +449,10 @@ class AppSessionRepository(
         }
         val alias = uniqueAlias(intent.alias, turnId, current.map { it.alias }.toSet())
         val title = TextSanitizer.clean(intent.title).take(MAX_TITLE_CHARS)
-        val pending = TurnCreateRecord(turnId, TurnCreateState.PENDING, title, alias, DestinationAllowlist.cleanDescription(intent.description))
+        val pending = TurnCreateRecord(turnId, TurnCreateState.PENDING, title, alias, DestinationAllowlist.cleanDescription(intent.description), request = request)
         withContext(io) { journal.put(pending) }
         val created = try {
-            conversations.create(AppSources.CONVERSATION, title, CONVERSATION_SEED, hidden = false)
+            conversations.create(AppSources.CONVERSATION, title, "", hidden = false)
         } catch (error: CancellationException) {
             throw error
         } catch (error: Exception) {
@@ -443,10 +473,10 @@ class AppSessionRepository(
     /** The [RecipientCreator] the voice orchestrator uses: creation only ever goes through this repository. */
     fun recipientCreator(): RecipientCreator = object : RecipientCreator {
         override fun previous(turnId: String): PriorCreate? = journal.find(turnId)?.let {
-            PriorCreate(CreateIntent(it.title, it.alias, it.description), it.state == TurnCreateState.SUBMITTED)
+            PriorCreate(CreateIntent(it.title, it.alias, it.description), it.state == TurnCreateState.SUBMITTED, it.request)
         }
 
-        override suspend fun create(turnId: String, intent: CreateIntent): CreatedRecipient = createForTurn(turnId, intent).let {
+        override suspend fun create(turnId: String, intent: CreateIntent, request: String): CreatedRecipient = createForTurn(turnId, intent, request).let {
             CreatedRecipient(DestinationEntry(it.alias, it.storedSessionId, it.description.ifBlank { it.title }), it.title)
         }
 
@@ -471,6 +501,19 @@ class AppSessionRepository(
      * destination must still be this app's conversation, not archived here or on the dashboard.
      */
     suspend fun requireDeliverable(storedSessionId: String) {
+        deliverableConversation(storedSessionId, exact = false)
+    }
+
+    /** Local custody at the gateway send boundary, after the fresh dashboard check. */
+    fun stillOwnsLiveSelection(storedSessionId: String): Boolean =
+        currentLiveSelection(storedSessionId) != null
+
+    private fun currentLiveSelection(storedSessionId: String) = registry.find(storedSessionId)?.takeIf {
+        it.role == OwnedRole.CONVERSATION && !it.archived && !it.retired
+    }
+
+    /** Exact selected chat and its current display metadata, verified without a catalogue scan. */
+    suspend fun deliverableConversation(storedSessionId: String, exact: Boolean = true): AppConversation {
         val owned = registry.find(storedSessionId)
         if (owned == null || owned.role != OwnedRole.CONVERSATION) throw SessionNotOwnedException("session was not created by this app")
         if (owned.archived) throw SessionNotOwnedException("the conversation '${owned.alias}' was archived; nothing was sent")
@@ -478,8 +521,15 @@ class AppSessionRepository(
         val row = verdict.row ?: throw SessionNotOwnedException("session no longer exists on the dashboard")
         markEligibility(storedSessionId, verdict.eligible)
         if (!verdict.eligible) throw SessionNotOwnedException(NOT_MARKED)
-        verdict.row?.let { onConversationVerified(storedSessionId,it.lastActive) }
+        if (!exact) onConversationVerified(storedSessionId, row.lastActive)
         if (row.archived) throw SessionNotOwnedException("the conversation '${owned.alias}' was archived; nothing was sent")
+        if (!exact) return AppConversation(owned, row)
+        if (row.endReason == COMPRESSION)
+            throw SessionNotOwnedException("the selected conversation moved; nothing was sent")
+        val current = currentLiveSelection(storedSessionId)
+            ?: throw SessionNotOwnedException("the selected conversation changed; nothing was sent")
+        onConversationVerified(storedSessionId, row.lastActive)
+        return AppConversation(current, row)
     }
 
     /**
@@ -498,7 +548,7 @@ class AppSessionRepository(
             throw RecipientCreateException("create_unverified", "create_unverified: the dashboard returned an unusable session id")
         }
         val row = api.getSession(record.storedSessionId)
-        if (row == null || row.id != record.storedSessionId || row.archived || row.createdSource != AppSources.CONVERSATION) {
+        if (row == null || row.id != record.storedSessionId || row.archived || !AppSources.accepts(row.createdSource, OwnedRole.CONVERSATION, locallyCreated = true)) {
             throw RecipientCreateException("create_unverified", "create_unverified: the new conversation could not be verified on the dashboard")
         }
         val current = active(all)
@@ -508,7 +558,7 @@ class AppSessionRepository(
         // After a restart the journalled alias may have been taken meanwhile: never register a duplicate.
         val alias = uniqueAlias(record.alias, record.turnId, current.map { it.alias }.toSet())
         val session = OwnedSession(row.id, OwnedRole.CONVERSATION, record.title, alias, record.description,
-            archived = false, createdAtMs = record.createdAtMs)
+            archived = false, createdAtMs = record.createdAtMs, locallyCreated = true)
         withContext(io) { registry.put(session) }
         return session
     }
@@ -538,9 +588,9 @@ class AppSessionRepository(
         require(cleanDescription.length <= DestinationAllowlist.MAX_DESCRIPTION_CHARS) { "description is too long" }
         requireAliasFree(cleanAlias, exceptSessionId = null)
         requireRoom()
-        val created = conversations.create(AppSources.CONVERSATION, cleanTitle, CONVERSATION_SEED, hidden = false)
+        val created = conversations.create(AppSources.CONVERSATION, cleanTitle, "", hidden = false)
         val session = OwnedSession(created.storedSessionId, OwnedRole.CONVERSATION, cleanTitle, cleanAlias, cleanDescription,
-            archived = false, createdAtMs = clock())
+            archived = false, createdAtMs = clock(), locallyCreated = true)
         withContext(io) { registry.put(session) }
         onConversationCreated(session.storedSessionId)
         session
@@ -548,8 +598,7 @@ class AppSessionRepository(
 
     /**
      * The persistent routing session: created hidden with the router source on first use, then
-     * reused. One whose seed was written for an older routing contract is replaced ONCE by a new
-     * hidden session seeded for the current contract:
+     * reused. A router registered under an older contract gets one replacement attempt:
      * - a marker is committed before the new session is created; if the app stops before the
      *   result is saved, the marker stays and the replacement is not tried again (whether a session
      *   was created is unknown), so the old routing session keeps being used. Every prompt restates
@@ -597,8 +646,8 @@ class AppSessionRepository(
         }
         val spec = routerRuntime
         val created = try {
-            if (spec != null) conversations.create(AppSources.ROUTER, "Hermes Voice router", RoutingContract.ROUTER_SEED, hidden = true, spec)
-            else conversations.create(AppSources.ROUTER, "Hermes Voice router", RoutingContract.ROUTER_SEED, hidden = true)
+            if (spec != null) conversations.create(AppSources.ROUTER, "Hermes Voice router", "", hidden = true, spec)
+            else conversations.create(AppSources.ROUTER, "Hermes Voice router", "", hidden = true)
         } catch (error: CancellationException) {
             throw error
         } catch (error: Exception) {
@@ -610,13 +659,14 @@ class AppSessionRepository(
         if (current != null) {
             // A replacement is adopted only if its row reads back as this app's routing session; otherwise the old one stays.
             val row = runCatching { api.getSession(created.storedSessionId) }.getOrNull()
-            if (row == null || row.id != created.storedSessionId || row.createdSource != AppSources.ROUTER) return current
+            if (row == null || row.id != created.storedSessionId || !AppSources.accepts(row.createdSource, OwnedRole.ROUTER, locallyCreated = true)) return current
             synchronized(verifiedSources) { verifiedSources += "${AppSources.ROUTER}|${row.id}" }
         }
         // The create reported the pinned model back: recorded. Otherwise it is switched and read back before first use.
-        val pinned = spec != null && created.model == spec.model && (created.provider.isEmpty() || created.provider == spec.provider)
+        val pinned = spec != null && created.model == spec.model && created.provider == spec.provider &&
+            created.reasoningEffort == spec.reasoningEffort
         val router = OwnedSession(created.storedSessionId, OwnedRole.ROUTER, "Hermes Voice router", "", "",
-            archived = false, createdAtMs = clock(), contract = RoutingContract.VERSION, modelSpec = if (pinned) spec!!.key else "")
+            archived = false, createdAtMs = clock(), contract = RoutingContract.VERSION, modelSpec = if (pinned) spec!!.key else "", locallyCreated = true)
         if (pinned) diagnostic("router_model=created spec=${spec!!.key}")
         withContext(io) {
             registry.replaceAll { all ->
@@ -936,7 +986,7 @@ class AppSessionRepository(
                         directlyEligible(row)
                     }
                     if (ok) {
-                        confirmed[row.id] = (if (row.id == entry.storedSessionId) entry else entry.copy(storedSessionId = row.id)) to row
+                        confirmed[row.id] = (if (row.id == entry.storedSessionId) entry else entry.continuedAs(row.id)) to row
                         if (row.id != entry.storedSessionId) rekeys[entry.storedSessionId] = row.id
                     } else if (judgeFailures == failuresBefore) {
                         revoked += entry.storedSessionId
@@ -981,9 +1031,10 @@ class AppSessionRepository(
                 if (rekeys.isNotEmpty() || adopted.isNotEmpty()) {
                     withContext(io) {
                         registry.replaceAll { current ->
-                            current.map { entry -> rekeys[entry.storedSessionId]?.let { entry.copy(storedSessionId = it) } ?: entry } + adopted.values
+                            current.map { entry -> rekeys[entry.storedSessionId]?.let { entry.continuedAs(it) } ?: entry } + adopted.values
                         }
                     }
+                    for ((old, continuation) in rekeys) onConversationRekeyed(old, continuation)
                 }
                 removed += revoked
                 removed += rekeys.keys
@@ -1054,6 +1105,28 @@ class AppSessionRepository(
         return readWithRetries(ReadOp.RECONCILIATION) { api.getReconciliationMessages(storedSessionId,limit,offset) }
     }
 
+    /** See [HermesConversationPort.followSessionReplies]; only one of our own conversations can be followed. */
+    suspend fun followSessionReplies(storedSessionId: String, onReply: suspend () -> Unit) {
+        verifyConversation(storedSessionId)
+        conversations.followSessionReplies(storedSessionId, onReply)
+    }
+
+    /**
+     * The routing session this app registered for this account and profile, read as a conversation; null when none is registered (nothing is ensured or created to open it). The marker is
+     * read fresh on every call: a registered id whose row is gone or no longer marked as this app's router is refused before its messages are asked for. Read only: no retag, no session
+     * list change, and the ordinary [history] still refuses this id.
+     */
+    suspend fun routerHistory(limit: Int = 50, offset: Int = 0): HistoryPage? {
+        val router = registry.router() ?: return null
+        val row = readWithRetries(ReadOp.DETAIL) { api.getSession(router.storedSessionId) }
+        if (row == null || row.id != router.storedSessionId || !AppSources.accepts(row.createdSource, OwnedRole.ROUTER, router.locallyCreated)) {
+            throw SessionNotOwnedException("session is not the app's routing session (created_source)")
+        }
+        val page = readWithRetries(ReadOp.HISTORY) { api.getMessages(router.storedSessionId, limit, offset) }
+        if (page.sessionId != router.storedSessionId) throw SessionNotOwnedException("session is not the app's routing session")
+        return page.copy(messages = page.messages.map { it.copy(text = RoutingContract.displayText(it.role, it.text)) })
+    }
+
     /** Archives, or unarchives when the alias is still free and there is room; a clash is refused. */
     suspend fun setArchived(storedSessionId: String, archived: Boolean): OwnedSession = lock.withLock {
         verifyConversation(storedSessionId)
@@ -1083,11 +1156,15 @@ class AppSessionRepository(
         return conversations.submit(storedSessionId, text.trim(), attachments)
     }
 
-    /** Live has no hidden router: validate the explicit binding through the same destination authority. */
+    /** A Live delegation uses the same destination checks as other voice work. */
     suspend fun sendLive(storedSessionId: String, text: String, context: String): SubmittedTurn {
         require(text.isNotBlank())
-        requireDeliverable(storedSessionId)
-        return conversations.submitLive(storedSessionId, com.rumi.hermesvoice.core.voice.VoiceTurnPrompt.compose(text), context.takeLast(6000))
+        val selected = coroutineContext[LiveSubmitAuthority]?.exactStoredSessionId
+        if (selected != null && selected != storedSessionId)
+            throw SessionNotOwnedException("the selected conversation changed; nothing was sent")
+        deliverableConversation(storedSessionId, exact = selected != null)
+        val message = if (selected != null) text else com.rumi.hermesvoice.core.voice.VoiceTurnPrompt.compose(text)
+        return conversations.submitLive(storedSessionId, message, context.takeLast(6000))
     }
 
     /** The voice router's allowlist: our unarchived conversations (possibly none: the router may then ask for one); no router for a routing-off turn. */
@@ -1126,7 +1203,7 @@ class AppSessionRepository(
             val owned = registry.find(storedSessionId) ?: throw SessionNotOwnedException("session was not created by this app")
             if (owned.role == OwnedRole.ROUTER) {
                 if (owned.retired) throw SessionNotOwnedException("that routing session is no longer used")
-                verifySource(storedSessionId, AppSources.ROUTER, false)
+                verifyRouterSource(owned)
             } else {
                 if (owned.archived) throw SessionNotOwnedException("the conversation '${owned.alias}' was archived; nothing was sent")
                 verifyConversation(storedSessionId)
@@ -1161,11 +1238,12 @@ class AppSessionRepository(
         synchronized(ineligible) { if (eligible) ineligible -= storedSessionId else ineligible += storedSessionId }
     }
 
-    private suspend fun verifySource(storedSessionId: String, source: String, force: Boolean) {
-        val key = "$source|$storedSessionId"
-        if (!force && synchronized(verifiedSources) { key in verifiedSources }) return
+    private suspend fun verifyRouterSource(router: OwnedSession) {
+        val storedSessionId = router.storedSessionId
+        val key = "${AppSources.ROUTER}|$storedSessionId"
+        if (synchronized(verifiedSources) { key in verifiedSources }) return
         val row = api.getSession(storedSessionId) ?: throw SessionNotOwnedException("session no longer exists on the dashboard")
-        if (row.id != storedSessionId || row.createdSource != source) {
+        if (row.id != storedSessionId || !AppSources.accepts(row.createdSource, OwnedRole.ROUTER, router.locallyCreated)) {
             throw SessionNotOwnedException("session is not the app's routing session (created_source)")
         }
         synchronized(verifiedSources) { verifiedSources += key }
@@ -1178,7 +1256,7 @@ class AppSessionRepository(
      * when it is the tip of a compression, of the root of its compression lineage, walked through the server's own compression
      * edge (parent ended with end_reason compression and the child started at or after it). A parent that is not such an edge,
      * a missing parent, a cycle or too long a chain is never followed. A missing, blank or different created_source (the routing
-     * marker included) is never eligible; neither the mutable `source` nor the local registry is consulted.
+     * marker included) is never eligible. A shared canonical label requires locally created custody for the row or its verified lineage.
      */
     private suspend fun judge(storedSessionId: String): Verdict {
         val row = readWithRetries(ReadOp.DETAIL) { api.getSession(storedSessionId) } ?: return Verdict(null, emptyList(), false)
@@ -1193,7 +1271,7 @@ class AppSessionRepository(
             chain += parentId
             root = parent
         }
-        return Verdict(row, chain, directlyEligible(root))
+        return Verdict(row, chain, directlyEligible(root, chain))
     }
 
     private fun isCompressionEdge(parent: StoredSession, child: StoredSession): Boolean {
@@ -1201,7 +1279,13 @@ class AppSessionRepository(
         return parent.endReason == COMPRESSION && child.startedAt >= ended
     }
 
-    private fun directlyEligible(row: StoredSession): Boolean = row.createdSource == AppSources.CONVERSATION
+    private fun directlyEligible(row: StoredSession, lineage: List<String> = row.lineageIds): Boolean =
+        AppSources.accepts(row.createdSource, OwnedRole.CONVERSATION,
+            locallyCreated = row.createdSource == AppSources.CANONICAL_CONVERSATION &&
+                registry.all().any { entry ->
+                    entry.role == OwnedRole.CONVERSATION && entry.locallyCreated &&
+                        (entry.storedSessionId == row.id || entry.storedSessionId in lineage || row.id in entry.formerIds)
+                })
 
     private fun aliasFromTitle(title: String): String =
         TextSanitizer.clean(title).lowercase(Locale.ROOT).replace(Regex("[^a-z0-9_-]+"), "-").trim('-', '_').take(32).trim('-', '_').ifEmpty { "session" }
@@ -1226,9 +1310,5 @@ class AppSessionRepository(
 
         /** Set (to the contract version) before an old routing session is replaced; see [ensureRoutingSession]. */
         const val KEY_ROUTER_MIGRATION = "router_migration_started"
-        const val CONVERSATION_SEED =
-            "This conversation was created by the Hermes Voice phone app. User turns may be voice transcripts " +
-                "(speech-to-text, so expect recognition errors) and replies may be read aloud: prefer short, " +
-                "plain-spoken answers without markdown tables or code unless asked."
     }
 }

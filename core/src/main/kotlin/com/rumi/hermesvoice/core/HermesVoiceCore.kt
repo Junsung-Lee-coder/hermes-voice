@@ -31,13 +31,14 @@ import com.rumi.hermesvoice.core.watchlink.WatchAckRegistry
 import com.rumi.hermesvoice.core.watchlink.WatchFailureOutbox
 import com.rumi.hermesvoice.core.watchlink.WatchTurnIntake
 import java.io.IOException
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.isActive
 import okhttp3.OkHttpClient
 
 /** Result of a text-chat send; the transcript itself is re-read from history after the turn. */
 sealed class ChatSendResult {
-    data class Replied(val text: String, val status: String?, val rowId: Long? = null) : ChatSendResult()
+    data class Replied(val text: String, val status: String?, val rowId: Long? = null, val messageUid: String = "") : ChatSendResult()
 
     /** Hermes accepted the message but its reply could not be attributed (busy session); refresh history later. */
     data class Accepted(val submitStatus: String) : ChatSendResult()
@@ -56,13 +57,15 @@ sealed class ChatSendResult {
         val sessionInUse: Boolean = false,
         /** Typed delivery truth, never inferred from wording. Only NOT_SENT can offer same-request Retry. */
         val delivery: SendDelivery = if (acceptanceObserved) SendDelivery.ACCEPTED else SendDelivery.NOT_SENT,
+        /** The turn was accepted and only its reader failed: its final can still arrive through history. */
+        val replyMayStillArrive: Boolean = false,
     ) : ChatSendResult()
 }
 
 /** Text chat into an app-owned conversation. Replies are shown; they are spoken only through a connected headset with "Use headset" on. */
 class ChatService(
     private val sessions: AppSessionRepository,
-    private val replyTimeoutMs: Long = 15 * 60_000L,
+    private val replyTimeoutMs: Long = 30 * 60_000L,
     /** Told of each final text answer received (never spoken, so always unheard); one send, one identity. */
     private val finalReply: (com.rumi.hermesvoice.core.notify.FinalReply) -> Unit = {},
     private val newSendId: () -> String = { java.util.UUID.randomUUID().toString() },
@@ -83,7 +86,12 @@ class ChatService(
     private val deliver: com.rumi.hermesvoice.core.notify.ReplyDelivery? = null,
     private val namespace: () -> String? = { null },
     private val liveMode: () -> Boolean = { false },
+    /** C138 (review137 F2): told (by its conversation's stored id) when an accepted request's reply wait ended without its reply: the
+     *  connection was lost, or its events can no longer be replayed. The reply may still be, or already be, in the conversation's history. */
+    private val replyOwed: (String) -> Unit = {},
 ) {
+    private fun owed(storedSessionId: String) { runCatching { replyOwed(storedSessionId) } }
+
     private fun handOff(reply: com.rumi.hermesvoice.core.notify.FinalReply, handled: () -> Unit) {
         val delivery = deliver
         runCatching {
@@ -132,7 +140,8 @@ class ChatService(
                 status = classified.status, opaqueRef = true)
             return ChatSendResult.Failed(reason, classified.fail == com.rumi.hermesvoice.core.diag.DiagFail.AUTH && error is HermesAuthRequiredException,
                 stage, classified.cause, acceptanceObserved, sessionInUse = error is com.rumi.hermesvoice.core.SessionInUseException,
-                delivery = if (acceptanceObserved) SendDelivery.ACCEPTED else if (error is HermesPromptUncertainException) SendDelivery.POSSIBLY_SENT else SendDelivery.NOT_SENT)
+                delivery = if (acceptanceObserved) SendDelivery.ACCEPTED else if (error is HermesPromptUncertainException) SendDelivery.POSSIBLY_SENT else SendDelivery.NOT_SENT,
+                replyMayStillArrive = acceptanceObserved && (error !is HermesException || error.replyMayStillArrive()))
         }
 
         /** A cancellation: the user's Stop when this coroutine is cancelled, otherwise an internal timeout that is a failure. */
@@ -157,17 +166,17 @@ class ChatService(
     }
 
     /** Same accepted/maybe-accepted custody, recovery and final-alert path; Live speech is NOT playback confirmation. */
-    suspend fun sendLive(storedSessionId: String, text: String, context: String, onAccepted: () -> Unit = {}, origin:VoiceOrigin=VoiceOrigin.PHONE, watchNode:String?=null): ChatSendResult {
+    suspend fun sendLive(storedSessionId: String, text: String, context: String, onAccepted: () -> Unit = {}, origin:VoiceOrigin=VoiceOrigin.PHONE, watchNode:String?=null, workId:String?=null): ChatSendResult {
         val trace = com.rumi.hermesvoice.core.diag.DiagTrace()
         val probe = Probe(diag, com.rumi.hermesvoice.core.diag.DiagModality.TEXT, trace)
         probe.begin(0)
-        return kotlinx.coroutines.withContext(trace) { sendTraced(probe, storedSessionId, text, emptyList(), onAccepted, context, origin=origin, watchNode=watchNode) }
+        return kotlinx.coroutines.withContext(trace) { sendTraced(probe, storedSessionId, text, emptyList(), onAccepted, context, origin=origin, watchNode=watchNode, workId=workId) }
     }
 
-    private suspend fun sendTraced(probe: Probe, storedSessionId: String, text: String, attachments: List<OutgoingAttachment>, onAccepted: () -> Unit, liveContext: String? = null, suppressTts: Boolean = false, origin:VoiceOrigin=VoiceOrigin.PHONE, watchNode:String?=null): ChatSendResult {
+    private suspend fun sendTraced(probe: Probe, storedSessionId: String, text: String, attachments: List<OutgoingAttachment>, onAccepted: () -> Unit, liveContext: String? = null, suppressTts: Boolean = false, origin:VoiceOrigin=VoiceOrigin.PHONE, watchNode:String?=null, workId:String?=null): ChatSendResult {
         val sendNamespace = namespace()
         // One identity for this send, fixed before anything is submitted: the live reply and a recovered one are the same decision.
-        val sendId = "chat-${newSendId()}"
+        val sendId = "chat-${workId ?: newSendId()}"
         val turn: SubmittedTurn = try {
             if (liveContext == null) sessions.sendMessage(storedSessionId, text, attachments) else sessions.sendLive(storedSessionId, text, liveContext)
         } catch (error: HermesPromptUncertainException) {
@@ -200,7 +209,7 @@ class ChatService(
                 handOff(com.rumi.hermesvoice.core.notify.FinalReply(com.rumi.hermesvoice.core.notify.ReplyAlert.identityOf(sendId, "notice"), storedSessionId,
                     origin, heard = false, cancelled = false, source = com.rumi.hermesvoice.core.notify.FinalReplySource.TEXT,
                     text = error.message!!, quiet = runCatching { privateOutput() }.getOrDefault(false), noticeTitle = AcceptedTurnReconciler.NOTICE_TITLE, namespace = sendNamespace, watchNode=watchNode)) {}
-                return probe.failed(error, error.message!!, true)
+                return probe.failed(error, error.message!!, true).copy(replyMayStillArrive = false)
             }
             return ChatSendResult.Accepted(turn.submitStatus)
         }
@@ -256,7 +265,7 @@ class ChatService(
                     }
                 }
                 probe.completed()
-                ChatSendResult.Replied(received.text, received.status, received.finalRowId)
+                ChatSendResult.Replied(received.text, received.status, received.finalRowId, received.messageUid)
             } ?: ChatSendResult.Accepted(turn.submitStatus)
         } catch (error: HermesException) {
             if (!error.replyMayStillArrive()) {
@@ -269,9 +278,11 @@ class ChatService(
                     accepted?.settle(sendId)
                 }
             }
-            probe.failed(error, "sent, but the reply failed: ${error.message}", true)
+            if (turn.acceptance != null && error !is com.rumi.hermesvoice.core.HermesTurnFailedException) owed(storedSessionId)
+            probe.failed(error, "sent, but the reply failed: ${error.message}", true).let { if (turn.acceptance == null) it.copy(replyMayStillArrive = false) else it }
         } catch (error: IOException) {
-            probe.failed(error, "sent, but the connection dropped: ${error.javaClass.simpleName}", true)
+            if (turn.acceptance != null) owed(storedSessionId)
+            probe.failed(error, "sent, but the connection dropped: ${error.javaClass.simpleName}", true).let { if (turn.acceptance == null) it.copy(replyMayStillArrive = false) else it }
         } catch (error: kotlinx.coroutines.CancellationException) {
             probe.interrupted(error)
             throw error
@@ -347,15 +358,30 @@ class HermesVoiceCore(
     replyNamespace: () -> String? = { null },
     onConversationCreated: suspend (String) -> Unit = {},
     onConversationVerified: suspend (String,Double) -> Unit = { _,_ -> },
+    onConversationRekeyed: suspend (String,String) -> Unit = { _,_ -> },
     replyGeneration: Long? = null,
+    /** Told what the accepted-turn reconciler found for each Live send, by that send's identity. */
+    liveOutcome: ((com.rumi.hermesvoice.core.net.AcceptedTurn, com.rumi.hermesvoice.core.net.LiveTurnOutcome) -> Unit)? = null,
+    /** C138 (review137 F2): an accepted text or Live send's reply wait ended without its reply (see [ChatService]); by conversation. */
+    onReplyOwed: (String) -> Unit = {},
 ) {
+    private val acceptedStore = acceptedTurns
+    private val ownNamespace = replyNamespace
+
+    /** C138 (review137 F2): the conversations (stored ids) of this core's accepted requests whose reply is still owed, waited for here or not.
+     *  Read-only (the store's own expiry may rewrite it); empty when there is no store or it cannot be read. */
+    fun owedConversations(): Set<String> = runCatching {
+        val ns = ownNamespace()
+        acceptedStore?.pending()?.filter { it.namespace == ns }?.map { it.storedSessionId }?.toSet()
+    }.getOrNull().orEmpty()
+
     private val envelope: (com.rumi.hermesvoice.core.notify.FinalReply) -> com.rumi.hermesvoice.core.notify.FinalReply = { r ->
         if(replyGeneration==null) r else com.rumi.hermesvoice.core.notify.FinalReply(r.identity,r.storedSessionId,r.target,r.heard,r.cancelled,r.source,r.sink,r.text,r.quiet,r.noticeTitle,r.canonicalRowId,r.namespace,replyGeneration,r.watchNode)
     }
     private val finalReply: (com.rumi.hermesvoice.core.notify.FinalReply) -> Unit = { reply -> replyAlerts?.onFinalReply(envelope(reply)) }
     private val delivery: com.rumi.hermesvoice.core.notify.ReplyDelivery? = replyAlerts?.let { alerts -> { reply, done -> alerts.deliverAsync(envelope(reply), done) } }
     val sessions = AppSessionRepository(sessionsApi, conversations, registry, routerRuntime = routerRuntime,
-        diagnostic = { line -> voiceListener.onDiagnostic("", "router", line) }).also { it.onConversationCreated = onConversationCreated;it.onConversationVerified = onConversationVerified }
+        diagnostic = { line -> voiceListener.onDiagnostic("", "router", line) }).also { it.onConversationCreated = onConversationCreated;it.onConversationVerified = onConversationVerified;it.onConversationRekeyed = onConversationRekeyed }
     val chat: ChatService
     /** Arbitrates the wake phrase when both devices listen: one spoken wake episode, one admitted device. */
     val wakeAdmission = WakeAdmission(clock, settings::watchSettings,
@@ -369,7 +395,9 @@ class HermesVoiceCore(
     @Volatile var onWakeEpisode: (WakeEpisode) -> Unit = {}
     /** The transient activity slots of in-flight requests (typed and voice); the Phone screen observes it, nothing is stored. */
     val activity = com.rumi.hermesvoice.core.activity.ActivityFeed()
-    val orchestrator = VoiceTurnOrchestrator(speech, sessions.guardedPort(), config = ::voiceConfig, listener = voiceListener,
+    private val routerPort = sessions.guardedPort()
+    private val routerLock = kotlinx.coroutines.sync.Mutex()
+    val orchestrator = VoiceTurnOrchestrator(speech, routerPort, routerLock = routerLock, config = ::voiceConfig, listener = voiceListener,
         recipientCreator = sessions.recipientCreator(),
         admission = { request -> wakeAdmission.admitTurn(request.wakeTurn, request.origin, request.originNodeId, request.wakeClaimId) },
         laterScope = laterScope, laterWindowMs = laterWindowMs ?: VoiceTurnOrchestrator.LATER_WINDOW_MS,
@@ -382,7 +410,7 @@ class HermesVoiceCore(
         chat = ChatService(sessions, finalReply = finalReply, deliver = delivery,
             typedFinal = if (phoneSink == null) null else { turnId, storedSessionId, text, done -> orchestrator.speakTypedFinal(turnId, phoneSink, text, storedSessionId, done) },
             privateOutput = { headset?.output() != null }, activity = activity, diag = diag, accepted = acceptedTurns, namespace = replyNamespace,
-            liveMode = { settings.watchSettings().phoneLiveEnabled })
+            liveMode = { settings.watchSettings().phoneLiveEnabled }, replyOwed = onReplyOwed)
     }
 
     private val reconcileDelivery: (suspend (com.rumi.hermesvoice.core.notify.FinalReply) -> Boolean)? =
@@ -392,7 +420,7 @@ class HermesVoiceCore(
         }
 
     private val reconciler: AcceptedTurnReconciler? = acceptedTurns?.let { turns ->
-        laterScope?.let { scope -> AcceptedTurnReconciler(turns, sessions.guardedPort(), finalReply, { headset?.output() != null }, scope, deliver = reconcileDelivery, namespace = replyNamespace) }
+        laterScope?.let { scope -> AcceptedTurnReconciler(turns, sessions.guardedPort(), finalReply, { headset?.output() != null }, scope, deliver = reconcileDelivery, namespace = replyNamespace, liveOutcome = liveOutcome) }
     }
 
     /**
@@ -403,13 +431,66 @@ class HermesVoiceCore(
         reconciler?.reconcile()
     }
     val watchAcks = WatchAckRegistry()
-    /** A Watch turn's routing is the Phone's switch when its upload arrives; routing off uses the Watch's selection. */
+    /** With no Watch selection, use the Phone's routing switch when the upload arrives. */
     val watchIntake = WatchTurnIntake(orchestrator, watchAcks,
         routing = { upload -> TurnRouting.of(settings.routingEnabled, upload.target) },
         navigation = { settings.watchAutoNavigationApplies }, diag = diag, failures = watchFailures)
 
     init {
         reconcileAccepted()
+    }
+
+    /**
+     * One routing-agent pass for a Live delegation: Live's conversation goes in as data and a validated decision comes out. The router is only asked, so nothing here executes anything. Serial with every other routing turn,
+     * and a [boundSessionId] leaves that conversation as the only destination. Throws what the session and the gateway throw; a refused reply comes back [RoutingParseResult.Rejected].
+     */
+    suspend fun routeLive(ref: String, lines: List<com.rumi.hermesvoice.core.live.LiveRoutingLine>, processed: List<com.rumi.hermesvoice.core.live.LiveProcessedWork>, boundSessionId: String?, timeoutMs: Long, wakeSeed: Boolean = false): com.rumi.hermesvoice.core.voice.RoutingParseResult = routerLock.withLock {
+        val router = sessions.ensureRoutingSession()
+        val current = sessions.allowlist(router.storedSessionId)
+        val offered = current.entries.filter { boundSessionId == null || it.storedSessionId == boundSessionId }
+        val allowlist = com.rumi.hermesvoice.core.voice.DestinationAllowlist.create(offered, router.storedSessionId)
+        val bound = boundSessionId?.let { offered.firstOrNull()?.alias ?: return@withLock com.rumi.hermesvoice.core.voice.RoutingParseResult.Rejected("routing_bound_unavailable") }
+        val turn = routerPort.submit(router.storedSessionId, com.rumi.hermesvoice.core.voice.RoutingContract.buildLiveRoutingPrompt(ref, lines, processed, allowlist, bound, wakeSeed))
+        var reply: RecipientEvent.Complete? = null
+        try {
+            turn.collect(timeoutMs) { event -> if (event is RecipientEvent.Complete) reply = event }
+        } finally {
+            turn.release()
+        }
+        val done = reply ?: return@withLock com.rumi.hermesvoice.core.voice.RoutingParseResult.Rejected("routing_reply_missing")
+        com.rumi.hermesvoice.core.voice.RoutingContract.parseLive(done.text, done.status, allowlist, ref, allowCreate = boundSessionId == null)
+    }
+
+    /**
+     * One routing pass for a message typed in a new Phone chat (see [com.rumi.hermesvoice.core.voice.RoutingContract.buildTypedRoutingPrompt]):
+     * the same routing session, serial with every other routing turn under the same lock. [onAccepted] runs once the routing session accepted
+     * the typed words (the actual input acceptance), before the wait for its decision. Before that acceptance this throws what the session and
+     * the gateway throw; after it nothing is thrown but cancellation: a missing or unusable decision comes back as such. Nothing here executes
+     * a decision and nothing is ever asked twice.
+     */
+    suspend fun routeTyped(ref: String, message: String, earlier: List<Pair<String, String>>, onAccepted: () -> Unit,
+                           timeoutMs: Long = TYPED_ROUTING_TIMEOUT_MS): com.rumi.hermesvoice.core.voice.TypedRouteOutcome = routerLock.withLock {
+        val router = sessions.ensureRoutingSession()
+        val allowlist = sessions.synchronizedAllowlist(router.storedSessionId)
+        val turn = routerPort.submit(router.storedSessionId, com.rumi.hermesvoice.core.voice.RoutingContract.buildTypedRoutingPrompt(ref, message, earlier, allowlist))
+        runCatching { onAccepted() }
+        var reply: RecipientEvent.Complete? = null
+        val lost: Exception? = try {
+            turn.collect(timeoutMs) { event -> if (event is RecipientEvent.Complete) reply = event }
+            null
+        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            error
+        } finally {
+            turn.release()
+        }
+        val done = reply ?: return@withLock com.rumi.hermesvoice.core.voice.TypedRouteOutcome.Unanswered(
+            if (lost == null) "routing_reply_missing" else "routing_reply_lost_${lost.javaClass.simpleName}")
+        when (val parsed = com.rumi.hermesvoice.core.voice.RoutingContract.parseLive(done.text, done.status, allowlist, ref, allowCreate = true)) {
+            is com.rumi.hermesvoice.core.voice.RoutingParseResult.Rejected -> com.rumi.hermesvoice.core.voice.TypedRouteOutcome.Refused(parsed.reason)
+            is com.rumi.hermesvoice.core.voice.RoutingParseResult.Accepted -> com.rumi.hermesvoice.core.voice.TypedRouteOutcome.Decided(parsed.decision)
+        }
     }
 
     /**
@@ -423,6 +504,9 @@ class HermesVoiceCore(
     }
 
     companion object {
+        /** How long a typed routing pass waits for the routing session's decision once it accepted the words (the voice routing wait). */
+        const val TYPED_ROUTING_TIMEOUT_MS = 300_000L
+
         /** Production wiring against a real dashboard; [close] the returned connector when the endpoint changes. */
         fun connect(
             endpoint: HermesDashboardEndpoint,
@@ -440,7 +524,7 @@ class HermesVoiceCore(
             laterEnabled: () -> Boolean = { false },
             ownership: AudioOwnership = AudioOwnership(),
             laterSpeaker: (VoiceOrigin, Boolean) -> Unit = { _, _ -> },
-            /** The routing session's model setup limits (production: 90 s in all, a switch only with 5 s left, 2 s of it for the readback; tests may shorten them). */
+            /** The routing session's model setup limits (production: 180 s in all, a switch only with 5 s left, 2 s of it for the readback; tests may shorten them). */
             runtimeSetupLimits: RuntimeSetupLimits = RuntimeSetupLimits(),
             diag: com.rumi.hermesvoice.core.diag.DiagLog? = null,
             replyAlerts: com.rumi.hermesvoice.core.notify.ReplyAlerts? = null,
@@ -454,15 +538,25 @@ class HermesVoiceCore(
             replyNamespace: () -> String? = { null },
             onConversationCreated: suspend (String) -> Unit = {},
             onConversationVerified: suspend (String,Double) -> Unit = { _,_ -> },
+            onConversationRekeyed: suspend (String,String) -> Unit = { _,_ -> },
             replyGeneration: Long? = null,
+            liveOutcome: ((com.rumi.hermesvoice.core.net.AcceptedTurn, com.rumi.hermesvoice.core.net.LiveTurnOutcome) -> Unit)? = null,
+            /** C138 (review137 F2): a gateway socket was opened in place of a lost one (see [HermesGatewayConnector]). */
+            onGatewayReplaced: () -> Unit = {},
+            /** C138 (F2): an accepted request's reply wait ended without its reply (its conversation, by stored id); see [HermesVoiceCore]. */
+            onReplyOwed: (String) -> Unit = {},
+            liveProfileEnabled: Boolean = false,
+            livePostHistoryCounts: ((com.rumi.hermesvoice.core.net.LivePostHistoryCounts) -> Unit)? = null,
         ): Pair<HermesVoiceCore, HermesGatewayConnector> {
-            val dashboard = HermesDashboardClient(endpoint, http, tokens, settings.profile.ifBlank { null })
-            val connector = HermesGatewayConnector(dashboard, http)
-            val core = HermesVoiceCore(dashboard, dashboard, GatewayConversationPort(settings.profile.ifBlank { null }, runtimeSetupLimits) { connector.connection() }, registry, settings,
+            val selector = settings.profile
+            val dashboard = HermesDashboardClient(endpoint, http, tokens, selector, liveProfileEnabled, livePostHistoryCounts)
+            val connector = HermesGatewayConnector(dashboard, http, onGatewayReplaced)
+            val core = HermesVoiceCore(dashboard, dashboard, GatewayConversationPort(selector.trim().ifEmpty { null }, runtimeSetupLimits) { connector.connection() }, registry, settings,
                 voiceListener, clock, laterScope, laterWindowMs, laterWork, wakeListening, laterDeferMaxMs, laterEnabled, ownership, laterSpeaker, diag = diag, replyAlerts = replyAlerts, headset = headset, phoneSink = phoneSink,
                 sttPolicy = sttPolicy, recoveryClock = recoveryClock, audioPolicy = audioPolicy, unplayedStore = unplayedStore,
                 watchFailures = watchFailures, acceptedTurns = AcceptedTurnStore(registry.store, clock), replyNamespace = replyNamespace, onConversationCreated = onConversationCreated,
-                onConversationVerified = onConversationVerified, replyGeneration = replyGeneration)
+                onConversationVerified = onConversationVerified, onConversationRekeyed = onConversationRekeyed, replyGeneration = replyGeneration, liveOutcome = liveOutcome,
+                onReplyOwed = onReplyOwed)
             return core to connector
         }
     }

@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
@@ -25,6 +26,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -32,6 +34,11 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.staticCompositionLocalOf
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import kotlinx.coroutines.CancellationException
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
@@ -41,6 +48,7 @@ import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.rotary.onPreRotaryScrollEvent
 import androidx.compose.ui.input.rotary.onRotaryScrollEvent
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.CustomAccessibilityAction
@@ -56,6 +64,7 @@ import androidx.wear.compose.material.ChipDefaults
 import androidx.wear.compose.material.CompactChip
 import androidx.wear.compose.material.MaterialTheme
 import androidx.wear.compose.material.Text
+import com.rumi.hermesvoice.core.live.FixedReader
 import com.rumi.hermesvoice.core.watchlink.LoadStatus
 import com.rumi.hermesvoice.core.watchlink.HoldToggleTracker
 import com.rumi.hermesvoice.core.watchlink.ReaderError
@@ -106,6 +115,25 @@ class HoldInterrupts {
 
     fun interrupt() {
         epoch += 1
+    }
+}
+
+/** R111 (Watch104): the talk hold's interrupts of the [ReaderRoot] around a control (null outside one). */
+val LocalHoldInterrupts = staticCompositionLocalOf<HoldInterrupts?> { null }
+
+/**
+ * R111 (Watch104): a press that starts on this control is the control's own: the whole-screen talk hold ([holdToTalk]) around it is
+ * interrupted for that press, whatever its length (it watched the same touch-down first, on the Initial pass, and sees the interrupt when
+ * its second is up). The control's own tap is untouched: nothing is consumed here.
+ */
+@Composable
+fun Modifier.ownPress(): Modifier {
+    val interrupts = LocalHoldInterrupts.current ?: return this
+    return pointerInput(interrupts) {
+        awaitEachGesture {
+            awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+            interrupts.interrupt()
+        }
     }
 }
 
@@ -171,6 +199,8 @@ fun ReaderRoot(
     recording: Boolean,
     enabled: () -> Boolean,
     onHoldToggle: () -> Unit,
+    live: WatchLiveState? = null,
+    liveEnabled: Boolean = false,
     content: @Composable () -> Unit,
 ) {
     val interrupts = remember { HoldInterrupts() }
@@ -183,13 +213,18 @@ fun ReaderRoot(
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
-    val actionLabel = if (recording) "Stop recording and send" else "Start recording"
+    val actionLabel = when {
+        recording -> "Stop recording and send"
+        live != null && (live.active || live.pending) -> "End Watch Live · ${live.status}"
+        liveEnabled -> "Start Watch Live"
+        else -> "Start recording"
+    }
     Box(
         modifier.fillMaxSize().background(MaterialTheme.colors.background)
             .holdToTalk(surfaceKey, interrupts, enabled, onHoldToggle)
             .semantics { customActions = listOf(CustomAccessibilityAction(actionLabel) { if (enabled()) onHoldToggle(); true }) }
             .testTag("reader_root"),
-    ) { content() }
+    ) { CompositionLocalProvider(LocalHoldInterrupts provides interrupts) { content() } }
 }
 
 /**
@@ -261,10 +296,18 @@ fun ChatSurface(
     onRetry: () -> Unit,
     onScrollStep: () -> Unit,
     talkStatus: @Composable () -> Unit,
+    /** A record that grows while it is read: a growing newest bubble is followed like a new one, only while the reader is at the newest edge. */
+    followGrowth: Boolean = false,
 ) {
     key(history.sessionId) {
-        ChatSurfaceContent(title, history, focusRequester, onOlder, onRetry, onScrollStep, talkStatus)
+        ChatSurfaceContent(title, history, focusRequester, onOlder, onRetry, onScrollStep, talkStatus, followGrowth = followGrowth)
     }
+}
+
+/** Whether a growing record follows its newest edge: it does until the reader scrolls away (any scroll this surface did not start), and again once they scroll back. */
+private class ReaderEdge {
+    var atEdge by mutableStateOf(true)
+    var own = 0
 }
 
 /** Production reader with a placement/foreground acknowledgement, separate from a fetch. */
@@ -287,6 +330,7 @@ private fun ChatSurfaceContent(
     onScrollStep: () -> Unit,
     talkStatus: @Composable () -> Unit,
     onDisplayed: (List<ReaderMessageRow>) -> Unit = {},
+    followGrowth: Boolean = false,
 ) {
     val listState = rememberLazyListState()
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -305,7 +349,21 @@ private fun ChatSurfaceContent(
     }
     val ids = history.messages.map { it.rowId }
     var previousIds by remember(history.sessionId) { mutableStateOf(emptyList<Long>()) }
-    LaunchedEffect(history.sessionId, ids) {
+    if (followGrowth) {
+        val edge = remember(history.sessionId) { ReaderEdge() }
+        LaunchedEffect(listState, edge) {
+            snapshotFlow { listState.isScrollInProgress to listState.canScrollForward }.collect { (scrolling, more) -> if (scrolling && edge.own == 0) edge.atEdge = !more }
+        }
+        val newest = history.messages.lastOrNull()
+        LaunchedEffect(history.sessionId, ids, newest?.text?.length) {
+            if (edge.atEdge && ids.isNotEmpty()) {
+                snapshotFlow { listState.layoutInfo.totalItemsCount }.first { it == ids.size + 2 }
+                edge.own += 1
+                // Past the top of the newest bubble: the list stops at the end of its content, with the newest words in view.
+                try { listState.scrollToItem(ids.size, 1_000_000) } finally { edge.own -= 1 }
+            }
+        }
+    } else LaunchedEffect(history.sessionId, ids) {
         // "At latest" = the previously newest message is still on screen; older pages never pull the view down.
         val wasAtLatest = previousIds.lastOrNull()?.let { newest -> listState.layoutInfo.visibleItemsInfo.any { it.key == newest } } ?: true
         if (ReaderScrollPolicy.followLatest(wasAtLatest, previousIds, ids)) {
@@ -327,9 +385,9 @@ private fun ChatSurfaceContent(
                 Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
                     Text(title, style = MaterialTheme.typography.caption1, color = MaterialTheme.colors.primary,
                         maxLines = 1, overflow = TextOverflow.Ellipsis, textAlign = TextAlign.Center)
+                    // R124 (R121 F10): older rows load past the in-memory bound too (the app slides its window), so the same chip is offered.
                     when {
                         history.loadingOlder -> StatusText("Loading older…")
-                        history.olderBlocked -> StatusText("Older messages are on the phone")
                         history.hasOlder -> CompactChip(onClick = onOlder, label = { Text("Load older") },
                             colors = ChipDefaults.secondaryChipColors(), modifier = Modifier.testTag("load_older"))
                     }
@@ -337,6 +395,7 @@ private fun ChatSurfaceContent(
             }
             items(history.messages, key = { it.rowId }) { Bubble(it) }
             item(key = "footer") {
+                if (history.partial) StatusText("Some saved Live transcript could not be read.", error = true)
                 when {
                     history.status == LoadStatus.LOADING && !history.loadingOlder && ids.isEmpty() -> StatusText("Loading…")
                     history.status == LoadStatus.OFFLINE || history.status == LoadStatus.ERROR -> Column(horizontalAlignment = Alignment.CenterHorizontally,
@@ -354,7 +413,8 @@ private fun ChatSurfaceContent(
 
 /**
  * App-owned active conversations; tapping one opens it in chat. Only the list, its load error with Retry and the empty-list placeholder
- * are drawn (no refresh or cache prose, no settings or log controls); [talkStatus] is the one status line over its bottom.
+ * are drawn (no refresh or cache prose, no settings or log controls); R111 (Watch104) adds one Storage entry below the conversations
+ * for this Watch's own saved chats ([onDeleteStoredChats], [StorageEntry]). [talkStatus] is the one status line over its bottom.
  */
 @Composable
 fun SessionsSurface(
@@ -364,6 +424,9 @@ fun SessionsSurface(
     onSelect: (String) -> Unit,
     onRefresh: () -> Unit,
     onScrollStep: () -> Unit,
+    onSelectFixed: (FixedReader) -> Unit = {},
+    /** R111 (Watch104): deletes this Watch's stored chat messages (true when deleted); null draws no Storage entry. */
+    onDeleteStoredChats: (suspend () -> Boolean)? = null,
     talkStatus: @Composable () -> Unit = {},
 ) {
     val listState = rememberLazyListState()
@@ -377,6 +440,17 @@ fun SessionsSurface(
         ) {
             item(key = "header") {
                 Text("Conversations", style = MaterialTheme.typography.title3, color = MaterialTheme.colors.onBackground)
+            }
+            items(FixedReader.entries, key = { "fixed_" + it.wire }) { reader ->
+                Chip(
+                    onClick = { onSelectFixed(reader) },
+                    label = { Text(reader.title, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                    colors = ChipDefaults.secondaryChipColors(),
+                    modifier = Modifier.fillMaxWidth().testTag("session_fixed_" + reader.wire),
+                )
+            }
+            item(key = "fixed_divider") {
+                Box(Modifier.fillMaxWidth().padding(vertical = 2.dp).height(1.dp).background(MaterialTheme.colors.onSurfaceVariant.copy(alpha = 0.4f)).testTag("fixed_reader_divider"))
             }
             item(key = "status") {
                 when (sessions.status) {
@@ -399,8 +473,87 @@ fun SessionsSurface(
                     modifier = Modifier.fillMaxWidth().testTag("session_${row.alias}"),
                 )
             }
+            if (onDeleteStoredChats != null) item(key = "storage") { StorageEntry(onDeleteStoredChats) }
         }
         Box(Modifier.align(Alignment.BottomCenter).padding(bottom = 8.dp, start = 28.dp, end = 28.dp)) { talkStatus() }
+    }
+}
+
+/**
+ * R111 (Owner94/95, Watch104): this Watch's own saved chats, the last item of the selector. A tap only asks ([StorageQuestion]); Delete
+ * there removes this Watch's stored ordinary chat messages ([onDelete]); Cancel, Back and a refused write remove nothing, and the outcome
+ * (deleted, or not) is said here. A press on the entry is never the whole-screen talk hold ([ownPress]); while a delete runs nothing
+ * starts another. R124 (R121 F03): a write this Watch's disk refused is said on the same status line ([WatchApp.storageFailed]).
+ */
+@Composable
+private fun StorageEntry(onDelete: suspend () -> Boolean) {
+    val scope = rememberCoroutineScope()
+    var asking by remember { mutableStateOf(false) }
+    var busy by remember { mutableStateOf(false) }
+    var outcome by remember { mutableStateOf<Boolean?>(null) }
+    val saveFailed = (LocalContext.current.applicationContext as? WatchApp)?.storageFailed?.collectAsState()?.value == true
+    Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
+        Box(Modifier.fillMaxWidth().padding(vertical = 4.dp).height(1.dp).background(MaterialTheme.colors.onSurfaceVariant.copy(alpha = 0.4f)))
+        CompactChip(
+            onClick = { if (!busy) { outcome = null; asking = true } },
+            enabled = !busy,
+            label = { Text("Storage", maxLines = 1) },
+            colors = ChipDefaults.primaryChipColors(),
+            modifier = Modifier.ownPress().testTag("watch_storage"),
+        )
+        when (outcome) {
+            true -> StatusText("Chat messages stored on this watch were deleted.")
+            false -> StatusText("Couldn't delete the saved chats. Try again.", error = true)
+            null -> if (saveFailed) StatusText(WatchApp.SAVE_FAILURE, error = true) else StatusText("Saved on this watch")
+        }
+    }
+    if (asking) StorageQuestion(busy, onCancel = { if (!busy) asking = false }, onDelete = {
+        if (!busy) {
+            busy = true
+            scope.launch {
+                val deleted = try { onDelete() } catch (cancelled: CancellationException) { throw cancelled } catch (_: Exception) { false }
+                outcome = deleted
+                busy = false
+                asking = false
+            }
+        }
+    })
+}
+
+/**
+ * R111 (Watch104): the modal question before a delete, in its own full-screen window: no press on it reaches the main screen's talk
+ * hold, swipe or lists, and Back is Cancel. Its body scrolls for large text; Cancel and Delete are separate full-height chips.
+ */
+@Composable
+private fun StorageQuestion(busy: Boolean, onCancel: () -> Unit, onDelete: () -> Unit) {
+    Dialog(onDismissRequest = onCancel, properties = DialogProperties(dismissOnBackPress = true, dismissOnClickOutside = false, usePlatformDefaultWidth = false)) {
+        Box(Modifier.fillMaxSize().background(MaterialTheme.colors.background).testTag("watch_storage_question"), contentAlignment = Alignment.Center) {
+            Column(
+                Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 20.dp, vertical = 30.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Text("Delete saved chats?", style = MaterialTheme.typography.title3, color = MaterialTheme.colors.onBackground, textAlign = TextAlign.Center)
+                for (line in listOf("This watch only.", "Live sessions and transcripts are kept.", "Phone and server chats stay."))
+                    Text(line, style = MaterialTheme.typography.body2, color = MaterialTheme.colors.onSurface, textAlign = TextAlign.Center)
+                Row(Modifier.fillMaxWidth().padding(top = 4.dp), horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally)) {
+                    Chip(
+                        onClick = onCancel,
+                        enabled = !busy,
+                        label = { Text("Cancel", maxLines = 1) },
+                        colors = ChipDefaults.primaryChipColors(),
+                        modifier = Modifier.weight(1f).testTag("watch_storage_cancel"),
+                    )
+                    Chip(
+                        onClick = onDelete,
+                        enabled = !busy,
+                        label = { Text(if (busy) "Deleting…" else "Delete", maxLines = 1) },
+                        colors = ChipDefaults.chipColors(backgroundColor = MaterialTheme.colors.error, contentColor = MaterialTheme.colors.onError),
+                        modifier = Modifier.weight(1f).testTag("watch_storage_delete"),
+                    )
+                }
+            }
+        }
     }
 }
 
@@ -425,8 +578,15 @@ fun talkHint(talk: WatchTalkState, wakeListening: Boolean, failure: String? = nu
 
 /** The status line over the bottom of either screen, only while there is something to say ([talkHint]) or a reply to play again. */
 @Composable
-fun TalkStatusLine(talk: WatchTalkState, wakeListening: Boolean, onReplay: () -> Unit = {}, failure: String? = null) {
-    val line = talkHint(talk, wakeListening, failure)
+fun TalkStatusLine(talk: WatchTalkState, wakeListening: Boolean, onReplay: () -> Unit = {}, failure: String? = null, live: WatchLiveState? = null) {
+    val legacy = talkHint(talk, wakeListening, failure)
+    val liveLine = live?.takeIf { it.active || it.pending || it.status != "Watch Live" }?.status.orEmpty()
+    val line = when {
+        talk.phase == WatchPhase.RECORDING || failure != null || talk.notice.isNotBlank() -> legacy
+        live?.active == true || live?.pending == true -> liveLine
+        legacy.isNotBlank() -> legacy
+        else -> liveLine
+    }
     if (line.isEmpty() && talk.replayTurnId == null) return
     val recording = talk.phase == WatchPhase.RECORDING
     Column(horizontalAlignment = Alignment.CenterHorizontally) {

@@ -41,11 +41,8 @@ class CallerClosurePhoneRoboTest:PhoneRoboBase() {
         val accepted=ArrayList<String>();val rejected=ArrayList<String>()
         override suspend fun connect(history:JSONArray,event:(String)->Unit){receive=event;mic?.invoke(!muted);event("{\"type\":\"session.started\",\"session\":{\"id\":\"provider\"}}")}
         override fun observeMicrophone(listener:(Boolean)->Unit){mic=listener}
-        val greetings=ArrayList<String>()
         override fun send(json:String):Boolean {
             val j=JSONObject(json)
-            // R30: the call's one ready-greeting request (not a canonical answer piece) is kept apart from the pieces counted here.
-            if(j.optString("type")=="session.commentary.append"&&j.optString("content").startsWith("지금 바로 한국어로")){greetings+=json;return true}
             if(j.optString("type")=="session.commentary.append"){
                 commentaryAttempts++
                 if(rejectAll || commentaryAttempts==rejectAt){rejected+=json;return false}
@@ -81,7 +78,7 @@ class CallerClosurePhoneRoboTest:PhoneRoboBase() {
         }
     }
     @After fun cleanup(){app.live.end();settle();baseTearDown()}
-    private fun ready(a:String,origin:VoiceOrigin=VoiceOrigin.PHONE){assertTrue(app.live.start(origin,if(origin==VoiceOrigin.WATCH)"original-watch" else null));assertTrue(await{app.live.state.value.ready});app.live.bindSession(a);assertTrue(await{app.live.state.value.boundSessionId==a})}
+    private fun ready(a:String,origin:VoiceOrigin=VoiceOrigin.PHONE){if(origin==VoiceOrigin.WATCH)assertTrue(startWatchLive("original-watch"))else assertTrue(app.live.start(origin));assertTrue(await{app.live.state.value.ready});app.live.bindSession(a);assertTrue(await{app.live.state.value.boundSessionId==a})}
     private fun reconcile(){val done=java.util.concurrent.atomic.AtomicBoolean();val job=app.appScope.launch{try{app.finalRecovery.reconcile()}finally{done.set(true)}};assertTrue(await{done.get()});assertTrue(await{job.isCompleted})}
     private fun idleCall(){now+=60_000;app.live.checkLifetime();assertFalse(app.live.active);assertEquals("idle",app.live.state.value.endReason)}
     private fun receipt(node:String,identity:String){app.finalRecovery.onReceipt(node,JSONObject().put("v",1).put("scope",app.bodyScope()).put("posted",JSONArray().put(identity)).toString().toByteArray())}
@@ -196,7 +193,8 @@ class CallerClosurePhoneRoboTest:PhoneRoboBase() {
         app.live.end();reconcile();settle();assertEquals(2,peers.size);assertTrue(fake.prompts.isEmpty())
     }
     @Test fun ownCanonicalResultPartialAppendKeepsItsRemainingPiecesAndOriginalEventIds(){
-        val a=conversation("alpha");ready(a);val p=peers.single();acking=false;rejectAt=2
+        // The handoff is its own fact on this connection: attempt 1 is that notice, 2 and 3 the result's first two pieces.
+        val a=conversation("alpha");ready(a);val p=peers.single();acking=false;rejectAt=3
         val gate=java.util.concurrent.CountDownLatch(1)
         fake.messagesHook={_,_,limit->if(limit==30)gate.await(15,java.util.concurrent.TimeUnit.SECONDS);0}
         val answer="OWN-RESULT-"+"q".repeat(1100)+"-OWN-END"
@@ -205,10 +203,11 @@ class CallerClosurePhoneRoboTest:PhoneRoboBase() {
             p.say("alpha 에 작업 보내 줘");p.delegate()
             assertTrue("own sendLive result reaches its append before history can project it",await{p.rejected.isNotEmpty()&&!app.live.state.value.working})
         }finally{fake.messagesHook=null;gate.countDown()}
-        val first=p.commentary().first().getString("event_id");val refused=JSONObject(p.rejected.single()).getString("event_id")
+        fun result()=p.commentary().filterNot{it.getString("content").startsWith("Hermes accepted")}
+        val first=result().first().getString("event_id");val refused=JSONObject(p.rejected.single()).getString("event_id")
         p.ackAll();settle()
         assertTrue("history retry drains the owned result, not a new excerpt or event batch",await{idle(2000);p.ackAll();p.commentary().any{it.getString("content").contains("-OWN-END")}&&noPendingAcks()})
-        assertEquals(answer,p.commentary().joinToString(""){it.getString("content")})
+        assertEquals(answer,result().joinToString(""){it.getString("content")})
         assertEquals(1,p.commentary().count{it.getString("event_id")==first})
         assertEquals(1,p.commentary().count{it.getString("event_id")==refused})
         assertEquals(1,fake.prompts.size);assertEquals(0,fake.speakRequests.get())

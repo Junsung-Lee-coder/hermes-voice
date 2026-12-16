@@ -58,7 +58,7 @@ class WatchNotSentOutboxTest {
     private val conversations = object : HermesConversationPort {
         override suspend fun create(source: String, title: String, seedInstruction: String, hidden: Boolean) = throw UnsupportedOperationException()
         override suspend fun submit(storedSessionId: String, text: String, attachments: List<OutgoingAttachment>): SubmittedTurn {
-            if (storedSessionId == "router_session") return Turn(listOf(RecipientEvent.Complete("""{"destination":"work","ack":"Sending."}""", "complete")))
+            if (storedSessionId == "router_session") return Turn(listOf(RecipientEvent.Complete(SyntheticRouter.routedReply("""{"destination":"work","ack":"Sending."}""", text), "complete")))
             submitted += voiceWords(text)
             return Turn(listOf(RecipientEvent.Complete("final", "complete")), fails = destinationFails)
         }

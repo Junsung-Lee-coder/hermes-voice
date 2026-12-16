@@ -6,16 +6,27 @@ import com.rumi.hermesvoice.core.net.HermesDashboardClient
 import com.rumi.hermesvoice.core.live.LivePcmFrame
 import com.rumi.hermesvoice.phone.PhoneApp
 import kotlinx.coroutines.*
+import com.rumi.hermesvoice.core.live.LiveStartupProfile
 import org.json.JSONArray
 
 /** Phone-origin Live uses the same verified external capture as Watch-origin headset input.
  * The ordinary ADM capture factory is never a fallback. */
 internal class PhoneDeviceLiveTransport(private val app:PhoneApp,private val dashboard:HermesDashboardClient):LiveTransport {
     private val call=app.live.callIdentity();private val scope=app.bodyScope()
+    /** This call's focus as its route holds it: the private output plays under it and never asks for or gives back a focus itself (a second
+     *  focus client of this app would take the route's focus away). Taken here, on the main thread, right after the route opened. */
+    private val callFocus=app.live.callFocus(call)
+    private val failure=PhoneMediaFailure { android.util.Log.w(PHONE_LIVE_DIAGNOSTICS_TAG,it) }
+    private val audioTrace=app.live.audioTrace(call)
     @Volatile private var closed=false;private var muted=false;private var output=false
+    @Volatile private var interrupted=false
     private var native:LiveTransport?=null;private var capture:LiveCaptureInput?=null;private var pcm:LivePcmOutput?=null
     private var microphone:((Boolean)->Unit)?=null;private var activity:((Boolean)->Unit)?=null
     private var inputName="Phone microphone"
+    /** Output only: no capture source is ever made on this connection. */
+    private val listenOnly=app.live.listenOnly
+    private var micDropped=false
+    internal var nativeFactory:(ExternalLiveInput,((LivePcmFrame)->Unit)?)->LiveTransport={source,sink->WebRtcLiveTransport(app,dashboard,source,sink, ::current, phoneOrigin=true)}
     private fun captureChanged(){app.mainScope.launch{if(current()){
         val active=capture?.active()==true
         if(active)app.live.inputPending(inputName+" · OS capture route verified")
@@ -27,54 +38,65 @@ internal class PhoneDeviceLiveTransport(private val app:PhoneApp,private val das
     private fun policySelected():Boolean {val id=app.headset.output()?.id;return id==privateId||(id!=null&&id==capture?.playbackDeviceId())}
     private fun outputCurrent()=current()&&policySelected()
     private fun lose(){if(current()){silence();app.mainScope.launch{if(current()){
-        // Before the provider started only the input route can be lost here: one type-only setup observation in the same step as end; after it is runtime.
+        // Keep the existing coarse setup observation alongside the first operand.
         if(!app.live.state.value.started)app.liveSetupFailed(VoiceOrigin.PHONE,DiagStage.LIVE_INPUT,null)
-        app.live.end("Live input/output route lost; start a new Talk. No microphone splicing or speaker fallback",kind="failure")
+        app.live.endFailure("Live input/output route lost; start a new Talk. No microphone splicing or speaker fallback",LiveFailureStage.ROUTE_OR_FOCUS_LOST)
     }}}}
     private fun decoded(frame:LivePcmFrame){
-        if(!output||!current())return
-        if(!outputCurrent()){lose();return}
-        val player=pcm?:PhonePrivateLivePcm(app,capture?.playbackDeviceId()?:privateId?:return,::outputCurrent,::lose,ownsAudioLease=true,selectedPolicy=::policySelected).also{pcm=it}
-        if(!player.write(frame))lose()
+        if(!output||interrupted||!current())return
+        if(callFocus?.paused()==true)return // a frame racing the main-thread pause is not route failure
+        if(!outputCurrent()){failure.report(PhoneMediaFailure.Reason.OUTPUT_POLICY);lose();return}
+        val player=pcm?:try { PhonePrivateLivePcm(app,capture?.playbackDeviceId()?:privateId?:return,::outputCurrent,::lose,ownsAudioLease=true,selectedPolicy=::policySelected,
+            callFocus=callFocus,trace=audioTrace,failure=failure).also{pcm=it} }
+        catch(_:Exception){failure.report(PhoneMediaFailure.Reason.OUTPUT_REFUSED);lose();return}
+        if(!player.write(frame)&&!interrupted&&callFocus?.paused()!=true)lose()
     }
-    override suspend fun connect(history:JSONArray,event:(String)->Unit){
+    override val dialect get() = native?.dialect ?: com.rumi.hermesvoice.core.live.LiveDialect.PUBLIC
+
+    override suspend fun connect(history: JSONArray, event: (String) -> Unit) = connect(history, null, event)
+
+    override suspend fun connect(history: JSONArray, profile: LiveStartupProfile?, event: (String) -> Unit) {
         check(current())
+        if(listenOnly){
+            val t=nativeFactory(SilentLiveInput(),if(privateId!=null)::decoded else null);native=t
+            t.observeActivity{activity?.invoke(it)};t.mute(true);t.output(output&&!interrupted)
+            t.connect(history, profile, event)
+            return
+        }
         val personal=app.headset.output()
         val preferred=LiveCaptureInput.headset(app)
         // Original Phone input admits every OS-exposed built-in source; LiveCaptureInput pins the actually routed one.
-        var selected=preferred?.let{listOf(it)}?:LiveCaptureInput.original(app)?:error("Original Phone microphone unavailable")
-        var headset=preferred!=null
-        var description=if(preferred!=null)"Headset input route pending" else if(personal!=null)"Headset input unavailable; original Phone microphone" else "Phone microphone"
-        app.live.inputPending(description)
-        suspend fun prepare(){
-            inputName=if(headset)"Headset microphone" else description
-            val source=LiveCaptureInput(app,selected,{current()&&(privateId==null||policySelected())},{captureChanged()},::lose,{activity?.invoke(true)})
-            capture=source;source.mute(muted);source.prepare()
+        val selected=preferred?.let{listOf(it)}?:LiveCaptureInput.original(app)?:run {
+            failure.report(PhoneMediaFailure.Reason.INPUT_MISSING_PRE)
+            error("Original Phone microphone unavailable")
         }
-        try{prepare()}catch(c:CancellationException){
-            capture?.close()
-            if(c !is TimeoutCancellationException)throw c
-            check(capture?.settled()!=false&&current());capture=null
-            selected=LiveCaptureInput.original(app)?:error("Original Phone microphone unavailable");headset=false
-            description="Headset input not confirmed; original Phone microphone";app.live.inputPending(description);prepare()
-        }catch(_:Exception){
-            capture?.close();check(capture?.settled()!=false);capture=null;check(current())
-            if(preferred==null)throw IllegalStateException("Original Phone input route unavailable")
-            selected=LiveCaptureInput.original(app)?:error("Original Phone microphone unavailable");headset=false
-            description="Headset input not confirmed; original Phone microphone";app.live.inputPending(description);prepare()
-        }
-        check(current());app.live.inputPending(if(muted)inputName+" selected · muted" else if(headset)"Headset microphone · OS capture route verified" else description)
-        val t=WebRtcLiveTransport(app,dashboard,capture,if(privateId!=null)::decoded else null);native=t
-        t.observeActivity{activity?.invoke(it)};t.mute(muted);t.output(output)
-        t.connect(history,event)
+        inputName=if(preferred!=null)"Headset microphone" else if(personal!=null)"Headset input unavailable; original Phone microphone" else "Phone microphone"
+        app.live.inputPending(inputName+" · route pending")
+        val source=LiveCaptureInput(app,selected,{current()&&(privateId==null||policySelected())},{captureChanged()},::lose,{activity?.invoke(true)},phoneFailure=failure)
+        capture=source
+        source.mute(muted||interrupted)
+        source.preflight()
+        check(current())
+        app.live.inputPending(inputName+if(muted)" selected · muted" else " · waiting for capture")
+        val t=nativeFactory(source,if(privateId!=null)::decoded else null);native=t
+        t.observeActivity{activity?.invoke(it)};t.mute(muted||interrupted);t.output(output&&!interrupted)
+        t.connect(history, profile, event)
     }
     override fun send(json:String)=!closed&&native?.send(json)==true // End may still send the owned session.close, never new work
-    override fun mute(muted:Boolean){this.muted=muted;capture?.mute(muted);native?.mute(muted)}
-    override fun output(enabled:Boolean){output=enabled;native?.output(enabled);if(!enabled){pcm?.close();pcm=null}}
+    override fun mute(muted:Boolean){if(micDropped&&!muted)return;this.muted=muted;capture?.mute(muted||interrupted);native?.mute(muted||interrupted)}
+    override fun dropMicrophone(){mute(true);micDropped=true;if(capture?.settled()==false)app.live.unsettledPhoneInput(call);microphone?.invoke(false)}
+    override fun output(enabled:Boolean){output=enabled;native?.output(enabled&&!interrupted);if(!enabled){pcm?.close();pcm=null}}
+    override fun focusPaused(paused:Boolean){
+        if(closed||interrupted==paused)return
+        interrupted=paused
+        capture?.mute(muted||paused||micDropped);native?.mute(muted||paused||micDropped)
+        native?.output(output&&!paused)
+        if(paused){pcm?.close();pcm=null}
+    }
     override fun observeActivity(listener:(Boolean)->Unit){activity=listener}
     override fun observeMicrophone(listener:(Boolean)->Unit){microphone=listener}
     override suspend fun counters():LiveMediaCounters?=native?.counters()
-    override fun outputReady()=output&&current()&&(privateId==null||policySelected())
-    override fun silence(){output=false;capture?.close();if(capture?.settled()==false)app.live.unsettledPhoneInput(call);native?.silence();pcm?.close();pcm=null}
+    override fun outputReady()=output&&!interrupted&&callFocus?.held()!=false&&current()&&(privateId==null||policySelected())
+    override fun silence(){audioTrace?.step(LiveAudioTrace.Step.MEDIA_SILENCED);output=false;capture?.close();if(capture?.settled()==false)app.live.unsettledPhoneInput(call);native?.silence();pcm?.close();pcm=null}
     override fun close(){if(closed)return;closed=true;silence();native?.close();native=null;microphone=null;activity=null}
 }

@@ -49,16 +49,28 @@ class KeystoreTokenStore(context: Context, private val onAuthorityChanged: () ->
     override fun load(): HermesBearerSession? {
         val blob = prefs.getString(KEY_SESSION, null) ?: return null
         return try {
-            val raw = Base64.decode(blob, Base64.NO_WRAP)
-            val cipher = Cipher.getInstance(TRANSFORMATION)
-            cipher.init(Cipher.DECRYPT_MODE, key(), GCMParameterSpec(128, raw, 0, IV_BYTES))
-            HermesBearerSession.fromJson(String(cipher.doFinal(raw, IV_BYTES, raw.size - IV_BYTES), Charsets.UTF_8))
+            decode(blob, key())
         } catch (_: Exception) {
             // Undecryptable (key invalidated, restored file, corruption): fail closed to "signed out".
             onAuthorityChanged()
             prefs.edit().remove(KEY_SESSION).commit()
             null
         }
+    }
+
+    /** A local diagnostic can inspect the current scope without creating a key or repairing sign-in. */
+    @Synchronized
+    internal fun loadReadOnly(): HermesBearerSession? = runCatching {
+        val blob = prefs.getString(KEY_SESSION, null) ?: return@runCatching null
+        val key = existingKey() ?: return@runCatching null
+        decode(blob, key)
+    }.getOrNull()
+
+    private fun decode(blob: String, key: SecretKey): HermesBearerSession? {
+        val raw = Base64.decode(blob, Base64.NO_WRAP)
+        val cipher = Cipher.getInstance(TRANSFORMATION)
+        cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(128, raw, 0, IV_BYTES))
+        return HermesBearerSession.fromStoredJson(String(cipher.doFinal(raw, IV_BYTES, raw.size - IV_BYTES), Charsets.UTF_8))
     }
 
     @Synchronized
@@ -99,9 +111,11 @@ class KeystoreTokenStore(context: Context, private val onAuthorityChanged: () ->
      *  for real-time callers (see [com.rumi.hermesvoice.phone.PhoneApp.liveBodyScope]). */
     fun sealedState(): List<String?> = listOf(prefs.getString(KEY_SESSION, null), prefs.getString("display_generation_v1", "legacy"))
 
+    private fun existingKey(): SecretKey? =
+        KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }.getKey(KEY_ALIAS, null) as? SecretKey
+
     private fun key(): SecretKey {
-        val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
-        (keyStore.getKey(KEY_ALIAS, null) as? SecretKey)?.let { return it }
+        existingKey()?.let { return it }
         return KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, ANDROID_KEYSTORE).apply {
             init(
                 KeyGenParameterSpec.Builder(KEY_ALIAS, KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)

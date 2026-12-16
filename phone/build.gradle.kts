@@ -18,9 +18,10 @@ android {
         applicationId = "com.rumi.hermesvoice"
         minSdk = 29
         targetSdk = 35
-        versionCode = 42
-        versionName = "0.1.41-direct-dev"
+        versionCode = 88
+        versionName = "0.1.63-live-dev"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+        buildConfigField("boolean", "LIVE_PROFILE_DEV", "false")
     }
 
     buildTypes {
@@ -29,6 +30,8 @@ android {
         }
         debug {
             if (uiFixture) applicationIdSuffix = ".uifixture"
+            buildConfigField("boolean", "LIVE_PROFILE_DEV",
+                (providers.gradleProperty("hv.liveProfileContext").orNull == "true").toString())
         }
     }
 
@@ -43,6 +46,7 @@ android {
 
     buildFeatures {
         compose = true
+        buildConfig = true
     }
 
     composeOptions {

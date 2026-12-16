@@ -73,6 +73,13 @@ class FakeHermesDashboard : AutoCloseable {
     @Volatile var submitReplyFault: ((JSONObject) -> Unit)? = null
     @Volatile var submitStatus: (String) -> String = { "streaming" }
     @Volatile var resumeQueued = false
+    /** Test-only barrier before the session.resume response, with no production-side admission replacement. */
+    @Volatile var beforeResumeReply: ((JSONObject) -> Unit)? = null
+    /** Test-only barrier after the real replay/ordinal snapshot is built, before its response. */
+    @Volatile var beforeEventsReply: ((String) -> Unit)? = null
+
+    /** Legacy row markers exercise earlier installs in most tests. */
+    var canonicalCreatedSources = false
 
     /** How `session.create` behaves for given params: "ok", "rpc_error", "wrong_source" or "drop_after_create". */
     @Volatile var createBehavior: (JSONObject) -> String = { "ok" }
@@ -97,6 +104,8 @@ class FakeHermesDashboard : AutoCloseable {
 
     /** tui_gateway event_replay: `replay_epoch` (gateway.ready and session.events.since) changes when the server process restarts. */
     @Volatile var replayEpoch = "e1"
+    /** The gateway refuses every new connection: a reader cannot recover until this is cleared. */
+    @Volatile var refuseGatewayUpgrades = false
 
     /** Events one runtime session keeps for `session.events.since`; older ones are evicted (and `truncated` is then reported). */
     @Volatile var ringCapacity = 512
@@ -111,6 +120,8 @@ class FakeHermesDashboard : AutoCloseable {
     class HeldTurn(val runtime: String, val events: List<Pair<String, JSONObject?>>)
 
     val heldTurns: MutableMap<String, HeldTurn> = Collections.synchronizedMap(HashMap())
+    /** A further turn on a session whose turn is held runs after it, in order, as the gateway's FIFO does. */
+    private val heldNext: MutableMap<String, ArrayDeque<HeldTurn>> = Collections.synchronizedMap(HashMap())
 
     /** The server drops every open gateway connection (the sessions and their ring stay). */
     fun dropGateway() {
@@ -121,11 +132,20 @@ class FakeHermesDashboard : AutoCloseable {
     /** The held turn of [stored] finishes: its events are stamped and ringed, and sent to the socket the session last used (a dead one loses them). */
     fun finishHeldTurn(stored: String, finalUid: String? = null, finalTimestamp: Double? = null) {
         val held = heldTurns.remove(stored) ?: error("no held turn for $stored")
+        val next = synchronized(heldNext) { heldNext[stored]?.removeFirstOrNull()?.also { heldTurns[stored] = it } }
         held.events.forEach { (type, payload) ->
             if (type == "message.complete") addMessage(stored, "assistant", payload!!.optString("text"), finalUid = finalUid, timestamp = finalTimestamp)
             val frame = event(type, held.runtime, payload)
             sessionSockets[stored]?.first?.send(frame)
         }
+        // The queued turn begins only now, as the gateway's FIFO has it.
+        if (next != null) sessionSockets[stored]?.first?.send(event("message.start", next.runtime, null))
+    }
+
+    /** The canonical row has already been committed independently; emit only this held turn's wire events. */
+    fun finishHeldTurnWithoutCommit(stored: String) {
+        val held = heldTurns.remove(stored) ?: error("no held turn for $stored")
+        held.events.forEach { (type, payload) -> sessionSockets[stored]?.first?.send(event(type, held.runtime, payload)) }
     }
 
     /** The ring of [runtime] no longer holds its older events (eviction): every watermark below the latest is now truncated. */
@@ -245,6 +265,24 @@ class FakeHermesDashboard : AutoCloseable {
         var pinned: Boolean = false
     }
     /** Script for sessions created with a given source (e.g. the router), set before they exist. */
+    /** Live routing prompts go to the routing agent's stand-in: they are not work, so [prompts] and [rawPrompts] do not hold them, and per-session turn behaviors do not apply. */
+    val liveRouterPrompts: MutableList<Pair<String, String>> = Collections.synchronizedList(mutableListOf())
+    @Volatile var liveRouter: (String) -> String = SyntheticRouter::live
+    @Volatile var liveRouterStatus: String = "complete"
+    /** "hold": the routing turn starts and waits for [finishHeldTurn]; "session_limit": refused. */
+    @Volatile var liveRouterBehavior: String = "start_first"
+    /** An old fixture's routing decision without a request carries the transcript. Off: the reply is sent exactly as scripted. */
+    @Volatile var routerRepliesFillRequest = true
+    private fun isLiveRouting(prompt: String) = prompt.startsWith("[Hermes Voice live routing request")
+    private fun turnEvents(stored: String, rawPrompt: String, prompt: String): List<Pair<String, JSONObject?>> {
+        if (isLiveRouting(rawPrompt)) return listOf(complete(liveRouter(rawPrompt), liveRouterStatus))
+        val events = scripts.getValue(stored)(prompt)
+        if (!routerRepliesFillRequest || rows[stored]?.source != com.rumi.hermesvoice.core.sessions.AppSources.ROUTER) return events
+        return events.map { (type, payload) ->
+            if (type == "message.complete" && payload != null) type to JSONObject(payload.toString()).put("text", SyntheticRouter.routedReply(payload.optString("text"), rawPrompt)) else type to payload
+        }
+    }
+
     val sourceScripts = HashMap<String, (String) -> List<Pair<String, JSONObject?>>>()
     val rows: MutableMap<String, Row> = Collections.synchronizedMap(LinkedHashMap())
     val rpcLog: MutableList<JSONObject> = Collections.synchronizedList(mutableListOf())
@@ -372,7 +410,8 @@ class FakeHermesDashboard : AutoCloseable {
         val tip = rows.getValue(chain.last())
         return rowJson(row).put("id", tip.id).put("title", tip.title).put("message_count", tip.messages.size)
             .put("preview", tip.messages.lastOrNull()?.optString("content").orEmpty()).put("end_reason", JSONObject.NULL)
-            .put("_lineage_root_id", row.id).put("_lineage_ids", org.json.JSONArray(chain)).put("continuation_kind", "compression")
+            .put("_lineage_root_id", row.id).put("_lineage_ids", org.json.JSONArray().apply { chain.forEach { put(it) } })
+            .put("continuation_kind", "compression")
     }
 
     /** Another client (TUI, Desktop, Discord) rewrote the mutable `sessions.source` of a stored row. */
@@ -528,7 +567,8 @@ class FakeHermesDashboard : AutoCloseable {
                 val protocols = header.split(",").map { it.trim() }
                 val ticket = protocols.singleOrNull { it.startsWith("hermes-gateway-ticket.") }
                     ?.removePrefix("hermes-gateway-ticket.")
-                if ("hermes-gateway-v1" !in protocols || ticket == null || !tickets.remove(ticket)) {
+                if (refuseGatewayUpgrades) MockResponse().setResponseCode(503)
+                else if ("hermes-gateway-v1" !in protocols || ticket == null || !tickets.remove(ticket)) {
                     MockResponse().setResponseCode(403)
                 } else {
                     MockResponse().withWebSocketUpgrade(GatewayListener())
@@ -627,7 +667,7 @@ class FakeHermesDashboard : AutoCloseable {
                 val all = synchronized(row.messages) { row.messages.map { JSONObject(it.toString()) } }
                 val end = (all.size - offset).coerceAtLeast(0)
                 val page = all.subList((end - limit).coerceAtLeast(0), end)
-                val answer = json(200, JSONObject().put("session_id", row.id).put("messages", org.json.JSONArray(page))
+                val answer = json(200, JSONObject().put("session_id", row.id).put("messages", org.json.JSONArray().apply { page.forEach { put(it) } })
                     .put("pagination", JSONObject().put("limit", limit).put("offset", offset).put("order", "latest")
                         .put("returned", page.size)))
                 if(!recovery) messagesServedHook?.invoke(row.id, requested)
@@ -720,30 +760,40 @@ class FakeHermesDashboard : AutoCloseable {
                     val stored = "s${createCounter.incrementAndGet()}"
                     val runtime = "rt-$stored"
                     runtimeIds[stored] = runtime
-                    val seed = params.optJSONArray("messages")
-                    // methods_session._seed_row: a seeded parentless session is persisted at create time.
-                    if (seed != null && seed.length() > 0) {
-                        rows[stored] = Row(stored, if (behavior == "wrong_source") "someone-else" else params.optString("source"),
-                            params.optString("title"), false, params.optBoolean("hidden"))
-                        for (i in 0 until seed.length()) {
-                            val m = seed.getJSONObject(i)
-                            addMessage(stored, m.getString("role"), m.getString("content"), m.optString("display_kind") == "hidden")
-                        }
+                    val source = when (params.optString("source")) {
+                        "gui" -> "recorder-phone"
+                        "tool" -> "recorder-phone-router"
+                        else -> { fail(4001, "invalid_params"); return }
                     }
-                    scripts.putIfAbsent(stored, sourceScripts[params.optString("source")] ?: { listOf(complete("reply from $stored")) })
-                    // methods_session._create_overrides: per-session, never a global config write.
+                    val row = Row(stored, if (behavior == "wrong_source") "someone-else" else source,
+                        "", false, params.optBoolean("hidden"))
+                    if (canonicalCreatedSources && behavior != "wrong_source")
+                        row.createdSource = if (source == "recorder-phone") "desktop" else "tool"
+                    rows[stored] = row
+                    scripts.putIfAbsent(stored, sourceScripts[source] ?: { listOf(complete("reply from $stored")) })
                     val override = params.optString("model").takeIf { it.isNotBlank() && !ignoreCreateOverrides }
                     runtimes[stored] = if (override == null) profileDefault
-                        else Runtime(override, params.optString("provider"), params.optString("reasoning_effort"))
+                        else Runtime(override, params.optString("provider"), params.optString("reasoning"))
                     // The server created the session but the answer never arrives (connection lost).
                     // A graceful close frame (1011) instead of the answer (not a TCP reset, not a half-open connection).
                     if (behavior == "drop_after_create") { webSocket.close(1011, "dropped by fixture"); return }
                     sessionSockets[stored] = webSocket to runtime
                     val info = JSONObject().put("model", runtimes.getValue(stored).model)
-                    if (override != null && params.optString("provider").isNotBlank()) info.put("provider", params.optString("provider"))
+                    if (override != null) info.put("provider", params.optString("provider"))
+                        .put("reasoning_effort", params.optString("reasoning"))
                     reply(JSONObject().put("session_id", runtime).put("stored_session_id", stored).put("message_count", 0)
-                        .put("messages", org.json.JSONArray()).put("info", info))
+                        .put("messages", org.json.JSONArray()).put("info", info).put("revision", 0))
                     if (dropAfterCreateReply) webSocket.close(1001, "going away")
+                }
+                "session.mutate" -> {
+                    val stored = runtimeIds.entries.firstOrNull { it.value == params.optString("session_id") }?.key
+                    val title = params.optJSONObject("payload")?.opt("title") as? String
+                    if (stored == null || title == null || params.optString("operation") != "rename")
+                        fail(4001, "invalid_params")
+                    else {
+                        rows.getValue(stored).title = title
+                        reply(JSONObject().put("revision", 1))
+                    }
                 }
                 "config.set" -> {
                     val key = params.optString("key")
@@ -890,6 +940,7 @@ class FakeHermesDashboard : AutoCloseable {
                         .put("info", info).put("running", false)
                         .put("queued", if (resumeQueued) JSONObject().put("user", "earlier") else JSONObject.NULL)
                     resumeStatus(stored, status)?.let { result.put("status", it) }
+                    beforeResumeReply?.invoke(result)
                     webSocket.send(JSONObject().put("jsonrpc", "2.0").put("id", id).put("result", result).toString())
                 }
                 "prompt.submit" -> {
@@ -904,23 +955,24 @@ class FakeHermesDashboard : AutoCloseable {
                     }
                     val rawPrompt = params.getString("text")
                     val prompt = voiceWords(rawPrompt)
-                    rawPrompts += stored to rawPrompt
-                    prompts += stored to prompt
+                    val liveRouting = isLiveRouting(rawPrompt)
+                    if (liveRouting) liveRouterPrompts += stored to rawPrompt else { rawPrompts += stored to rawPrompt; prompts += stored to prompt }
                     consumedImages += stored to (queuedImages.remove(runtime) ?: mutableListOf())
                     addMessage(stored, "user", rawPrompt)
                     timeline += "submit:$stored"
                     turnModels += stored to (runtimes[stored] ?: profileDefault)
-                    val behavior = turnBehavior(stored)
+                    val behavior = if (liveRouting) liveRouterBehavior else turnBehavior(stored)
                     if (behavior == "session_limit") {
                         fail(4090, "Hermes is at the active session limit (4/4).")
                         return
                     }
                     val status = submitStatus(stored)
                     if (behavior == "async_hold") beforeAsyncReply?.invoke()
-                    if (status == "streaming" && behavior in setOf("start_first", "double_start", "hold")) webSocket.send(event("message.start", runtime, null))
+                    val queuedBehindHeld = behavior == "hold" && heldTurns.containsKey(stored)
+                    if (status == "streaming" && !queuedBehindHeld && behavior in setOf("start_first", "double_start", "hold")) webSocket.send(event("message.start", runtime, null))
                     val submitReply = JSONObject().put("jsonrpc", "2.0").put("id", id)
                         .put("result", JSONObject().put("status", status))
-                    submitReplyFault?.invoke(submitReply)
+                    if (!liveRouting) submitReplyFault?.invoke(submitReply)
                     webSocket.send(submitReply.toString())
                     when (behavior) {
                         "error_before_start" -> { webSocket.send(event("error", runtime, JSONObject().put("message", "Turn cancelled before the agent was ready"))); return }
@@ -933,8 +985,12 @@ class FakeHermesDashboard : AutoCloseable {
                         "double_start" -> webSocket.send(event("message.start", runtime, null))
                     }
                     if (behavior == "async_hold") return
-                    if (behavior == "hold") { heldTurns[stored] = HeldTurn(runtime, scripts.getValue(stored)(prompt)); return }
-                    scripts.getValue(stored)(prompt).forEach { (type, payload) ->
+                    if (behavior == "hold") {
+                        val turn = HeldTurn(runtime, turnEvents(stored, rawPrompt, prompt))
+                        synchronized(heldNext) { if (heldTurns.containsKey(stored)) heldNext.getOrPut(stored) { ArrayDeque() }.addLast(turn) else heldTurns[stored] = turn }
+                        return
+                    }
+                    turnEvents(stored, rawPrompt, prompt).forEach { (type, payload) ->
                         if (type == "message.complete") addMessage(stored, "assistant", payload!!.optString("text"), finalUid = payload.optString("message_uid").takeIf { it.isNotBlank() })
                         webSocket.send(event(type, runtime, payload))
                     }
@@ -945,7 +1001,9 @@ class FakeHermesDashboard : AutoCloseable {
                     val (frames, latest, truncated) = synchronized(ringLock) {
                         Triple(rings[runtime].orEmpty().filter { it.getLong("seq") > last }, seqs[runtime] ?: 0L, last < (evictedThrough[runtime] ?: 0L))
                     }
-                    reply(JSONObject().put("events", org.json.JSONArray(frames)).put("latest_seq", latest).put("truncated", truncated)
+                    beforeEventsReply?.invoke(runtime)
+                    reply(JSONObject().put("events", org.json.JSONArray().apply { frames.forEach { put(it) } })
+                        .put("latest_seq", latest).put("truncated", truncated)
                         .put("count", frames.size).put("epoch", replayEpoch).put("open_requests", org.json.JSONArray()))
                 }
                 else -> webSocket.send(JSONObject().put("jsonrpc", "2.0").put("id", id)
@@ -973,5 +1031,42 @@ class FakeHermesDashboard : AutoCloseable {
         fun interim(text: String): Pair<String, JSONObject> =
             "message.interim" to JSONObject().put("text", text).put("already_streamed", true)
         fun delta(text: String): Pair<String, JSONObject> = "message.delta" to JSONObject().put("text", text)
+    }
+}
+
+/**
+ * Test stand-ins for the routing agent's model. They exercise the app's contract, not reasoning quality: [SyntheticLiveRouter] names the listed alias the last user line contains,
+ * else the conversation the call follows, else asks; [routedReply] gives an old fixture's decision the transcript as its request.
+ */
+object SyntheticRouter {
+    private const val OPEN = "<<<TRANSCRIPT\n"
+    private const val CLOSE = "\nTRANSCRIPT>>>"
+    fun transcript(prompt: String): String? {
+        val from = prompt.indexOf(OPEN); val to = prompt.lastIndexOf(CLOSE)
+        return if (from < 0 || to < from) null else prompt.substring(from + OPEN.length, to)
+    }
+    fun routedReply(reply: String, prompt: String): String {
+        val json = try {
+            val tokener = org.json.JSONTokener(reply.trim())
+            val value = tokener.nextValue() as? JSONObject ?: return reply
+            if (tokener.nextClean() != 0.toChar()) return reply
+            value
+        } catch (_: Exception) { return reply }
+        if (json.has("request") || !(json.has("destination") || json.optString("action") == "create")) return reply
+        return json.put("request", transcript(prompt) ?: return reply).toString()
+    }
+    fun live(prompt: String): String {
+        val ref = Regex("(?m)^reference: (\\S+)$").find(prompt)?.groupValues?.get(1).orEmpty()
+        val lines = prompt.lines()
+        val from = lines.indexOf("<<<CONVERSATION"); val to = lines.indexOf("CONVERSATION>>>")
+        val said = if (from < 0 || to < from) emptyList() else lines.subList(from + 1, to).map { JSONObject(it) }.filter { it.getString("role") == "user" && it.getString("phase") != "earlier" }
+        val last = said.lastOrNull()?.getString("text").orEmpty()
+        val aliases = lines.filter { it.startsWith("{\"alias\":") }.map { JSONObject(it).getString("alias") }
+        val heard = last.lowercase().replace('-', ' ').replace('_', ' ')
+        val named = aliases.filter { heard.contains(it.replace('-', ' ').replace('_', ' ')) }.maxByOrNull { it.length }
+        val alias = named ?: aliases.singleOrNull()?.takeIf { prompt.contains("This call already follows") }
+        val decision = JSONObject().put("ref", ref)
+        return (if (alias == null || last.isBlank()) decision.put("action", "clarify").put("question", "어느 대화로 보낼까요?")
+            else decision.put("action", "route").put("destination", alias).put("request", last.trim())).toString()
     }
 }

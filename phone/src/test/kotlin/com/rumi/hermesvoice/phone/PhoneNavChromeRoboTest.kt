@@ -189,16 +189,17 @@ class PhoneNavChromeRoboTest : PhoneNavRoboBase() {
         assertTrue("the list is still the screen", conversationsShown())
     }
 
-    @Test fun N10_backWithTheCreationDialogOpenClosesOnlyTheDialog() {
+    // Source81 (Owner65/66): New opens the same chat with no destination instead of a creation dialog; the former N10 (Back closes only the
+    // dialog) is superseded by this case. A system Back from the New chat returns to the list, creates nothing and does not finish.
+    @Test fun N10_backFromTheNewChatGoesToTheListAndCreatesNothing() {
         val alpha = titled("Synthetic alpha", "alpha")
         showWith(alpha)
+        val rows = fake.rows.size
         rule.onNodeWithTag("new_conversation_button").performClick()
-        waitFor("the dialog is open") { exists("create_dialog") }
-        // A system Back goes to the topmost window first: the dialog's own dispatcher, not the activity's.
-        (org.robolectric.shadows.ShadowDialog.getLatestDialog() as androidx.activity.ComponentDialog).onBackPressedDispatcher.onBackPressed()
-        settle()
-        waitFor("the dialog closed") { !exists("create_dialog") }
-        assertTrue(conversationsShown())
+        waitFor("the New chat is shown") { exists("chat_list") && exists("composer") && !exists("create_dialog") }
+        systemBack()
+        waitFor("the list is back") { conversationsShown() }
+        assertEquals("nothing was created", rows, fake.rows.size)
         assertFalse(controller!!.get().isFinishing)
     }
 

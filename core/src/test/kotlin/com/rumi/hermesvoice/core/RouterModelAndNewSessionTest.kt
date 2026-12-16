@@ -76,7 +76,7 @@ class RouterModelAndNewSessionTest {
     }
 
     private fun createsOf(h: CoreHarness, source: String) =
-        h.fake.rpcLog.toList().filter { it.optString("method") == "session.create" && it.getJSONObject("params").optString("source") == source }
+        h.fake.rpcLog.toList().filter { it.optString("method") == "session.create" && it.getJSONObject("params").optString("source") == (if (source == AppSources.ROUTER) "tool" else "gui") }
             .map { it.getJSONObject("params") }
 
     private fun configSets(h: CoreHarness) = h.fake.rpcLog.toList().filter { it.optString("method") == "config.set" }.map { it.getJSONObject("params") }
@@ -92,9 +92,9 @@ class RouterModelAndNewSessionTest {
             val router = createsOf(h, AppSources.ROUTER).single()
             assertEquals("gpt-5.6-luna", router.optString("model"))
             assertEquals("openai-codex", router.optString("provider"))
-            assertEquals("low", router.optString("reasoning_effort"))
+            assertEquals("low", router.optString("reasoning"))
             val recipient = createsOf(h, AppSources.CONVERSATION).single()
-            assertFalse("a recipient never gets the router's model", recipient.has("model") || recipient.has("reasoning_effort") || recipient.has("provider"))
+            assertFalse("a recipient never gets the router's model", recipient.has("model") || recipient.has("reasoning") || recipient.has("provider"))
             val routerId = h.registry.router()!!.storedSessionId
             val made = h.registry.all().single { it.role == OwnedRole.CONVERSATION }.storedSessionId
             assertEquals(luna, h.fake.turnModels.first { it.first == routerId }.second)
@@ -193,7 +193,7 @@ class RouterModelAndNewSessionTest {
         assertTrue(sessions.contains("conversations.ensureRuntime(router.storedSessionId, spec)"))
         assertEquals("only the router is created with a runtime", 1,
             Regex("hidden = (true|false), spec\\)").findAll(sessions).count())
-        assertTrue(sessions.contains("conversations.create(AppSources.ROUTER, \"Hermes Voice router\", RoutingContract.ROUTER_SEED, hidden = true, spec)"))
+        assertTrue(sessions.contains("conversations.create(AppSources.ROUTER, \"Hermes Voice router\", \"\", hidden = true, spec)"))
     }
 
     // ── B: a turn that fails before it starts ──────────────────────────────────────────────────

@@ -50,7 +50,7 @@ class StrictMarkerTest {
 
     private fun routed(core: CoreHarness, turn: String, alias: String): VoiceTurnOutcome {
         val reply: (String) -> List<Pair<String, org.json.JSONObject?>> =
-            { listOf(FakeHermesDashboard.complete("""{"action":"route","destination":"$alias","ack":"Sending to $alias."}""")) }
+            { listOf(FakeHermesDashboard.complete("""{"action":"route","destination":"$alias","request":"the request","ack":"Sending to $alias."}""")) }
         core.fake.sourceScripts[AppSources.ROUTER] = reply
         core.registry.router()?.let { core.fake.scripts[it.storedSessionId] = reply }
         return runBlocking {
@@ -171,7 +171,7 @@ class StrictMarkerTest {
             assertEquals(deliveredTo(routed(relaunched, "t-c-0001", "weekly-planning")), "disc-1")
             assertEquals(2, promptsTo("disc-1", relaunched))
             val creates = relaunched.fake.rpcLog.toList().filter { it.optString("method") == "session.create" }
-            assertTrue(creates.toString(), creates.all { it.getJSONObject("params").optString("source") == AppSources.ROUTER })
+            assertTrue(creates.toString(), creates.all { it.getJSONObject("params").optString("source") == "tool" })
             assertEquals("discord", relaunched.fake.rows.getValue("disc-1").source)
         } finally {
             relaunched.stop()

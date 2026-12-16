@@ -131,6 +131,7 @@ class PhoneMinimalUiRoboTest : PhoneNavRoboBase() {
     @Test fun U27_05_aLiveSetupFailureIsSaidOnceBesideTalkAndANewTalkClearsIt() {
         titled("Alpha", "alpha"); phoneLive(true)
         val model = showing()
+        connectGate = kotlinx.coroutines.CompletableDeferred() // an actual unstarted setup failure, not a started-call catalogue refusal
         fake.failListFromOffset = 0
         tapTalk()
         assertTrue("Live ended in a setup failure", await(20_000) { !app.live.active && app.live.state.value.endReason == "failure" })
@@ -138,6 +139,7 @@ class PhoneMinimalUiRoboTest : PhoneNavRoboBase() {
         assertEquals("said once", 1, count("action_failure"))
         assertNothingButTheMinimalScreen()
         fake.failListFromOffset = -1
+        connectGate?.complete(Unit); connectGate = null
         tapTalk()
         assertTrue(await(20_000) { app.live.state.value.ready })
         assertFalse("a new Talk clears the old failure", exists("action_failure"))

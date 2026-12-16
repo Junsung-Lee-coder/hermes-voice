@@ -22,13 +22,7 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 
-/**
- * R30 on the Watch paths: the greeting of a plain Watch hold travels over the Phone-owned relay, only once the call's actual output is
- * admitted (a selected Phone private output: Android's admission AND the Watch's quiesced speaker), and a Watch wake request never
- * greets. R31: model output the relay discarded before that admission does not cancel the owed greeting; output that arrived while the
- * output was admitted still does. The real PhoneLiveWatchControl and WatchLiveTransport; the provider, channel and players are
- * synthetic platform leaves, so these prove the requests, never that a greeting was generated, played or heard.
- */
+/** Relay startup carries the greeting once, even when private output admission comes later. */
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34])
 class LiveGreetingWatchRelayR30RoboTest : PhoneRoboBase() {
@@ -51,7 +45,7 @@ class LiveGreetingWatchRelayR30RoboTest : PhoneRoboBase() {
         val original = fake.server.dispatcher
         fake.server.dispatcher = object : okhttp3.mockwebserver.Dispatcher() { override fun dispatch(r: okhttp3.mockwebserver.RecordedRequest): okhttp3.mockwebserver.MockResponse {
             if (r.path == "/api/audio/voice-live/session") return okhttp3.mockwebserver.MockResponse().setHeader("Content-Type", "application/json")
-                .setBody("""{"ok":true,"session":{"id":"greeting-relay"},"transport":{"type":"webrtc","sdp":"v=0\r\nfixture\r\n"}}""")
+                .setBody("""{"ok":true,"session":{"id":"greeting-relay","model":"gpt-live"},"transport":{"type":"webrtc","sdp":"v=0\r\nfixture\r\n"}}""")
             return original.dispatch(r)
         } }
         conversation("alpha")
@@ -88,13 +82,14 @@ class LiveGreetingWatchRelayR30RoboTest : PhoneRoboBase() {
     @Test fun W30_01_aPlainWatchHoldIsGreetedOnceOverThePhoneOwnedRelayWithTheGreetingInItsStartupInput() {
         watch(private = false)
         startedRelay()
-        assertTrue("one request over the relay's provider transport", await(20_000) { greetings().size == 1 })
-        assertTrue(greetings().single().isNull("delegation_id"))
+        assertTrue(LiveStartupInput.greets(fixture!!.history!!))
+        settle(); assertTrue(greetings().isEmpty())
         assertFalse("no Phone microphone substitution", app.phoneMic.occupied)
-        settle(); assertEquals(1, greetings().size)
+        assertTrue(await(20_000) { app.live.state.value.listening })
+        assertTrue(greetings().isEmpty())
     }
 
-    @Test fun W30_02_aSelectedPrivateOutputIsGreetedOnlyAfterAndroidAdmittedItAndTheWatchQuiesced() {
+    @Test fun W30_02_privateOutputAdmissionDoesNotRepeatStartup() {
         watch(private = true)
         val open = startedRelay()
         val t = fixture!!.native
@@ -104,9 +99,10 @@ class LiveGreetingWatchRelayR30RoboTest : PhoneRoboBase() {
         incoming(open, "microphone", "true"); settle()
         assertTrue("the Watch quiesced but Android has not admitted the private output yet", greetings().isEmpty())
         t.outputAdmitted(true)
-        assertTrue("admitted and quiesced: the one request", await(20_000) { greetings().size == 1 })
+        assertTrue(LiveStartupInput.greets(fixture!!.history!!))
+        settle(); assertTrue(greetings().isEmpty())
         incoming(open, "microphone", "true"); t.outputAdmitted(true); settle()
-        assertEquals("once", 1, greetings().size)
+        assertTrue(greetings().isEmpty())
     }
 
     /** R31 (D2): the recognized Watch wake holds the Phone coordinator's own granted claim, so its call genuinely opens, starts and listens. */
@@ -127,16 +123,16 @@ class LiveGreetingWatchRelayR30RoboTest : PhoneRoboBase() {
         assertTrue(live("live_greeting").isEmpty())
     }
 
-    @Test fun W30_04_modelOutputDiscardedBeforeThePrivateOutputWasAdmittedStillLetsAdmissionGreetOnce() {
+    @Test fun W30_04_modelOutputDiscardedBeforeThePrivateOutputWasAdmittedDoesNotTriggerAResend() {
         watch(private = true)
         val open = startedRelay()
         model("안녕하세요. 준비됐습니다."); settle()
         assertTrue("the private output is not admitted: no request yet", greetings().isEmpty())
         admitPrivate(open)
-        assertTrue("admitted: the owed greeting is requested", await(20_000) { greetings().size == 1 })
-        assertTrue(greetings().single().isNull("delegation_id"))
+        assertTrue(LiveStartupInput.greets(fixture!!.history!!))
+        settle(); assertTrue(greetings().isEmpty())
         incoming(open, "microphone", "true"); fixture!!.native.outputAdmitted(true); settle()
-        assertEquals("once", 1, greetings().size)
+        assertTrue(greetings().isEmpty())
         app.live.end(); settle()
         assertEquals("the observations still count every model output transcript", 1, live("live_spoke").single().n)
     }
@@ -165,14 +161,16 @@ class LiveGreetingWatchRelayR30RoboTest : PhoneRoboBase() {
         assertTrue(live("live_greeting").isEmpty())
     }
 
-    @Test fun W30_07_aBlankDeltaOverTheAdmittedOutputAfterDiscardedOutputIsNotSpeechAndTheGreetingStillFollows() {
+    @Test fun W30_07_aBlankDeltaOverTheAdmittedOutputAfterDiscardedOutputDoesNotTriggerAResend() {
         watch(private = true)
         val open = startedRelay(microphone = false)
         model("안녕하세요."); settle()
         admitPrivate(open); settle()
         model(" "); settle()
         incoming(open, "microphone", "true")
-        assertTrue("listening, admitted, nothing heard: the one request", await(20_000) { greetings().size == 1 })
-        settle(); assertEquals(1, greetings().size)
+        assertTrue(LiveStartupInput.greets(fixture!!.history!!))
+        settle(); assertTrue(greetings().isEmpty())
+        assertTrue(await(20_000) { app.live.state.value.listening })
+        assertTrue(greetings().isEmpty())
     }
 }

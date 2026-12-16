@@ -39,7 +39,6 @@ import androidx.compose.ui.input.pointer.changedToUp
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.Density
-import androidx.compose.ui.window.DialogProperties
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
@@ -192,7 +191,7 @@ class MainActivity : ComponentActivity() {
     private var recognizerAvailable by mutableStateOf(false)
     private val handoffRunnable: Runnable = Runnable {
         // A later reply does not count here: the accepted phrase owns the microphone (it stopped that reply).
-        if (!phoneWake.wake.onHandoffDue(captureIdle = model.captureIdle())) Log.i(TAG, "phone wake handoff dropped gen=${phoneWake.wake.generation}")
+        if (!phoneWake.wake.onHandoffDue(captureIdle = model.handoffIdle())) Log.i(TAG, "phone wake handoff dropped gen=${phoneWake.wake.generation}")
     }
 
     /** The wake episode's microphone hold, from the phrase (before the accepted cue) to its recording or request. */
@@ -353,8 +352,9 @@ class MainActivity : ComponentActivity() {
         // this Phone's speaker closes an open window only (an episode under way owns the microphone). Idle
         // again may re-arm (once per visibility generation).
         lifecycleScope.launch {
-            combine(model.state.map { it.recording || it.voiceBusy || it.live.active }, PhoneApp.from(this@MainActivity).speakingLater) { busy, later ->
-                if (busy) WakeBusy.VOICE else if (later) WakeBusy.SPEAKER else WakeBusy.IDLE
+            // A late reply playing with no Live microphone holds the speaker, as a later reply does: a wake episode under way is not ended by it.
+            combine(model.state.map { it.recording || it.voiceBusy || (it.live.active && !it.live.listenOnly) }, PhoneApp.from(this@MainActivity).speakingLater, model.state.map { it.live.active && it.live.listenOnly }) { busy, later, playback ->
+                if (busy) WakeBusy.VOICE else if (later || playback) WakeBusy.SPEAKER else WakeBusy.IDLE
             }.distinctUntilChanged().collect { busy ->
                 when (busy) {
                     WakeBusy.VOICE -> phoneWake.wake.onBusy()
@@ -439,12 +439,15 @@ class MainActivity : ComponentActivity() {
      * recognizer match would (fixture: it proves the recorder path, not recognition);
      * `--es hv_qa_wake_location <OFF|WATCH|PHONE|BOTH>` and `--es hv_qa_vad_silence <seconds>` save
      * and publish the settings through the same path as the Settings screen (invalid values are refused);
+     * `--ez hv_qa_watch_live true --ez hv_qa_watch_standby true --ez hv_qa_watch_screen_off false`
+     * configure the Watch's hidden wrist-raise exercise without opening the Watch activity again;
      * `--es hv_qa_recognizer fixture` replaces the platform recognizer with a simulated one (`real`
      * restores it) and `--es hv_qa_wake_heard "<text>" [--ez hv_qa_wake_final false]` is its result
      * for the window this launch opens (it tests the wake flow and arbitration, never recognition).
      */
     private fun handleQaIntent(intent: Intent?, restored: Boolean) {
         intent ?: return
+        if (applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE == 0) return
         val name = intent.getStringExtra(QaAudio.EXTRA)
         val handoff = intent.getStringExtra(QA_WAKE_HANDOFF)
         val location = intent.getStringExtra(QA_WAKE_LOCATION)
@@ -453,19 +456,25 @@ class MainActivity : ComponentActivity() {
         val heard = intent.getStringExtra(QA_WAKE_HEARD)
         val heardFinal = intent.getBooleanExtra(QA_WAKE_FINAL, true)
         val heardDelay = intent.getStringExtra(QA_WAKE_DELAY)?.toLongOrNull()?.coerceIn(0L, WakeContract.WINDOW_MS - 300)
-        if (name == null && handoff == null && location == null && silence == null && recognizer == null && heard == null) return
+        val watchLive = intent.takeIf { it.hasExtra(QA_WATCH_LIVE) }?.getBooleanExtra(QA_WATCH_LIVE, false)
+        val watchStandby = intent.takeIf { it.hasExtra(QA_WATCH_STANDBY) }?.getBooleanExtra(QA_WATCH_STANDBY, false)
+        val watchScreenOff = intent.takeIf { it.hasExtra(QA_WATCH_SCREEN_OFF) }?.getBooleanExtra(QA_WATCH_SCREEN_OFF, false)
+        val watchSettings = location != null || silence != null || watchLive != null || watchStandby != null || watchScreenOff != null
+        if (name == null && handoff == null && !watchSettings && recognizer == null && heard == null) return
         val fromHistory = intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0
         val handled = intent.getBooleanExtra(QA_HANDLED, false)
-        listOf(QaAudio.EXTRA, QA_WAKE_HANDOFF, QA_WAKE_LOCATION, QA_VAD_SILENCE, QA_RECOGNIZER, QA_WAKE_HEARD, QA_WAKE_FINAL, QA_WAKE_DELAY).forEach(intent::removeExtra)
+        listOf(QaAudio.EXTRA, QA_WAKE_HANDOFF, QA_WAKE_LOCATION, QA_VAD_SILENCE, QA_RECOGNIZER, QA_WAKE_HEARD, QA_WAKE_FINAL,
+            QA_WAKE_DELAY, QA_WATCH_LIVE, QA_WATCH_STANDBY, QA_WATCH_SCREEN_OFF).forEach(intent::removeExtra)
         intent.putExtra(QA_HANDLED, true)
         setIntent(intent)
         if (!QaLaunchGuard.shouldHandle(restored, fromHistory, handled)) return
-        if (applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE == 0) return
-        if (location != null || silence != null) {
+        if (watchSettings) {
             val mode = location?.let { WakeLocation.parse(it) ?: run { Log.w(TAG, "qa settings refused: unknown wake location"); return } }
             val seconds = silence?.let { VadSilence.validOrNull(it.toDoubleOrNull()) ?: run { Log.w(TAG, "qa settings refused: invalid trailing silence"); return } }
             val current = model.state.value.watch
-            model.updateWatch(current.copy(wakeLocation = mode ?: current.wakeLocation, vadSilenceSeconds = seconds ?: current.vadSilenceSeconds))
+            model.updateWatch(current.copy(wakeLocation = mode ?: current.wakeLocation, vadSilenceSeconds = seconds ?: current.vadSilenceSeconds,
+                watchLiveEnabled = watchLive ?: current.watchLiveEnabled, watchBackgroundWakeEnabled = watchStandby ?: current.watchBackgroundWakeEnabled,
+                watchBackgroundWakeScreenOffEnabled = watchScreenOff ?: current.watchBackgroundWakeScreenOffEnabled))
         }
         if (handoff == "second_utterance") qaWakeHandoffPending = true
         if (recognizer != null) phoneWake.qaFixtureRecognizer = recognizer == "fixture"
@@ -488,6 +497,9 @@ class MainActivity : ComponentActivity() {
         const val QA_WAKE_HEARD = "hv_qa_wake_heard"
         const val QA_WAKE_FINAL = "hv_qa_wake_final"
         const val QA_WAKE_DELAY = "hv_qa_wake_delay_ms"
+        const val QA_WATCH_LIVE = "hv_qa_watch_live"
+        const val QA_WATCH_STANDBY = "hv_qa_watch_standby"
+        const val QA_WATCH_SCREEN_OFF = "hv_qa_watch_screen_off"
         const val QA_HEARD_DELAY_MS = 600L
     }
 
@@ -509,28 +521,25 @@ internal enum class Tab(val label: String) { CONVERSATIONS("Conversations"), CHA
 private fun PhoneScreen(model: PhoneViewModel, recognizerAvailable: Boolean, onTalk: () -> Unit) {
     val state by model.state.collectAsStateWithLifecycle()
     var tab by rememberSaveable { mutableStateOf(Tab.CONVERSATIONS) }
-    var creating by rememberSaveable { mutableStateOf(false) }
     // A routed turn's conversation was opened for the user ("Open the routed conversation"): show it,
     // once per request (not again when the screen is recreated).
     var shownOpenRequest by rememberSaveable { mutableStateOf(0L) }
     LaunchedEffect(state.chatOpenRequest) {
         if (state.chatOpenRequest != shownOpenRequest) {
             shownOpenRequest = state.chatOpenRequest
-            creating = false
             tab = Tab.CHAT
         }
     }
-    // A conversation was created but could not be opened: the dialog closes and the list (with the new card and the status) stays.
-    var shownCreateClosed by rememberSaveable { mutableStateOf(0L) }
-    LaunchedEffect(state.createClosedRequest) {
-        if (state.createClosedRequest != shownCreateClosed) {
-            shownCreateClosed = state.createClosedRequest
-            creating = false
-        }
-    }
     val context = androidx.compose.ui.platform.LocalContext.current
+    // A New chat on the Chat tab: a Phone voice turn accepted while it is shown binds it to the routed conversation.
+    val newChatShown = tab == Tab.CHAT && state.selected == null && state.newChat != null && state.fixedReader == null
+    DisposableEffect(newChatShown) {
+        val app = PhoneApp.from(context)
+        app.newChatShown = newChatShown
+        onDispose { app.newChatShown = false }
+    }
     // The conversation is "shown" only on the Chat tab (the app being in the foreground is the activity's start/stop).
-    val shownConversation = state.selected?.storedSessionId?.takeIf { tab == Tab.CHAT }
+    val shownConversation = state.selected?.storedSessionId?.takeIf { tab == Tab.CHAT && state.fixedReader == null }
     DisposableEffect(shownConversation) {
         val app = PhoneApp.from(context)
         app.presence.setShown(shownConversation)
@@ -551,18 +560,20 @@ private fun PhoneScreen(model: PhoneViewModel, recognizerAvailable: Boolean, onT
     val requestBackgroundAnswers = rememberBackgroundRelayRequest(model)
     val goBack: () -> Unit = {
         if (tab != Tab.CONVERSATIONS) {
-            model.onUserNavigated()
+            // Leaving a fixed entry was never a navigation of the work: a call and its answer follow stay as they were.
+            if (tab == Tab.CHAT && state.fixedReader != null) model.closeFixedReader() else model.onUserNavigated()
+            if (tab == Tab.CHAT && state.fixedReader == null) model.leaveNewChat()
             tab = Tab.CONVERSATIONS
         }
     }
     // Back leaves Chat and Settings for the list (nothing is cancelled or changed); only from the list does it send the task to the background.
     BackHandler(enabled = tab != Tab.CONVERSATIONS) { goBack() }
     BackHandler(enabled = tab == Tab.CONVERSATIONS) { context.findActivity()?.moveTaskToBack(true) }
-    val chatKey = state.selected?.storedSessionId.orEmpty()
+    val chatKey = state.fixedReader?.let { "reader_" + it.kind.wire } ?: state.selected?.storedSessionId ?: state.newChat?.let { "new_" + it.key }.orEmpty()
     val chatList = rememberSaveable(chatKey, saver = LazyListState.Saver) { LazyListState() }
     val chatFollow = rememberSaveable(chatKey, saver = ChatFollowSaver) { ChatFollow() }
     PhoneChrome(
-        title = state.selected?.title?.takeIf { tab == Tab.CHAT } ?: "Hermes Voice",
+        title = (state.fixedReader?.kind?.title ?: state.selected?.title)?.takeIf { tab == Tab.CHAT } ?: "Hermes Voice",
         tab = tab,
         onBack = goBack,
         talkBar = if (!state.signedIn) null else ({
@@ -576,19 +587,26 @@ private fun PhoneScreen(model: PhoneViewModel, recognizerAvailable: Boolean, onT
             if (tab != Tab.SETTINGS) model.onUserNavigated()
             tab = Tab.SETTINGS
         },
-        onNewConversation = if (state.signedIn) ({ creating = true }) else null,
+        // New opens the same chat with empty content and no destination: no title step and nothing created until the first request.
+        onNewConversation = if (state.signedIn) ({
+            model.onUserNavigated()
+            model.startNewChat()
+            tab = Tab.CHAT
+        }) else null,
     ) {
         when (tab) {
             Tab.CONVERSATIONS -> ConversationsTab(state, model, onOpen = {
                 model.onUserNavigated()
                 model.openOrResume(it.owned)
                 tab = Tab.CHAT
+            }, onOpenFixed = {
+                model.openFixedReader(it)
+                tab = Tab.CHAT
             })
             Tab.CHAT -> ChatTab(state, model, chatList, chatFollow, goBack, requestBackgroundAnswers)
             Tab.SETTINGS -> SettingsTab(state, model, recognizerAvailable)
         }
     }
-    if (creating && tab == Tab.CONVERSATIONS && state.signedIn) NewConversationDialog(state, model) { creating = false }
 }
 
 private tailrec fun Context.findActivity(): Activity? = when (this) {
@@ -821,12 +839,16 @@ internal fun pendingLabel(turn: PendingTurn): String {
 }
 
 @Composable
-private fun ConversationsTab(state: PhoneUiState, model: PhoneViewModel, onOpen: (AppConversation) -> Unit) {
+private fun ConversationsTab(state: PhoneUiState, model: PhoneViewModel, onOpen: (AppConversation) -> Unit, onOpenFixed: (com.rumi.hermesvoice.core.live.FixedReader) -> Unit) {
     if (!state.signedIn) {
         SignInScreen(state, model)
         return
     }
     LazyColumn(Modifier.fillMaxSize().padding(horizontal = 16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        items(com.rumi.hermesvoice.core.live.FixedReader.entries, key = { "reader_" + it.wire }) { reader ->
+            ConversationRow(id = "reader_" + reader.wire, title = reader.title, archivedView = false, busy = false, onOpen = { onOpenFixed(reader) }, onToggleArchive = {}, archivable = false)
+        }
+        item(key = "fixed_reader_divider") { HorizontalDivider(Modifier.testTag("fixed_reader_divider")) }
         item {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 FilterChip(selected = !state.showArchived, onClick = { model.setShowArchived(false) }, label = { Text("Active") })
@@ -854,52 +876,6 @@ private fun ConversationsTab(state: PhoneUiState, model: PhoneViewModel, onOpen:
     }
 }
 
-/** The compact creation form behind the plus: the existing title, alias and description inputs. Cancel or dismiss creates nothing. */
-@Composable
-private fun NewConversationDialog(state: PhoneUiState, model: PhoneViewModel, onClose: () -> Unit) {
-    var title by rememberSaveable { mutableStateOf("") }
-    var alias by rememberSaveable { mutableStateOf("") }
-    var description by rememberSaveable { mutableStateOf("") }
-    var busy by remember { mutableStateOf(false) }
-    var failed by remember { mutableStateOf(false) }
-    AlertDialog(
-        onDismissRequest = { if (!busy) onClose() },
-        // The window is sized by the dialog itself (the platform default width cannot lay out the text inputs under Robolectric).
-        properties = DialogProperties(usePlatformDefaultWidth = false),
-        modifier = Modifier.padding(horizontal = 16.dp).testTag("create_dialog"),
-        title = { Text("New conversation") },
-        text = {
-            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                OutlinedTextField(title, { title = it }, label = { Text("Title") }, singleLine = true,
-                    modifier = Modifier.fillMaxWidth().testTag("create_title"))
-                OutlinedTextField(alias, { alias = it }, label = { Text("Voice alias (e.g. work)") }, singleLine = true,
-                    modifier = Modifier.fillMaxWidth().testTag("create_alias"))
-                OutlinedTextField(description, { description = it }, label = { Text("What goes here (helps voice routing)") },
-                    modifier = Modifier.fillMaxWidth().testTag("create_description"))
-                if (failed && state.status.isNotBlank()) {
-                    Text(state.status, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall,
-                        modifier = Modifier.testTag("create_error"))
-                }
-            }
-        },
-        confirmButton = {
-            TextButton(
-                onClick = {
-                    busy = true
-                    failed = false
-                    model.createConversation(title, alias, description) { created ->
-                        busy = false
-                        if (!created) failed = true
-                    }
-                },
-                enabled = alias.isNotBlank() && !busy,
-                modifier = Modifier.testTag("create_submit"),
-            ) { Text("Create") }
-        },
-        dismissButton = { TextButton(onClick = onClose, enabled = !busy, modifier = Modifier.testTag("create_cancel")) { Text("Cancel") } },
-    )
-}
-
 private const val SWIPE_COMMIT_FRACTION = 0.4f
 
 /**
@@ -911,6 +887,8 @@ private const val SWIPE_COMMIT_FRACTION = 0.4f
 private fun ConversationRow(
     id: String, title: String, archivedView: Boolean, busy: Boolean, onOpen: () -> Unit, onToggleArchive: () -> Unit,
     unread: Boolean = false,
+    /** False for a fixed entry: the same card, with no swipe or archive action. */
+    archivable: Boolean = true,
 ) {
     val toggle by rememberUpdatedState(onToggleArchive)
     val label = if (archivedView) "Unarchive" else "Archive"
@@ -919,8 +897,8 @@ private fun ConversationRow(
     var dx by remember { mutableStateOf(0f) }
     var dragging by remember { mutableStateOf(false) }
     val shown by animateFloatAsState(dx, if (dragging) snap() else tween(120), label = "conversation_row_offset")
-    Box(Modifier.fillMaxWidth().onSizeChanged { widthPx = it.width }.pointerInput(archivedView, busy) {
-        if (busy) return@pointerInput
+    Box(Modifier.fillMaxWidth().onSizeChanged { widthPx = it.width }.pointerInput(archivedView, busy, archivable) {
+        if (busy || !archivable) return@pointerInput
         try {
             detectHorizontalDragGestures(
                 onDragStart = { dragging = true },
@@ -951,7 +929,7 @@ private fun ConversationRow(
             modifier = Modifier.fillMaxWidth().offset { IntOffset(shown.roundToInt(), 0) }.alpha(if (busy) 0.5f else 1f)
                 .testTag("conversation_row_$id")
                 .semantics(mergeDescendants = true) {
-                    customActions = if (busy) emptyList() else listOf(CustomAccessibilityAction(label) { onToggleArchive(); true })
+                    customActions = if (busy || !archivable) emptyList() else listOf(CustomAccessibilityAction(label) { onToggleArchive(); true })
                 }
                 .then(if (archivedView) Modifier else Modifier.clickable(enabled = !busy, onClickLabel = "Open", onClick = onOpen)),
         ) {
@@ -1012,7 +990,72 @@ private fun ConnectionFields(state: PhoneUiState, model: PhoneViewModel, primary
 @Composable
 private fun ChatTab(state: PhoneUiState, model: PhoneViewModel, listState: LazyListState, follow: ChatFollow, onBack: () -> Unit,
                     onBackgroundAnswers: () -> Unit) {
+    state.fixedReader?.let { reader ->
+        val context = androidx.compose.ui.platform.LocalContext.current
+        ChatPane(
+            sessionKey = "reader_" + reader.kind.wire,
+            history = reader.history,
+            hasOlder = reader.hasOlder,
+            draft = "",
+            attachments = emptyList(),
+            onLoadOlder = model::loadOlderFixed,
+            onDraft = {},
+            onSend = {},
+            onAttach = {},
+            onRemoveAttachment = {},
+            onOpenLink = { url -> LinkOpener.open(context, url)?.let(model::reportStatus) },
+            onOpenMessageAttachment = { _, _ -> },
+            olderLoading = reader.olderLoading,
+            olderError = reader.olderError,
+            onRetryOlder = model::loadOlderFixed,
+            onBack = onBack,
+            listState = listState,
+            follow = follow,
+            readOnly = true,
+            emptyText = reader.empty,
+            notice = reader.notice,
+        )
+        return
+    }
     val selected = state.selected
+    val newChat = state.newChat
+    if (selected == null && newChat != null) {
+        // New: the same chat pane, composer, Send and attach; empty content and no destination. Its own typed requests and the router's
+        // answers (a question, "no work", or why nothing was sent) are its only rows; nothing here is a conversation's content.
+        val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri -> uri?.let(model::addAttachment) }
+        val appContext = androidx.compose.ui.platform.LocalContext.current
+        val replyAlertPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { model.send() }
+        ChatPane(
+            sessionKey = "new_" + newChat.key,
+            history = emptyList(),
+            hasOlder = false,
+            draft = state.draft,
+            attachments = state.attachments,
+            onLoadOlder = {},
+            onDraft = model::setDraft,
+            onSend = {
+                if (PhoneApp.from(appContext).askReplyAlertsOnce()) replyAlertPermission.launch(Manifest.permission.POST_NOTIFICATIONS) else model.send()
+            },
+            onAttach = { picker.launch(arrayOf("*/*")) },
+            onRemoveAttachment = model::removeAttachment,
+            onPreviewAttachment = model::previewAttachment,
+            onOpenLink = { url -> LinkOpener.open(appContext, url)?.let(model::reportStatus) },
+            onBack = onBack,
+            listState = listState,
+            follow = follow,
+            newChatTurns = newChat.turns,
+            onRetryNewChat = model::retryNewChat,
+            onDismissNewChat = model::dismissNewChat,
+            voiceActions = {
+                if (state.signedIn) {
+                    val captions = PhoneApp.from(appContext).live.visibleUnselectedCaptions(state.live)
+                    LiveCaptionLines(captions)
+                }
+            },
+        )
+        AttachmentViewerHost(state.viewer, model)
+        return
+    }
     if (selected == null) {
         Text("Open a conversation first.", Modifier.padding(16.dp), color = MaterialTheme.colorScheme.onSurfaceVariant)
         return
@@ -1049,6 +1092,7 @@ private fun ChatTab(state: PhoneUiState, model: PhoneViewModel, listState: LazyL
         attachments = state.attachments,
         failedSends = state.failedSends.filter { it.send.sessionId == selected.storedSessionId },
         pendingSends = state.pendingSends.filter { it.send.sessionId == selected.storedSessionId },
+        unconfirmedSends = state.unconfirmedSends,
         activity = state.activity.filter { it.sessionId == selected.storedSessionId },
         onLoadOlder = model::loadOlder,
         olderLoading = state.olderLoading,
@@ -1068,9 +1112,25 @@ private fun ChatTab(state: PhoneUiState, model: PhoneViewModel, listState: LazyL
         onPreviewAttachment = model::previewAttachment,
         onOpenLink = { url -> LinkOpener.open(appContext, url)?.let(model::reportStatus) },
         onOpenMessageAttachment = openMessageAttachment,
-        voiceActions = { ConversationVoiceActions(state, selected, model::stopPending, model::playAgain, onBackgroundAnswers) },
+        voiceActions = {
+            ConversationVoiceActions(state, selected, model::stopPending, model::playAgain, onBackgroundAnswers)
+            val captions = PhoneApp.from(appContext).live.visibleCaptions(state.live.chatCaptions, selected.storedSessionId)
+            if (state.signedIn) LiveCaptionLines(captions)
+        },
     )
     AttachmentViewerHost(state.viewer, model)
+}
+
+@Composable
+private fun LiveCaptionLines(captions: List<com.rumi.hermesvoice.core.live.LiveTextMessage>) {
+    if (captions.isEmpty()) return
+    Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp)) {
+        Text("Live captions", style = MaterialTheme.typography.labelMedium)
+        captions.forEach { caption ->
+            val speaker = if (caption.role == "user") "You" else "Voice assistant"
+            Text("$speaker · ${caption.text}", style = MaterialTheme.typography.bodySmall, maxLines = 2)
+        }
+    }
 }
 
 /** Where a rightward swipe may start, measured from the left edge of the chat list, which is the physical screen edge (the 16dp side margin is content padding). */
@@ -1187,6 +1247,8 @@ internal fun ChatPane(
     onOpenAttachment: (AttachmentRef) -> Unit = {},
     onOpenMessageAttachment: ((HistoryMessage, AttachmentRef) -> Unit)? = null,
     pendingSends: List<PendingSend> = emptyList(),
+    /** R102: pending ids kept by an earlier process whose acceptance was never confirmed. */
+    unconfirmedSends: Set<Long> = emptySet(),
     activity: List<ActivityBubble> = emptyList(),
     olderLoading: Boolean = false,
     olderError: Boolean = false,
@@ -1196,6 +1258,16 @@ internal fun ChatPane(
     follow: ChatFollow = remember(sessionKey) { ChatFollow() },
     /** This conversation's own pending-request Stop and Play again rows ([ConversationVoiceActions]), above its composer. */
     voiceActions: @Composable () -> Unit = {},
+    /** A fixed entry: the same rows, scrolling, copy and paging, with no composer. */
+    readOnly: Boolean = false,
+    /** Said in place of the rows when there are none (a fixed entry's truthful absence or failure). */
+    emptyText: String? = null,
+    /** Said below the rows, about them (partial or unsaved). */
+    notice: String? = null,
+    /** A New chat's own typed requests and the router's answers to them (only a New chat has these). */
+    newChatTurns: List<NewChatTurn> = emptyList(),
+    onRetryNewChat: (Long) -> Unit = {},
+    onDismissNewChat: (Long) -> Unit = {},
 ) {
     val scope = rememberCoroutineScope()
     LaunchedEffect(listState) { follow.track(listState) }
@@ -1218,8 +1290,8 @@ internal fun ChatPane(
             }
     }
     val newest = history.lastOrNull()
-    val anything = history.isNotEmpty() || pendingSends.isNotEmpty() || activity.isNotEmpty()
-    LaunchedEffect(listState, history.size, newest?.rowId, newest?.text?.length, pendingSends.size, activity.size) {
+    val anything = history.isNotEmpty() || pendingSends.isNotEmpty() || activity.isNotEmpty() || newChatTurns.isNotEmpty()
+    LaunchedEffect(listState, history.size, newest?.rowId, newest?.text?.length, pendingSends.size, activity.size, newChatTurns.size) {
         if (follow.atLatest && anything) follow.toLatest(listState)
     }
     val toLatest: () -> Unit = {
@@ -1241,6 +1313,43 @@ internal fun ChatPane(
                     Text(bubble.label, Modifier.padding(10.dp), style = MaterialTheme.typography.bodyMedium)
                 }
             }
+            // A New chat's requests, newest first, each with the router's answer under it, in the same bubbles as sent messages and replies.
+            items(newChatTurns.filter { it.phase != NewChatPhase.NOT_SENT }.asReversed(), key = { "new_turn_${it.id}" }) { turn ->
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    val tag = when (turn.phase) {
+                        NewChatPhase.UNRESOLVED -> "unresolved_send_${turn.id}"
+                        NewChatPhase.REFUSED -> "refused_send_${turn.id}"
+                        else -> "pending_send_${turn.id}"
+                    }
+                    Card(
+                        Modifier.fillMaxWidth().semantics(mergeDescendants = true) {}.testTag(tag),
+                        colors = CardDefaults.cardColors(
+                            containerColor = MaterialTheme.colorScheme.primaryContainer,
+                            contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                        ),
+                    ) {
+                        Column(Modifier.padding(10.dp)) {
+                            SentMessageText(turn.text, onOpenLink)
+                            Text(when (turn.phase) {
+                                NewChatPhase.ROUTING -> "Sending…"
+                                NewChatPhase.REFUSED, NewChatPhase.UNRESOLVED -> turn.reply.orEmpty()
+                                else -> "Sent"
+                            }, style = MaterialTheme.typography.labelSmall)
+                        }
+                    }
+                    if ((turn.phase == NewChatPhase.CLARIFY || turn.phase == NewChatPhase.NO_WORK) && turn.reply != null) {
+                        Card(
+                            Modifier.fillMaxWidth().testTag("router_reply_${turn.id}"),
+                            colors = CardDefaults.cardColors(
+                                containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                                contentColor = MaterialTheme.colorScheme.onSurface,
+                            ),
+                        ) {
+                            Text(turn.reply, Modifier.padding(10.dp), style = MaterialTheme.typography.bodyMedium)
+                        }
+                    }
+                }
+            }
             items(pendingSends.asReversed(), key = { "pending_${it.send.id}" }) { pending ->
                 Card(
                     Modifier.fillMaxWidth().semantics(mergeDescendants = true) {}.testTag("pending_send_${pending.send.id}"),
@@ -1252,7 +1361,7 @@ internal fun ChatPane(
                     Column(Modifier.padding(10.dp)) {
                         if (pending.send.text.isNotBlank()) SentMessageText(pending.send.text, onOpenLink)
                         pending.send.attachments.forEach { Text("📎 ${it.name}", style = MaterialTheme.typography.bodySmall) }
-                        Text(if (pending.delivered) "Sent" else "Sending…", style = MaterialTheme.typography.labelSmall)
+                        Text(if (pending.delivered) "Sent" else if (pending.send.id in unconfirmedSends) "Not confirmed" else "Sending…", style = MaterialTheme.typography.labelSmall)
                     }
                 }
             }
@@ -1269,6 +1378,10 @@ internal fun ChatPane(
                         { ref -> if (onOpenMessageAttachment != null) onOpenMessageAttachment(message, ref) else onOpenAttachment(ref) }, Modifier.padding(10.dp))
                 }
             }
+            if (history.isEmpty() && emptyText != null) item(key = "reader_empty") {
+                Text(emptyText, Modifier.fillMaxWidth().padding(vertical = 12.dp).testTag("reader_empty"), style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant, textAlign = TextAlign.Center)
+            }
             if (hasOlder) item(key = "load_older") {
                 if (olderLoading) {
                     Text("Loading older messages…", Modifier.fillMaxWidth().padding(vertical = 12.dp).testTag("load_older_loading"),
@@ -1284,11 +1397,23 @@ internal fun ChatPane(
                 }
             }
         }
+        notice?.let { Text(it, Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp).testTag("reader_notice"), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error) }
         failedSends.forEach { failed ->
             Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp).testTag("failed_send_${failed.send.id}"), verticalAlignment = Alignment.CenterVertically) {
                 Text("Not sent: ${failed.reason}", Modifier.weight(1f), color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
                 TextButton(onClick = { onRetry(failed.send.id) }, modifier = Modifier.heightIn(min = 48.dp).testTag("retry_${failed.send.id}")) { Text("Retry") }
                 TextButton(onClick = { onDismissFailed(failed.send.id) }, modifier = Modifier.heightIn(min = 48.dp).testTag("dismiss_${failed.send.id}")) { Text("Dismiss") }
+            }
+        }
+        newChatTurns.filter { it.phase == NewChatPhase.NOT_SENT }.forEach { turn ->
+            Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp).testTag("failed_send_${turn.id}"), verticalAlignment = Alignment.CenterVertically) {
+                // The kept request itself, so the user knows what Retry would send (it may come from an earlier New chat).
+                Column(Modifier.weight(1f)) {
+                    Text(turn.text, maxLines = 2, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodySmall)
+                    Text("Not sent: ${turn.reply.orEmpty()}", color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+                }
+                TextButton(onClick = { onRetryNewChat(turn.id) }, modifier = Modifier.heightIn(min = 48.dp).testTag("retry_${turn.id}")) { Text("Retry") }
+                TextButton(onClick = { onDismissNewChat(turn.id) }, modifier = Modifier.heightIn(min = 48.dp).testTag("dismiss_${turn.id}")) { Text("Dismiss") }
             }
         }
         voiceActions()
@@ -1300,7 +1425,7 @@ internal fun ChatPane(
                 TextButton(onClick = { onRemoveAttachment(index) }, modifier = Modifier.heightIn(min = 48.dp).testTag("remove_attachment_$index")) { Text("Remove") }
             }
         }
-        Row(Modifier.padding(horizontal = 16.dp, vertical = 8.dp).testTag("composer_row"), verticalAlignment = Alignment.Bottom,
+        if (!readOnly) Row(Modifier.padding(horizontal = 16.dp, vertical = 8.dp).testTag("composer_row"), verticalAlignment = Alignment.Bottom,
             horizontalArrangement = Arrangement.spacedBy(4.dp)) {
             IconButton(onClick = onAttach, modifier = Modifier.size(48.dp).testTag("attach")) {
                 Icon(ComposerIcons.Plus, contentDescription = "Attach file")
@@ -1360,6 +1485,8 @@ internal fun SettingsTab(state: PhoneUiState, model: PhoneViewModel, recognizerA
             onChange = { model.setLiveMode(VoiceOrigin.PHONE, it) })
         SwitchRow("Watch Live", state.watch.watchLiveEnabled, tag = "watch_live_enabled", help = SettingsHelp.live("Watch"),
             onChange = { model.setLiveMode(VoiceOrigin.WATCH, it) })
+        SwitchRow("늦은 답변 재생 시 Live 마이크 켜기", state.watch.lateReplyLiveMic, tag = "late_reply_live_mic", help = SettingsHelp.lateReplyLiveMic(),
+            onChange = model::setLateReplyLiveMic)
         LiveIdleRow(state.watch.liveIdleSeconds, model::setLiveIdleSeconds)
         SectionTitle("Spoken replies", SettingsHelp.spokenReplies())
         SwitchRow("Play first response", state.playFirst, onChange = model::setPlayFirst)
@@ -1410,6 +1537,9 @@ internal fun SettingsTab(state: PhoneUiState, model: PhoneViewModel, recognizerA
 
         HorizontalDivider()
         DiagnosticsRow()
+
+        HorizontalDivider()
+        MessageStorageRow(model)
 
         HorizontalDivider()
         SectionTitle("Background", SettingsHelp.backgroundRelay())
@@ -1561,6 +1691,58 @@ private fun DiagnosticsRow() {
                 }) { Text("Share") }
             },
             dismissButton = { TextButton(onClick = { asking = false }) { Text("Cancel") } },
+        )
+    }
+}
+
+/**
+ * R99/R102 (Owner94/95) "Message storage": received messages stay on this phone until the user deletes them here. The question names what
+ * goes and what stays before anything is deleted; Cancel deletes nothing; the outcome (deleted, or the disk refused) is said.
+ */
+@Composable
+private fun MessageStorageRow(model: PhoneViewModel) {
+    val scope = rememberCoroutineScope()
+    var asking by remember { mutableStateOf(false) }
+    var working by remember { mutableStateOf(false) }
+    var result by remember { mutableStateOf<Boolean?>(null) }
+    Text("Message storage", style = MaterialTheme.typography.titleSmall)
+    Text("Received messages stay on this device until you delete them.", style = MaterialTheme.typography.bodyMedium)
+    Text("Live session data is kept.", style = MaterialTheme.typography.bodyMedium)
+    OutlinedButton(
+        onClick = { result = null; asking = true },
+        enabled = !working,
+        modifier = Modifier.fillMaxWidth().testTag("delete_chat_messages"),
+    ) { Text(if (working) "Deleting…" else "Delete chat messages…") }
+    result?.let { deleted ->
+        Text(if (deleted) "Chat messages stored on this phone were deleted." else "Couldn't delete the stored chat messages. Check device storage and try again.",
+            modifier = Modifier.testTag("delete_chat_messages_result"), style = MaterialTheme.typography.bodyMedium,
+            color = if (deleted) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.error)
+    }
+    if (asking) {
+        AlertDialog(
+            onDismissRequest = { asking = false },
+            title = { Text("Delete chat messages?") },
+            text = {
+                Column(Modifier.verticalScroll(rememberScrollState()).testTag("delete_chat_messages_question"), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("Only non-Live chat messages stored on this device are deleted.")
+                    Text("Live sessions and transcripts are kept.")
+                    Text("Server conversations and sign-in settings are unchanged.")
+                    Text("Messages are saved again when received or reopened.")
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                        TextButton(onClick = { asking = false }, modifier = Modifier.heightIn(min = 48.dp).testTag("delete_chat_messages_cancel")) { Text("Cancel") }
+                        TextButton(
+                            onClick = {
+                                asking = false
+                                working = true
+                                scope.launch { result = try { model.deleteChatMessages() } finally { working = false } }
+                            },
+                            colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error),
+                            modifier = Modifier.heightIn(min = 48.dp).testTag("delete_chat_messages_confirm"),
+                        ) { Text("Delete") }
+                    }
+                }
+            },
+            confirmButton = {},
         )
     }
 }

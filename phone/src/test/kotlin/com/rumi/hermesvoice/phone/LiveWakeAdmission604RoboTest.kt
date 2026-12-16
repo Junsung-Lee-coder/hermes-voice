@@ -196,6 +196,17 @@ class LiveWakeAdmission604RoboTest:PhoneRoboBase(){
         assertTrue(await{app.live.state.value.ready});assertEquals(e+1,epoch);assertEquals(VoiceOrigin.WATCH,app.live.state.value.origin)
         assertNotEquals(ClaimVerdict.GRANTED,admission.claim(WakeClaim("phone-late",VoiceOrigin.PHONE,"",app.settings.watchSettings().revision,1,e)))
     }
+    @Test fun refusedWatchControlCannotReleaseThePendingOwnersClaim(){
+        app.settings.saveWatchSettings(app.settings.watchSettings().copy(watchLiveEnabled=true))
+        val e=epoch;val id=claim("watch-pending-604",VoiceOrigin.WATCH,"watch-604")
+        app.live.admission={token=it}
+        watchStart("watch-owner",id);assertTrue(await{token!=0L})
+        watchStart("watch-duplicate",id);settle()
+        assertEquals(VoiceOrigin.WATCH,admission.holder())
+        app.live.admitted(token)
+        assertTrue(await{app.live.state.value.ready})
+        assertEquals(e+1,epoch);assertEquals(1,connects)
+    }
     @Test fun watchLiveWrongTransportClaimNeverOpensMedia(){
         app.settings.saveWatchSettings(app.settings.watchSettings().copy(watchLiveEnabled=true))
         claim("watch-wrong-node",VoiceOrigin.WATCH,"another-watch");watchStart("bad-control","watch-wrong-node");settle()

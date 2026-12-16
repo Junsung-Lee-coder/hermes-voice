@@ -76,10 +76,13 @@ class WatchLiveRouteLossR36RoboTest {
         assertEquals(0, losses); assertEquals(AudioManager.MODE_NORMAL, mode); assertEquals(1, cleared)
     }
 
-    @Test fun RT03_everyKindOfFocusLossIsALostRoute() {
-        for (change in listOf(AudioManager.AUDIOFOCUS_LOSS, AudioManager.AUDIOFOCUS_LOSS_TRANSIENT, AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK)) {
-            val before = losses; val r = opened(); focus(change)
-            assertEquals("focus change $change", before + 1, losses); r.close()
+    @Test fun RT03_permanentFocusIsTerminalWhileTransientKindsHoldThenOfferOnlyTheSameRouteAGain() {
+        val permanent = opened(); focus(AudioManager.AUDIOFOCUS_LOSS)
+        assertEquals(1, losses); permanent.close()
+        for (change in listOf(AudioManager.AUDIOFOCUS_LOSS_TRANSIENT, AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK)) {
+            val before = losses; val r = opened(); val states = ArrayList<Boolean>(); r.observeFocus { states += it }
+            focus(change); assertEquals("focus change $change is not terminal", before, losses); assertEquals(listOf(false), states)
+            focus(AudioManager.AUDIOFOCUS_GAIN); assertEquals(listOf(false, true), states); assertTrue(r.valid()); r.close()
         }
     }
 

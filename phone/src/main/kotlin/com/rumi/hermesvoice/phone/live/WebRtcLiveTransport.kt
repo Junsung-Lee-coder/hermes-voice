@@ -1,5 +1,7 @@
 package com.rumi.hermesvoice.phone.live
 
+import com.rumi.hermesvoice.core.live.LiveDialect
+import com.rumi.hermesvoice.core.live.LiveLifetime
 import android.content.Context
 import android.media.AudioAttributes
 import android.media.MediaRecorder
@@ -8,6 +10,7 @@ import com.rumi.hermesvoice.core.diag.diagMark
 import com.rumi.hermesvoice.core.net.HermesDashboardClient
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.withTimeout
+import com.rumi.hermesvoice.core.live.LiveStartupProfile
 import org.json.JSONArray
 import org.webrtc.*
 import org.webrtc.audio.JavaAudioDeviceModule
@@ -16,17 +19,23 @@ import java.util.concurrent.atomic.AtomicBoolean
 
 /** Replaceable media boundary for deterministic offline tests; the production adapter below owns real native WebRTC. */
 interface LiveTransport : AutoCloseable {
+    val dialect: LiveDialect get() = LiveDialect.PUBLIC
     suspend fun connect(history: JSONArray, event: (String) -> Unit)
+    suspend fun connect(history: JSONArray, profile: LiveStartupProfile?, event: (String) -> Unit) = connect(history, event)
     fun send(json: String): Boolean
     fun mute(muted: Boolean)
     fun silence()
     fun output(enabled: Boolean)
+    /** Temporary OS interruption, distinct from the user's mute and terminal silence. */
+    fun focusPaused(paused: Boolean) { if (paused) { mute(true); output(false) } }
     fun observeActivity(listener: (Boolean) -> Unit) {}
     fun observeMicrophone(listener: (Boolean) -> Unit) {}
     /** This call's own fixed media numbers for its one diagnostics observation, read before close; null when the media has none. */
     suspend fun counters(): LiveMediaCounters? = null
     /** The provider's speech can be played on this call's admitted output now (a relay or private output may still await admission). */
     fun outputReady(): Boolean = true
+    /** Capture and transmission stop for good on this connection; output and events go on. */
+    fun dropMicrophone() = mute(true)
 }
 
 /** What one call's WebRTC media observed while started (see [com.rumi.hermesvoice.core.diag.DiagCode.LIVE_INPUT_AUDIO]): nonzero PCM
@@ -43,7 +52,12 @@ internal fun pcm16Micros(bytes: Int, channels: Int, rate: Int): Long =
 class WebRtcLiveTransport(private val context: Context, private val dashboard: HermesDashboardClient,
     private val externalInput: ExternalLiveInput? = null,
     private val remoteAudio: ((com.rumi.hermesvoice.core.live.LivePcmFrame) -> Unit)? = null,
+    private val startupCurrent: (() -> Boolean)? = null,
+    private val phoneOrigin: Boolean = false,
+    private val devicePlayout: Boolean = true,
 ) : LiveTransport {
+    @Volatile override var dialect = LiveDialect.PUBLIC
+        private set
     private val closed = AtomicBoolean(false)
     private var factory: PeerConnectionFactory? = null
     private var module: JavaAudioDeviceModule? = null
@@ -93,7 +107,9 @@ class WebRtcLiveTransport(private val context: Context, private val dashboard: H
         if (now - previous >= 250 && lastActivity.compareAndSet(previous, now)) activity?.invoke(input)
     }
 
-    override suspend fun connect(history: JSONArray, event: (String) -> Unit) = withTimeout(60_000) {
+    override suspend fun connect(history: JSONArray, event: (String) -> Unit) = connect(history, null, event)
+
+    override suspend fun connect(history: JSONArray, profile: LiveStartupProfile?, event: (String) -> Unit) = withTimeout(LiveLifetime.CONNECT_MS) {
         diagMark(DiagStage.LIVE_MEDIA) // setup stage for a type-only failure observation; the session request marks its own
         check(!closed.get()); deliver = event
         PeerConnectionFactory.initialize(PeerConnectionFactory.InitializationOptions.builder(context.applicationContext)
@@ -144,6 +160,7 @@ class WebRtcLiveTransport(private val context: Context, private val dashboard: H
             override fun onAddTrack(receiver: RtpReceiver, streams: Array<out MediaStream>) = attachRemote(receiver)
             override fun onTrack(transceiver: RtpTransceiver) = attachRemote(transceiver.receiver)
         }) ?: error("WebRTC peer could not be created")
+        if (!devicePlayout) peer!!.setAudioPlayout(false)
         // Register both media and event listeners BEFORE producing the offer.
         source = factory!!.createAudioSource(MediaConstraints().apply {
             mandatory.add(MediaConstraints.KeyValuePair("googEchoCancellation", (externalInput == null || externalInput is LiveCaptureInput).toString()))
@@ -169,13 +186,14 @@ class WebRtcLiveTransport(private val context: Context, private val dashboard: H
             override fun onCreateFailure(error: String) { offer.completeExceptionally(IllegalStateException("WebRTC offer failed")) }
         }, MediaConstraints())
         setDescription(local = true, offer.await())
-        withTimeout(12_000) { ice.await() }
+        withTimeout(LiveLifetime.ICE_MS) { ice.await() }
         check(!closed.get())
         val local = peer!!.localDescription.description
-        val (_, answer) = dashboard.createLiveSession(local, history) // ONCE; never retry creation after uncertainty.
+        val answer = dashboard.createLiveSession(local, history, profile, startupCurrent, phoneOrigin) // ONCE; never retry creation after uncertainty.
+        dialect = answer.dialect
         diagMark(DiagStage.LIVE_ANSWER)
         check(!closed.get())
-        setDescription(local = false, SessionDescription(SessionDescription.Type.ANSWER, answer))
+        setDescription(local = false, SessionDescription(SessionDescription.Type.ANSWER, answer.sdp))
         // WebRTC starts at negotiation. No WebSocket-only session.start is sent.
     }
     private suspend fun setDescription(local: Boolean, sdp: SessionDescription) {
@@ -199,7 +217,7 @@ class WebRtcLiveTransport(private val context: Context, private val dashboard: H
         input?.setEnabled(!muted)
         if(externalInput == null) module?.setMicrophoneMute(muted) else externalInput.mute(muted)
     }
-    override fun output(enabled: Boolean) { outputEnabled = enabled; module?.setSpeakerMute(remoteAudio != null || !enabled) }
+    override fun output(enabled: Boolean) { outputEnabled = enabled; module?.setSpeakerMute(!devicePlayout || remoteAudio != null || !enabled) }
     override fun silence() { requestStats(); outputEnabled = false; mute(true); module?.setSpeakerMute(true); peer?.setAudioPlayout(false); peer?.setAudioRecording(false) }
     /** The call's one stats request, made when its audio stops (the end) so its totals are ready when [counters] reads them. */
     private val statsRequested = AtomicBoolean(false)

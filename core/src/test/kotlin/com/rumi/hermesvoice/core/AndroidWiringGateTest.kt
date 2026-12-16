@@ -194,8 +194,8 @@ class AndroidWiringGateTest {
             phoneActivity.contains("model.sendRecognizedRequest(request, claimId, episodeMicrophone.take())"))
         assertTrue(phoneActivity.contains("admission()?.claim(WakeClaim(claimId, VoiceOrigin.PHONE, \"\", settingsRevision, generation, epoch))"))
         val model = source("$phone/PhoneViewModel.kt")
-        assertTrue(model.contains("submitVoice(wav, wakeTurn = true, wakeClaimId = claimId, microphone = microphone)") &&
-            model.contains("wakeTurn = true, wakeClaimId = claimId, routing = routing, microphone = microphone)"))
+        assertTrue(model.contains("submitVoice(wav, wakeTurn = true, wakeClaimId = claimId, microphone = microphone, destination = destination)") &&
+            model.contains("wakeTurn = true, wakeClaimId = claimId, routing = captured.routing, microphone = microphone, deliveryCurrent ="))
         assertTrue("a busy phone says so instead of dropping the request", model.substringAfter("fun sendRecognizedRequest").substringBefore("recognizedClaimId = claimId")
             .contains("return onWakeClosed(\"unfinished_request\")"))
         val watchRuntime = source("$watch/WatchVoiceRuntime.kt")
@@ -269,16 +269,23 @@ class AndroidWiringGateTest {
         val phoneManifest = source("phone/src/main/AndroidManifest.xml")
         val watchManifest = source("watch/src/main/AndroidManifest.xml")
         assertEquals(listOf("INTERNET", "RECORD_AUDIO", "VIBRATE", "FOREGROUND_SERVICE", "FOREGROUND_SERVICE_CONNECTED_DEVICE",
-            "FOREGROUND_SERVICE_MICROPHONE", "FOREGROUND_SERVICE_MEDIA_PLAYBACK", "ACCESS_NETWORK_STATE", "CHANGE_NETWORK_STATE", "POST_NOTIFICATIONS", "WAKE_LOCK", "MODIFY_AUDIO_SETTINGS", "BLUETOOTH_CONNECT"),
+            "FOREGROUND_SERVICE_MICROPHONE", "FOREGROUND_SERVICE_MEDIA_PLAYBACK", "FOREGROUND_SERVICE_SPECIAL_USE",
+            "ACCESS_NETWORK_STATE", "CHANGE_NETWORK_STATE", "POST_NOTIFICATIONS", "WAKE_LOCK", "MODIFY_AUDIO_SETTINGS", "BLUETOOTH_CONNECT"),
             permissions(phoneManifest))
         assertEquals(listOf("RECORD_AUDIO", "INTERNET", "ACCESS_NETWORK_STATE", "MODIFY_AUDIO_SETTINGS", "VIBRATE", "FOREGROUND_SERVICE", "FOREGROUND_SERVICE_MICROPHONE", "FOREGROUND_SERVICE_MEDIA_PLAYBACK",
             "POST_NOTIFICATIONS", "WAKE_LOCK"), permissions(watchManifest))
+        for (forbidden in listOf("FOREGROUND_SERVICE_SPECIAL_USE", "specialUse")) {
+            assertFalse(forbidden, watchManifest.contains(forbidden))
+        }
+        assertEquals("one Phone special-use permission", 1, Regex("FOREGROUND_SERVICE_SPECIAL_USE").findAll(phoneManifest).count())
+        assertEquals("one Phone special-use service type", 1, Regex("specialUse").findAll(phoneManifest).count())
+        assertSignInWaitServiceDeclaration(phoneManifest)
         for (manifest in listOf(phoneManifest, watchManifest)) {
             assertTrue(manifest.contains("<action android:name=\"android.speech.RecognitionService\" />"))
             // No boot start, battery-optimization exemption, overlay, full-screen intent, exact alarm, accessibility or assistant role.
             for (forbidden in listOf("RECEIVE_BOOT_COMPLETED", "REQUEST_IGNORE_BATTERY_OPTIMIZATIONS", "SYSTEM_ALERT_WINDOW", "USE_FULL_SCREEN_INTENT",
                 "SCHEDULE_EXACT_ALARM", "USE_EXACT_ALARM", "BIND_ACCESSIBILITY_SERVICE", "BIND_VOICE_INTERACTION", "FOREGROUND_SERVICE_DATA_SYNC",
-                "FOREGROUND_SERVICE_SPECIAL_USE", "dataSync", "shortService", "specialUse", "systemExempted")) {
+                "dataSync", "shortService", "systemExempted")) {
                 assertFalse(forbidden, manifest.contains(forbidden))
             }
             // The only receiver is the private target of the app's own non-exact standby alarm: no intent filter, so no
@@ -638,8 +645,8 @@ class AndroidWiringGateTest {
         assertTrue(body(runtime, "private fun beginCapture(").contains("!capture.start(plan)"))
         assertEquals(1, Regex("capture\\.start\\(").findAll(runtime).count())
         // The claim goes with the request (the orchestrator takes it over) and is given back if the turn never ran.
-        assertEquals(2, Regex("routing = routing, microphone = microphone\\)").findAll(model).count())
-        assertEquals(2, Regex("routing = routing, microphone = microphone\\)").findAll(runtime).count())
+        assertEquals(2, Regex.fromLiteral("routing = captured.routing, microphone = microphone, deliveryCurrent = { captured.isCurrent() })").findAll(model).count())
+        assertEquals(2, Regex.fromLiteral("routing = destination.routing, microphone = microphone, deliveryCurrent = { destination.isCurrent() })").findAll(runtime).count())
         assertTrue(model.contains("app.launchTurn(turnId, phoneOrigin = true, microphone) {"))
         assertTrue(runtime.contains("app.launchTurn(turnId, phoneOrigin = true, microphone) {"))
         assertTrue(source("$phone/PhoneApp.kt").contains("job.invokeOnCompletion { microphone?.release() }"))
@@ -679,7 +686,7 @@ class AndroidWiringGateTest {
         // Foreground: a later reply on the speaker -> onPlaybackBusy (window only); a voice turn -> onBusy.
         assertTrue(activity.contains("WakeBusy.SPEAKER -> phoneWake.wake.onPlaybackBusy()"))
         assertTrue(activity.contains("WakeBusy.VOICE -> phoneWake.wake.onBusy()"))
-        assertTrue(activity.contains("phoneWake.wake.onHandoffDue(captureIdle = model.captureIdle())"))
+        assertTrue(activity.contains("phoneWake.wake.onHandoffDue(captureIdle = model.handoffIdle())"))
         assertTrue(body(model, "fun voiceIdle()").contains("!app.speakingLater.value"))
         assertFalse(body(model, "fun captureIdle()").contains("speakingLater"))
         assertTrue(body(model, "fun sendRecognizedRequest(").contains("if (!captureIdle())"))

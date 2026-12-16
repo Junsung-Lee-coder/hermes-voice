@@ -110,7 +110,7 @@ class WatchLiveTransitionWakeR37RoboTest {
         app.live.routeFactory = { lost -> routeLost = lost; object : WatchLiveRoute { override fun open() = true; override fun valid() = true; override fun close() {} } }
         app.live.mediaFactory = { Peer().also { peers += it } }
         app.voice.onUserOpened(); val visit = app.voice.onActivityResumed(); app.voice.onSettingsPulled(visit); app.voice.ensureBackground(); idle()
-        val intent = shadowOf(app).nextStartedService ?: throw Setup("Watch standby service missing")
+        val intent = generateSequence { shadowOf(app).nextStartedService }.firstOrNull { it.component?.className == WatchVoiceService::class.java.name } ?: throw Setup("Watch standby service missing")
         service = Robolectric.buildService(WatchVoiceService::class.java, intent).create().startCommand(0, 1); idle()
         app.voice.onActivityPaused(); idle()
         if (!waitFor { listening && app.voice.presence.armed }) throw Setup("actual Watch standby not armed")
@@ -403,6 +403,12 @@ class WatchLiveTransitionWakeR37RoboTest {
         failing.setException(IllegalStateException("the Data Layer reported the Start as failed after the Phone opened its media")); idle()
         assertEquals("the open media of this control proves the Start arrived: the active call's state is untouched", before, app.live.state.value)
         assertEquals(mark, windows())
+    }
+
+    @Test fun T40_theBackgroundStopEndsTheCallWithoutTakingDelegatedWorkBack() {
+        show(); hold(); openMedia(); hide()
+        app.voice.stopBackground(); idle()
+        assertEquals("a service Stop is no revocation of delegated work", true, ops("end").last().opt("hangup"))
     }
 
     @Test fun T23_thePhonesDefinitiveEndOfAnUncertainCallEndsItAndNothingResurrectsIt() {

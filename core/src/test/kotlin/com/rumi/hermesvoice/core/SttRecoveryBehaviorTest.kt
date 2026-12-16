@@ -56,7 +56,7 @@ class SttRecoveryBehaviorTest {
             throw UnsupportedOperationException()
 
         override suspend fun submit(storedSessionId: String, text: String, attachments: List<OutgoingAttachment>): SubmittedTurn {
-            val reply = if (storedSessionId == "router_session") """{"destination":"work","ack":"Sending to work."}""" else "done"
+            val reply = if (storedSessionId == "router_session") SyntheticRouter.routedReply("""{"destination":"work","ack":"Sending to work."}""", text) else "done"
             if (storedSessionId != "router_session") submitted += voiceWords(text)
             return Scripted(Channel<RecipientEvent>(Channel.UNLIMITED).apply { trySend(RecipientEvent.Complete(reply, "complete")) })
         }

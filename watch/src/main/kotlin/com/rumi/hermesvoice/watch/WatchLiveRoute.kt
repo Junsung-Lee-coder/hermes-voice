@@ -5,6 +5,7 @@ import android.media.*
 import android.os.*
 
 internal interface WatchLiveRoute:AutoCloseable { fun open():Boolean; fun valid():Boolean
+    fun observeFocus(listener:(Boolean)->Unit) {}
     /** R32: which of its checks made the last [open] return false (the setup observation's step); null when it did not refuse. */
     val refusal:WatchLiveSetupStep? get()=null
 }
@@ -13,6 +14,7 @@ internal class WatchNativeLiveRoute(private val app:WatchApp,private val lost:()
     private val audio=app.getSystemService(AudioManager::class.java)
     private val handler=Handler(Looper.getMainLooper())
     private var active=false;private var chosen:Int?=null
+    private var paused=false;private var focusObserver:((Boolean)->Unit)?=null
     private var oldMode=audio.mode;private var oldSpeaker=audio.isSpeakerphoneOn
     private var oldDevice:AudioDeviceInfo?=null
     private var listener:Any?=null;private var focus:AudioFocusRequest?=null
@@ -26,6 +28,15 @@ internal class WatchNativeLiveRoute(private val app:WatchApp,private val lost:()
     @Volatile private var refusedAt:WatchLiveSetupStep?=null
     override val refusal:WatchLiveSetupStep? get()=refusedAt
     private fun refused(step:WatchLiveSetupStep):Boolean{refusedAt=step;return false}
+    private fun focusChanged(change:Int){
+        if(!active)return
+        when(change){
+            AudioManager.AUDIOFOCUS_LOSS->{paused=false;lost()}
+            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT,AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK->{paused=true;focusObserver?.invoke(false)}
+            AudioManager.AUDIOFOCUS_GAIN->if(paused){paused=false;focusObserver?.invoke(true)}
+        }
+    }
+    override fun observeFocus(listener:(Boolean)->Unit){focusObserver=listener;if(active&&paused)listener(false)}
     override fun open():Boolean {
         refusedAt=null
         if(app.settings.value.privateAudio)return refused(WatchLiveSetupStep.ROUTE_PRIVATE_SELECTED)
@@ -33,7 +44,8 @@ internal class WatchNativeLiveRoute(private val app:WatchApp,private val lost:()
         if(Build.VERSION.SDK_INT<31 && personal!=null)return refused(WatchLiveSetupStep.ROUTE_PERSONAL_OUTPUT)
         val f=AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
             .setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION).setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build())
-            .setOnAudioFocusChangeListener({if(it<=AudioManager.AUDIOFOCUS_LOSS&&active)lost()},handler).build()
+            .setWillPauseWhenDucked(true)
+            .setOnAudioFocusChangeListener(::focusChanged,handler).build()
         if(audio.requestAudioFocus(f)!=AudioManager.AUDIOFOCUS_REQUEST_GRANTED)return refused(WatchLiveSetupStep.ROUTE_FOCUS_DENIED)
         focus=f;oldMode=audio.mode;oldSpeaker=audio.isSpeakerphoneOn;audio.mode=AudioManager.MODE_IN_COMMUNICATION
         if(Build.VERSION.SDK_INT>=31){
@@ -56,7 +68,7 @@ internal class WatchNativeLiveRoute(private val app:WatchApp,private val lost:()
         else personal==null && audio.isSpeakerphoneOn
     }
     override fun close(){
-        active=false;runCatching{audio.unregisterAudioDeviceCallback(devices)};runCatching{app.unregisterReceiver(noisy)}
+        active=false;paused=false;focusObserver=null;runCatching{audio.unregisterAudioDeviceCallback(devices)};runCatching{app.unregisterReceiver(noisy)}
         if(Build.VERSION.SDK_INT>=31){
             (listener as? AudioManager.OnCommunicationDeviceChangedListener)?.let{audio.removeOnCommunicationDeviceChangedListener(it)};listener=null
             if(chosen!=null)runCatching{audio.clearCommunicationDevice()};chosen=null

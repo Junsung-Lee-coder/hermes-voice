@@ -38,9 +38,13 @@ import org.json.JSONObject
  *                                ([com.rumi.hermesvoice.core.wake.WakeAdmission])
  */
 object WatchLinkPaths {
+    const val VOICE_SELECTION_CHECK = "/hv/v1/voice/selection_check"
+    const val VOICE_SELECTION_CONFIRMED = "/hv/v1/voice/selection_confirmed"
     /** Exact-node Live controls/status; never raw PCM or a playback receipt. */
     const val LIVE_CONTROL = "/hv/v1/live/control"
     const val LIVE_STATUS = "/hv/v1/live/status"
+    /** Phone → Watch retained data item: whether the Phone still has an account for Live (see [LiveAccountItem]). */
+    const val LIVE_ACCOUNT = "/hv/v1/live/account"
     const val TURN_PREFIX = "/hv/v1/turn/"
     const val STATE = "/hv/v1/state"
 
@@ -66,6 +70,7 @@ object WatchLinkPaths {
 
     /** Phone → Watch: the newer-schema diagnostics request. An older Watch has no handler for this path and ignores it. */
     const val DIAG_REQUEST_V2 = "/hv/v1/diag/request2"
+    const val DIAG_REQUEST_V3 = "/hv/v1/diag/request3"
     const val DIAG_RESPONSE = "/hv/v1/diag/response"
     const val NAVIGATE = "/hv/v1/navigate"
 
@@ -180,9 +185,8 @@ class WatchTurnUpload(
     /** The wake claim this wake-phrase turn was made under when both devices listen; else null. */
     val wakeClaimId: String? = null,
     /**
-     * The conversation selected on the Watch when it sent this turn (a stored session id the
-     * Phone's reader gave it), or null. Used only while the Phone's routing is off, and only if it
-     * is one of the Phone's active conversations; optional, so older Phones simply ignore it.
+     * The Watch's selection at capture start, or null. The Phone validates ownership and
+     * confirms the selection with the originating Watch before submitting.
      */
     val target: String? = null,
     /**
@@ -191,15 +195,18 @@ class WatchTurnUpload(
      * never receives a navigation.
      */
     val selectionGeneration: Long? = null,
+    val captureAccount: String? = null,
 ) {
     val recognizedText: String? get() = if (mimeType == MIME_TEXT) String(audio, StandardCharsets.UTF_8).trim() else null
 
     fun toFrame(): LinkFrame = LinkFrame(
-        JSONObject().put("v", 1).put("turn_id", turnId).put("trigger", trigger.name).put("mime", mimeType).put("bytes", audio.size)
+        // Older Phones would route selected uploads with routing enabled. Require a peer that understands direct selection.
+        JSONObject().put("v", if (target == null) 1 else 2).put("turn_id", turnId).put("trigger", trigger.name).put("mime", mimeType).put("bytes", audio.size)
             .apply {
                 if (wakeClaimId != null) put("claim", wakeClaimId)
                 if (target != null) put("target", target)
                 if (selectionGeneration != null) put("sel_gen", selectionGeneration)
+                if (captureAccount != null) put("capture_account", captureAccount)
             },
         audio,
     )
@@ -208,17 +215,19 @@ class WatchTurnUpload(
         const val MIME_WAV = "audio/wav"
         const val MIME_TEXT = "text/plain; charset=utf-8"
         const val MAX_RECOGNIZED_CHARS = com.rumi.hermesvoice.core.wake.WakeContract.MAX_REQUEST_CHARS
+        private val CAPTURE_ACCOUNT = Regex("[a-f0-9]{64}")
 
         fun recognized(turnId: String, text: String, wakeClaimId: String? = null, target: String? = null,
-                       selectionGeneration: Long? = null): WatchTurnUpload =
+                       selectionGeneration: Long? = null, captureAccount: String? = null): WatchTurnUpload =
             WatchTurnUpload(turnId, TurnTrigger.WAKE_PHRASE, MIME_TEXT, text.trim().toByteArray(StandardCharsets.UTF_8), wakeClaimId, target,
-                selectionGeneration)
+                selectionGeneration, captureAccount)
 
         /** Validates the frame against the channel path it arrived on; anything off is rejected. */
         fun fromFrame(path: String, frame: LinkFrame): WatchTurnUpload {
             val pathTurnId = WatchLinkPaths.turnIdFromPath(path) ?: throw LinkProtocolException("not a turn path")
             val header = frame.header
-            if (header.optInt("v") != 1) throw LinkProtocolException("unsupported turn version")
+            val version = header.optInt("v")
+            if (version != 1 && version != 2) throw LinkProtocolException("unsupported turn version")
             if (header.optString("turn_id") != pathTurnId) throw LinkProtocolException("turn id does not match path")
             val mime = header.optString("mime")
             if (mime != MIME_WAV && mime != MIME_TEXT) throw LinkProtocolException("turn payload must be $MIME_WAV or text")
@@ -236,12 +245,18 @@ class WatchTurnUpload(
                 is String -> raw.takeIf(DestinationAllowlist::isValidSessionId) ?: throw LinkProtocolException("bad target")
                 else -> throw LinkProtocolException("bad target")
             }
+            if (version == 2 && target == null) throw LinkProtocolException("missing target")
             val selectionGeneration = when (val raw = header.opt("sel_gen")) {
                 null -> null
                 is Int, is Long -> (raw as Number).toLong().takeIf { it >= 0 } ?: throw LinkProtocolException("bad selection generation")
                 else -> throw LinkProtocolException("bad selection generation")
             }
-            val upload = WatchTurnUpload(pathTurnId, trigger, mime, frame.payload, claim, target, selectionGeneration)
+            val account = when (val raw = header.opt("capture_account")) {
+                null -> null
+                is String -> raw.takeIf { CAPTURE_ACCOUNT.matches(it) } ?: throw LinkProtocolException("bad capture account")
+                else -> throw LinkProtocolException("bad capture account")
+            }
+            val upload = WatchTurnUpload(pathTurnId, trigger, mime, frame.payload, claim, target, selectionGeneration, account)
             if (mime == MIME_WAV) {
                 if (frame.payload.size <= WAV_HEADER_BYTES) throw LinkProtocolException("turn audio is empty")
             } else {
@@ -486,5 +501,18 @@ data class ReplyAlertMessage(val identity: String, val sessionId: String) {
             if (json.opt("v") != 1) return@runCatching null
             ReplyAlertMessage(json.opt("identity") as? String ?: return@runCatching null, json.opt("session_id") as? String ?: return@runCatching null)
         }.getOrNull()
+    }
+}
+
+/** Retained, so a hidden or unreachable Watch hears it. [seq] only grows: an older item changes nothing. */
+data class LiveAccountItem(val signedIn: Boolean, val seq: Long) {
+    fun toJson(): String = JSONObject().put("v", 1).put("signed_in", signedIn).put("seq", seq).toString()
+
+    companion object {
+        fun parse(json: String): LiveAccountItem? = runCatching {
+            val parsed = JSONObject(json)
+            if (parsed.optInt("v") != 1) return null
+            LiveAccountItem(parsed.get("signed_in") as? Boolean ?: return null, (parsed.get("seq") as? Number)?.toLong() ?: return null)
+        }.getOrNull()?.takeIf { it.seq > 0 }
     }
 }

@@ -86,7 +86,7 @@ class VoiceTurnOrchestratorTest {
                 assertTrue(heard.any { it.isNotBlank() && text.contains(it) })
                 return ScriptedTurn(Channel<RecipientEvent>(Channel.UNLIMITED).apply {
                     trySend(RecipientEvent.Interim("thinking about routing"))
-                    trySend(RecipientEvent.Complete(routingReply, "complete"))
+                    trySend(RecipientEvent.Complete(SyntheticRouter.routedReply(routingReply, text), "complete"))
                 }, "streaming", true)
             }
             // the recipient prompt starts with the voice marker; the fixture keys on the words.

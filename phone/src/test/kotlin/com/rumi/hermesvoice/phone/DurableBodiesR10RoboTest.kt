@@ -85,7 +85,12 @@ class DurableBodiesR10RoboTest : PhoneNavRoboBase() {
             fake.messagesHook={ _,_,_ -> readEntered.countDown();check(readRelease.await(30,TimeUnit.SECONDS));0 }
             val next=model(second);next.open(owned)
             waitFor("new scope read is held") { readEntered.count==0L }
-            assertTrue("old body must not hydrate under replacement login",next.state.value.history.isEmpty())
+            // R99 (Owner94): the same account signed in again restores what it stored (durable store, stable account namespace);
+            // the ended generation's late recent-page write still cannot land as the new generation's recent page.
+            assertEquals("the same account's stored body is restored once",listOf("old private body"),next.state.value.history.map { it.text })
+            val recent=app.localStore.getString("conversation_bodies_v1")?.let { org.json.JSONObject(it) }
+            assertFalse("the ended generation's late write is not the new generation's recent page",
+                recent?.optString("scope")==privateScope() && recent.toString().contains("old private body"))
             assertTrue(fake.prompts.isEmpty())
         } finally { release.countDown();readRelease.countDown();fake.messagesHook=null;first.clear();second.clear() }
     }

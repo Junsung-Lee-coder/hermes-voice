@@ -302,7 +302,11 @@ class RouterFailedBuildTest {
         assertTrue(b.text.contains("nothing was switched"))
         val ok = builtLive()
         assertEquals(null, repo(ok, RuntimeSetupLimits()).run().error)
-        assertTrue(ok.configTimeouts.toString(), ok.configTimeouts.single() in 85_000L..88_000L)
+        assertEquals(90_000L, ok.configTimeouts.single())
+
+        val injected = builtLive()
+        assertEquals(null, repo(injected, RuntimeSetupLimits(budgetMs = 90_000)).run().error)
+        assertTrue(injected.configTimeouts.toString(), injected.configTimeouts.single() in 85_000L..88_000L)
     }
 
     @Test
@@ -418,7 +422,7 @@ class RouterFailedBuildTest {
                 { RuntimeSetupLimits(switchReadbackMs = 0) })) {
             assertTrue(runCatching { bad() }.exceptionOrNull() is IllegalArgumentException)
         }
-        assertEquals(90_000L, RuntimeSetupLimits().budgetMs)
+        assertEquals(180_000L, RuntimeSetupLimits().budgetMs)
         assertEquals(5_000L, RuntimeSetupLimits().switchReserveMs)
     }
 

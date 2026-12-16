@@ -59,6 +59,7 @@ class WakeClaimTransferTest {
         val states: MutableList<TurnStateMessage> = Collections.synchronizedList(mutableListOf())
         val lost = mutableListOf<String>()
         var captureClaim: String? = null
+        var liveHandoff: ((String) -> Boolean)? = null
         var recognized: Pair<String, String?>? = null
 
         /** What this Watch knows of the Phone's count: from the data item (when [told]) and from verdicts. */
@@ -101,7 +102,11 @@ class WakeClaimTransferTest {
         override fun scheduleHandoff(delayMs: Long) { calls += "handoff" }
         override fun cancelHandoff() {}
         override fun startRequestCapture(silenceMs: Long) = error("unused")
-        override fun startRequestCapture(silenceMs: Long, claimId: String?): Boolean { calls += "capture"; captureClaim = claimId; return true }
+        override fun startRequestCapture(silenceMs: Long, claimId: String?): Boolean {
+            calls += "capture"
+            captureClaim = claimId
+            return liveHandoff?.invoke(requireNotNull(claimId)) ?: true
+        }
         override fun cancelRequestCapture(reason: String) { calls += "cancel_capture:$reason" }
         override fun sendRecognized(request: String) = error("unused")
         override fun sendRecognized(request: String, claimId: String?) { calls += "send:$request"; recognized = request to claimId }
@@ -220,6 +225,34 @@ class WakeClaimTransferTest {
             r.watch.controller.onResume()
             block(r)
         }
+    }
+
+    @Test
+    fun `a refused Live handoff returns its claim exactly once`() = rig { r ->
+        r.watch.liveHandoff = { claim ->
+            r.watch.controller.liveCaptureSettlement()
+            r.watch.release(claim) // Live, not wake, owns the unsent claim.
+            false
+        }
+        r.watch.reopen()
+        r.watch.hears("루미", final = true)
+        assertFalse(r.watch.controller.onHandoffDue(captureIdle = true))
+        assertEquals(1, r.watch.calls.count { it == "release_claim" })
+        assertNull(r.h.core.wakeAdmission.holder())
+    }
+
+    @Test
+    fun `screen off cannot return a claim handed to a possibly delivered Live start`() = rig { r ->
+        r.watch.liveHandoff = {
+            r.watch.controller.liveCaptureSettlement()
+            true
+        }
+        r.watch.reopen()
+        r.watch.hears("루미", final = true)
+        assertTrue(r.watch.controller.onHandoffDue(captureIdle = true))
+        r.watch.controller.onScreenOff()
+        assertFalse(r.watch.calls.contains("release_claim"))
+        assertEquals(VoiceOrigin.WATCH, r.h.core.wakeAdmission.holder())
     }
 
     // ── P2-B: the claim is the Watch's until the Phone has answered the request ──────────────

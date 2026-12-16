@@ -15,8 +15,8 @@ class CallerClosureWatchHelpRoboTest {
         assertEquals("watch_live_enabled",help.id)
         val text=help.text
         assertFalse("obsolete blanket refusal is shipped to recipients",text.contains("Watch Live refuses"))
-        val guarantees=listOf("real Watch microphone/speaker audio","Phone Wi-Fi or cellular","Watch does not need its own internet",
-            "never uses the Phone microphone or input permission","No backend key is stored on Watch","Watch microphone and work continue",
+        val guarantees=listOf("real Watch microphone/speaker audio","its own WebRTC","paired Wear channel",
+            "never uses the Phone microphone or input permission unless you chose a verified Phone headset input","No backend key is stored on Watch","Watch microphone and work continue",
             "never enables a public speaker","without direct-Watch, Phone-mic or TTS fallback")
         fun relayGuide(value:String)=guarantees.all{value.contains(it)}
         assertTrue("the relay's input, private output and loss behaviour must be explained",relayGuide(text))

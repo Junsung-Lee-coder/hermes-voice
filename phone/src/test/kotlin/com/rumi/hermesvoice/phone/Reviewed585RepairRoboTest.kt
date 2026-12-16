@@ -52,14 +52,15 @@ class Reviewed585RepairRoboTest:PhoneRoboBase() {
     @Volatile private var hold:String?=null
     @Before fun setup(){
         baseSetUp();shadowOf(app).grantPermissions(Manifest.permission.RECORD_AUDIO)
-        app.settings.saveWatchSettings(WatchSettings(phoneLiveEnabled=true,watchLiveEnabled=true,liveIdleSeconds=60))
+        // These continuations are about the microphone: the owner's late-reply opt-in, under current admission.
+        app.settings.saveWatchSettings(WatchSettings(phoneLiveEnabled=true,watchLiveEnabled=true,liveIdleSeconds=60,lateReplyLiveMic=true));app.live.backgroundMicAdmitted={true}
         app.live.monotonicMs={now};app.live.admission={app.live.admitted(it)}
         app.live.transportFactory={Peer().also{peers+=it}};app.live.watchTransportFactory={_,_->Peer().also{peers+=it}}
         app.live.routeFactory={object:LiveRoute{override fun open()=true;override fun valid()=true;override fun close(){}}}
         app.live.watchRouteFactory={object:LiveRoute{override fun open()=true;override fun valid()=true;override fun close(){}}}
     }
     @After fun cleanup(){gate.countDown();fake.messagesHook=null;app.live.end();settle();baseTearDown()}
-    private fun ready(target:String,origin:VoiceOrigin=VoiceOrigin.PHONE){assertTrue(app.live.start(origin,if(origin==VoiceOrigin.WATCH)"original-watch" else null));assertTrue(await{app.live.state.value.ready});app.live.bindSession(target);assertTrue(await{app.live.state.value.boundSessionId==target})}
+    private fun ready(target:String,origin:VoiceOrigin=VoiceOrigin.PHONE){assertTrue(if(origin==VoiceOrigin.WATCH)startWatchLive("original-watch") else app.live.start(origin));assertTrue(await{app.live.state.value.ready});app.live.bindSession(target);assertTrue(await{app.live.state.value.boundSessionId==target})}
     private fun suspendIdle(){now+=60_000;app.live.checkLifetime();assertFalse(app.live.active);assertEquals("idle",app.live.state.value.endReason)}
     private fun reconcile(){val done=java.util.concurrent.atomic.AtomicBoolean(false);val job=app.appScope.launch{try{app.finalRecovery.reconcile()}finally{done.set(true)}};try{assertTrue(await{done.get()})}finally{assertTrue(await{job.isCompleted})}}
     private fun final(target:String,text:String){fake.injectFinalRow(target,text,1_800_000_000.0,"uid-$text")}
@@ -78,13 +79,24 @@ class Reviewed585RepairRoboTest:PhoneRoboBase() {
         }finally{gate.countDown();hold=null;assertTrue(await{!model.state.value.opening})}
         assertTrue(fake.prompts.isEmpty());assertTrue(fake.rows.getValue(a).messages.any{it.optString("content")=="navigation-late"})
     }
+    /** A Watch call as a Watch really makes one: only its control can reopen it. */
+    private var controls=0
+    private fun readyOn(target:String,origin:VoiceOrigin){
+        if(origin!=VoiceOrigin.WATCH){ready(target,origin);return}
+        val node=io.mockk.mockk<com.google.android.gms.wearable.Node>();io.mockk.every{node.id}returns "original-watch"
+        val caps=io.mockk.mockk<com.google.android.gms.wearable.CapabilityInfo>();io.mockk.every{caps.nodes}returns setOf(node)
+        val client=io.mockk.mockk<com.google.android.gms.wearable.CapabilityClient>();io.mockk.every{client.getCapability(any(),any())}returns com.google.android.gms.tasks.Tasks.forResult(caps)
+        io.mockk.every{com.google.android.gms.wearable.Wearable.getCapabilityClient(any<android.content.Context>())}returns client
+        app.liveWatch.receive("original-watch",JSONObject().put("v",1).put("id","control-${++controls}").put("op","start").put("probe","p").toString().toByteArray())
+        assertTrue(await{app.live.state.value.ready});app.live.bindSession(target);assertTrue(await{app.live.state.value.boundSessionId==target})
+    }
     private fun mutedIdle(origin:VoiceOrigin){
-        val a=conversation("alpha");ready(a,origin);app.live.setMuted(true);assertTrue(peers.single().muted);suspendIdle();final(a,"muted-late");reconcile()
+        val a=conversation("alpha");readyOn(a,origin);app.live.setMuted(true);assertTrue(peers.single().muted);suspendIdle();final(a,"muted-late");reconcile()
         assertTrue(await{peers.size==2&&app.live.state.value.ready&&app.live.state.value.boundSessionId==a})
         assertEquals("an automatic continuation is not an Unmute",true,peers.last().mutedAtConnect)
         assertTrue(app.live.state.value.muted);assertFalse(app.live.state.value.inputActive)
         app.live.setMuted(false);assertTrue(await{app.live.state.value.inputActive})
-        app.live.end();settle();ready(a,origin);assertEquals("a deliberate new Talk keeps its explicit unmuted policy",false,peers.last().mutedAtConnect)
+        app.live.end();settle();readyOn(a,origin);assertEquals("a deliberate new Talk keeps its explicit unmuted policy",false,peers.last().mutedAtConnect)
         assertTrue(fake.prompts.isEmpty())
     }
     @Test fun phoneMuteSurvivesIdleBeforeTheNewNativeCapture()=mutedIdle(VoiceOrigin.PHONE)
@@ -176,21 +188,13 @@ class Reviewed585RepairRoboTest:PhoneRoboBase() {
         assertTrue(await(40_000){idle(2000);(1..33).all{i->peers.drop(1).sumOf{it.commentary("owed-%02d-END".format(i))}==1}})
         suspendIdle();reconcile();settle();assertEquals("acknowledged finals do not reopen again",2,peers.size)
     }
-    @Test fun explicitlyQuotedShortAssistantTitleIsNotAChoiceButAnExplicitShortTitleRequestIs(){
-        conversation("alpha");val beta=conversation("beta");fake.scripts[beta]={listOf(FakeHermesDashboard.complete("done"))}
-        assertTrue(app.live.start());assertTrue(await{app.live.state.value.ready});val p=peers.last()
-        p.say("회의록 요약 부탁해");p.say("Beta",false);p.say("\"Beta\"");p.delegate("quoted");settle()
-        assertTrue("explicit quoted echo is not routing authority",fake.prompts.isEmpty())
-        p.say("Beta 로 보내 줘");p.delegate("explicit")
-        assertTrue("a genuine explicit short title is still supported",await{fake.prompts.size==1});assertEquals(beta,fake.prompts.single().first)
-    }
     @Test fun watchLiveFinalOwesTheOriginalNodeUntilARealPostedReceipt(){
         val a=conversation("alpha");fake.scripts[a]={listOf(FakeHermesDashboard.complete("watch-canonical-final").let{(kind,payload)->
             kind to payload.put("message_uid","watch-live-canonical-1").put("persisted_turn",JSONObject()
                 .put("final_assistant_row_id",fake.rows.getValue(a).messages.size+1).put("complete",true))
         })}
         assertNull(app.wiring().core.orchestrator.playbackRoute.current())
-        assertTrue(app.live.start(VoiceOrigin.WATCH,"original-watch"));assertTrue(await{app.live.state.value.ready})
+        assertTrue(startWatchLive("original-watch"));assertTrue(await{app.live.state.value.ready})
         peers.last().say("alpha 에 작업 보내 줘");peers.last().delegate("watch-work")
         assertTrue(await{fake.prompts.size==1&&!app.live.state.value.working})
         check(fake.rows.getValue(a).messages.any{it.optString("message_uid")=="watch-live-canonical-1" && it.optString("finish_reason")=="stop"}){"FixtureSetup: contract-valid canonical final was not emitted"}

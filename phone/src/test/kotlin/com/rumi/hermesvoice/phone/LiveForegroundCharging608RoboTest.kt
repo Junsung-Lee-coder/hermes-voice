@@ -38,7 +38,9 @@ class LiveForegroundCharging608RoboTest:PhoneRoboBase(){
     private lateinit var foreground:PhoneWakeController
     private lateinit var model:PhoneViewModel
     private var connects=0
+    private var createdMedia=0
     private var silences=0
+    private val silencePaths=java.util.concurrent.ConcurrentLinkedQueue<List<String>>()
     private var token=0L
     private var receiver:((String)->Unit)?=null
     private val admission get()=app.wiring().core.wakeAdmission
@@ -54,10 +56,11 @@ class LiveForegroundCharging608RoboTest:PhoneRoboBase(){
         app.live.monotonicMs={SystemClock.elapsedRealtime()}
         app.live.routeFactory={object:LiveRoute{override fun open()=true;override fun valid()=true;override fun close(){}}}
         app.live.transportFactory={object:LiveTransport{
+            private val peerId=++createdMedia
             override suspend fun connect(history:JSONArray,event:(String)->Unit){connects++;receiver=event;event("{\"type\":\"session.started\",\"session\":{\"id\":\"foreground608\"}}")}
-            override fun send(json:String)=true
+            override fun send(json:String):Boolean{if(JSONObject(json).optString("type")=="session.commentary.append")receiver?.invoke(JSONObject().put("type","session.commentary.appended").put("client_event_id",JSONObject(json).getString("event_id")).toString());return true}
             override fun mute(muted:Boolean){};override fun output(enabled:Boolean){}
-            override fun silence(){silences++};override fun close(){}
+            override fun silence(){silences++;silencePaths+=listOf("peer=$peerId listenOnly=${app.live.state.value.listenOnly}")+Thread.currentThread().stackTrace.filter{it.className.startsWith("com.rumi.hermesvoice.")}.take(8).map{it.toString()}};override fun close(){}
         }}
         app.live.admission={token=it;app.live.admitted(it)}
         @Suppress("DEPRECATION")
@@ -94,6 +97,19 @@ class LiveForegroundCharging608RoboTest:PhoneRoboBase(){
     private fun ready(){phrase();if(!await{app.live.state.value.ready})throw Setup("real Activity phrase-only Live did not become ready")}
     private fun idleEnd(){idle(2200);if(!await{!app.live.active&&app.live.state.value.endReason=="idle"})throw Setup("normal automatic idle missing")}
     private fun nextWindow(){chargingEvent();assertTrue("automatic idle must settle foreground handoff before real local replug reconciliation opens the next eligible charging window",await{foreground.wake.listening})}
+    private fun originalCaptureStopsOnce(stopped:List<String>,calls:Int){
+        assertEquals("original input must be silenced exactly once: $stopped",1,stopped.count{it=="peer=1 listenOnly=false"})
+        assertEquals("no peer is silenced twice",stopped.size,stopped.map{it.substringBefore(' ')}.distinct().size)
+        assertTrue("later notice playback must not acquire input",stopped.filterNot{it.startsWith("peer=1 ")}.all{it.endsWith("listenOnly=true")})
+        assertTrue("at most its one pending-notice continuation",calls in 1..2)
+    }
+    @Test fun perPeerStopObserverRetainsTheOriginalCaptureAndRejectsHiddenAutomaticInput(){
+        val input="peer=1 listenOnly=false";val output="peer=2 listenOnly=true"
+        originalCaptureStopsOnce(listOf(input),1);originalCaptureStopsOnce(listOf(input,output),2)
+        for((stops,calls) in listOf(emptyList<String>() to 1,listOf(output) to 2,listOf(input,input) to 1,
+            listOf(input,"peer=2 listenOnly=false") to 2,listOf(input,output,output) to 2,listOf(input,output) to 3))
+            assertThrows(AssertionError::class.java){originalCaptureStopsOnce(stops,calls)}
+    }
     @Test fun automaticIdleThenLocalReplugAllowsNextDeliberateWakeAndRejectsOldPeer(){
         val first=admission.epoch;ready();assertEquals(first+1,admission.epoch)
         assertFalse(foreground.wake.listening);assertTrue(capturing())
@@ -176,7 +192,11 @@ class LiveForegroundCharging608RoboTest:PhoneRoboBase(){
         if(!await{app.live.state.value.pending!=null})throw Setup("delegation fixture not pending")
         app.live.confirm("held-d",target,"work")
         if(!await{fake.heldTurns.containsKey(target)})throw Setup("Hermes fixture did not accept held work")
-        idleEnd();assertEquals(1,silences)
+        idleEnd()
+        // This test owns the original capture's settlement, not every later output-only notice call.
+        // Native observation found peer1 input + peer2 listen-only, each silenced once; count per real peer.
+        val stopped=silencePaths.map{it.first()}
+        originalCaptureStopsOnce(stopped,connects)
         assertFalse("ending Live must settle only local handoff while accepted backend work survives",capturing())
         assertTrue(fake.heldTurns.containsKey(target));assertEquals(1,fake.prompts.size)
         fake.finishHeldTurn(target)

@@ -3,6 +3,9 @@ package com.rumi.hermesvoice.core.watchlink
 import com.rumi.hermesvoice.core.HermesAuthRequiredException
 import com.rumi.hermesvoice.core.HermesException
 import com.rumi.hermesvoice.core.SessionNotOwnedException
+import com.rumi.hermesvoice.core.live.FixedReader
+import com.rumi.hermesvoice.core.live.LiveTranscriptPage
+import com.rumi.hermesvoice.core.net.HistoryPage
 import com.rumi.hermesvoice.core.net.HistoryPages
 import com.rumi.hermesvoice.core.net.SuppressedRow
 import com.rumi.hermesvoice.core.sessions.AppSessionRepository
@@ -63,10 +66,14 @@ object WatchReaderLimits {
 }
 
 enum class ReaderKind(val wire: String) {
-    SESSIONS("sessions"), HISTORY("history");
+    SESSIONS("sessions"), HISTORY("history"),
+
+    /** The fixed entries: the Phone's own router record and Live transcript record. The Watch names no session for either. */
+    ROUTING("routing"), LIVE("live");
 
     companion object {
         fun parse(raw: String?): ReaderKind? = values().firstOrNull { it.wire == raw }
+        fun of(fixed: FixedReader): ReaderKind = if (fixed == FixedReader.ROUTING) ROUTING else LIVE
     }
 }
 
@@ -230,6 +237,8 @@ data class ReaderResponse(
      * sent only to a Watch that asked for parts ([ReaderRequest.progress]).
      */
     val part: Int = 0,
+    /** A fixed record answered with what it could read, while some saved text could not be. */
+    val partial: Boolean = false,
 ) {
     fun encode(): ByteArray = JSONObject().put("v", 1).put("req_id", reqId).put("kind", kind.wire).put("ok", ok)
         .apply {
@@ -242,6 +251,7 @@ data class ReaderResponse(
             if (finals.isNotEmpty()) put("finals", JSONArray(finals))
             if (hidden.isNotEmpty()) put("hidden", JSONArray().apply { hidden.take(WatchReaderLimits.MAX_HIDDEN_ROWS).forEach { put(JSONObject().put("row_id", it.rowId).put("uid", it.uid)) } })
             if (part > 0) put("part", part)
+            if (partial) put("partial", true)
         }
         .put("sessions", JSONArray().apply { sessions.forEach { put(it.toJson()) } })
         .put("messages", JSONArray().apply { messages.forEach { put(it.toJson()) } })
@@ -274,6 +284,7 @@ data class ReaderResponse(
                     }
                 }.orEmpty(),
                 (json.opt("part") as? Int)?.takeIf { it in 1..WatchReaderLimits.MAX_LIST_PARTS } ?: if (json.has("part")) return null else 0,
+                json.optBoolean("partial"),
             )
         }.getOrNull()
     }
@@ -289,6 +300,8 @@ class PhoneReaderService(
     private val sessions: AppSessionRepository,
     private val readLog: ((String) -> Unit)? = null,
     private val stillCurrent: (() -> Boolean)? = null,
+    /** The Phone's Live transcript record, a bounded page from its newest edge; null: not available here. */
+    private val liveTranscript: (suspend (offset: Int, limit: Int) -> LiveTranscriptPage?)? = null,
 ) {
     /**
      * The encoded response, or null for a request that cannot be decoded (it is ignored). The Phone continues the retry allowance the
@@ -306,6 +319,8 @@ class PhoneReaderService(
                     when (request.kind) {
                         ReaderKind.SESSIONS -> sessionsResponse(request, onPart)
                         ReaderKind.HISTORY -> historyResponse(request)
+                        ReaderKind.ROUTING -> routingResponse(request)
+                        ReaderKind.LIVE -> liveResponse(request)
                     }
                 } finally {
                     onRetriesSpent?.invoke(coroutineContext[ReadRetryBudget]?.retriesUsed ?: carried)
@@ -356,6 +371,26 @@ class PhoneReaderService(
         if (owned == null || owned.role != OwnedRole.CONVERSATION || owned.archived) {
             throw SessionNotOwnedException("not an active conversation of this app")
         }
+        return scanHistory(request, sessionId) { limit, offset -> sessions.history(sessionId, limit, offset) }
+    }
+
+    /** The registered router, read through its own marker check. Its id stays on the Phone; no router is an empty answer, and none is created. */
+    private suspend fun routingResponse(request: ReaderRequest): ReaderResponse {
+        var absent = false
+        val response = scanHistory(request, null) { limit, offset ->
+            sessions.routerHistory(limit, offset) ?: HistoryPage("", emptyList(), 0).also { absent = true }
+        }
+        return if (absent) ReaderResponse(request.reqId, request.kind, ok = true) else response
+    }
+
+    private suspend fun liveResponse(request: ReaderRequest): ReaderResponse {
+        val page = liveTranscript?.invoke(request.offset, request.limit) ?: return failure(request, ReaderError.UNAVAILABLE)
+        return ReaderResponse(request.reqId, request.kind, ok = true,
+            messages = page.rows.map { ReaderMessageRow(it.rowId, it.role, it.text, truncated = false, timestamp = it.timestamp) },
+            offset = request.offset, nextOffset = page.nextOffset, hasOlder = page.hasOlder, partial = page.partial)
+    }
+
+    private suspend fun scanHistory(request: ReaderRequest, sessionId: String?, read: suspend (limit: Int, offset: Int) -> HistoryPage): ReaderResponse {
         // The server's cursor counts RAW rows; its projection filters tool/hidden/empty rows.
         // A raw page with no visible conversation is not an empty conversation or a useful
         // "Load older" landing page. Find the nearest displayable page, latest first, without
@@ -363,8 +398,8 @@ class PhoneReaderService(
         var offset = request.offset
         val hidden = ArrayList<SuppressedRow>()
         repeat(WatchReaderLimits.MAX_HIDDEN_SCAN_PAGES) {
-            val page = sessions.history(sessionId, request.limit, offset)
-            if (page.sessionId != sessionId || page.returned < 0 || page.returned > request.limit ||
+            val page = read(request.limit, offset)
+            if ((sessionId != null && page.sessionId != sessionId) || page.returned < 0 || page.returned > request.limit ||
                 offset > Int.MAX_VALUE - page.returned) return failure(request, ReaderError.UNAVAILABLE)
             val nextOffset = offset + page.returned
             val hasOlder = page.returned >= request.limit
@@ -390,7 +425,10 @@ class PhoneReaderService(
             val titleLimit = maxOf(WatchReaderLimits.MAX_TITLE_CHARS shr step, MIN_FIT_TITLE_CHARS)
             val clipped = response.copy(
                 messages = response.messages.map { row ->
-                    if (row.text.length <= limit) row else row.copy(text = row.text.take(limit - 1) + "…", truncated = true)
+                    if (row.text.length <= limit) row
+                    // A Live bubble is still being spoken: its newest words are the ones to keep.
+                    else if (response.kind == ReaderKind.LIVE) row.copy(text = "…" + row.text.takeLast(limit - 1).dropWhile { it.isLowSurrogate() }, truncated = true)
+                    else row.copy(text = row.text.take(limit - 1) + "…", truncated = true)
                 },
                 sessions = response.sessions.map { row ->
                     row.copy(title = clip(row.title, titleLimit), preview = clip(row.preview, previewLimit))
@@ -419,7 +457,7 @@ class PhoneReaderService(
     }
 }
 
-enum class ReaderSurface { CHAT, SESSIONS }
+enum class ReaderSurface { CHAT, SESSIONS, FIXED }
 
 enum class LoadStatus { IDLE, LOADING, READY, ERROR, OFFLINE }
 
@@ -448,10 +486,15 @@ data class ReaderHistory(
     val error: String? = null,
     val pendingReqId: String? = null,
     val loadingOlder: Boolean = false,
+    /** A fixed record the Phone could read only in part. */
+    val partial: Boolean = false,
 ) {
     /** Older history exists but the Watch cache is full; the Phone shows it. */
     val olderBlocked: Boolean get() = hasOlder && messages.size + WatchReaderLimits.MAX_PAGE_MESSAGES > WatchReaderLimits.MAX_MESSAGES_PER_SESSION
 }
+
+/** The fixed entry on screen: the Phone's record, mirrored in memory only and never a selection. */
+data class FixedReaderState(val kind: FixedReader, val history: ReaderHistory)
 
 /**
  * The Watch reader's pure state. Every request carries an id; a response is applied only if it
@@ -464,6 +507,8 @@ data class WatchReaderState(
     val selectedSessionId: String? = null,
     /** Most recently used last; at most [WatchReaderLimits.MAX_CACHED_SESSIONS]. */
     val histories: List<ReaderHistory> = emptyList(),
+    /** Set only on [ReaderSurface.FIXED]. [selectedSessionId], the voice routing-off target, is untouched by it. */
+    val fixed: FixedReaderState? = null,
 ) {
     fun historyFor(sessionId: String): ReaderHistory? = histories.firstOrNull { it.sessionId == sessionId }
 
@@ -472,7 +517,25 @@ data class WatchReaderState(
     fun toggleSurface(): WatchReaderState =
         copy(surface = if (surface == ReaderSurface.CHAT) ReaderSurface.SESSIONS else ReaderSurface.CHAT)
 
-    fun showSurface(target: ReaderSurface): WatchReaderState = copy(surface = target)
+    fun showSurface(target: ReaderSurface): WatchReaderState = copy(surface = target, fixed = fixed.takeIf { target == ReaderSurface.FIXED })
+
+    fun openFixed(kind: FixedReader, reqId: String): WatchReaderState =
+        copy(surface = ReaderSurface.FIXED, fixed = FixedReaderState(kind, ReaderHistory("fixed:" + kind.wire, status = LoadStatus.LOADING, pendingReqId = reqId)))
+
+    fun closeFixed(): WatchReaderState = copy(surface = ReaderSurface.SESSIONS, fixed = null)
+
+    /** Re-reads the fixed record's newest page; null when none is open or a read is pending. */
+    fun refreshFixed(reqId: String): WatchReaderState? {
+        val open = fixed ?: return null
+        if (open.history.pendingReqId != null) return null
+        return copy(fixed = open.copy(history = open.history.copy(status = LoadStatus.LOADING, error = null, pendingReqId = reqId, loadingOlder = false)))
+    }
+
+    fun requestFixedOlder(reqId: String): WatchReaderState? {
+        val open = fixed ?: return null
+        if (!open.history.hasOlder || open.history.olderBlocked || open.history.pendingReqId != null) return null
+        return copy(fixed = open.copy(history = open.history.copy(status = LoadStatus.LOADING, error = null, pendingReqId = reqId, loadingOlder = true)))
+    }
 
     fun requestSessions(reqId: String): WatchReaderState =
         copy(sessions = sessions.copy(status = LoadStatus.LOADING, error = null, pendingReqId = reqId, stale = false, partsSeen = 0))
@@ -481,7 +544,7 @@ data class WatchReaderState(
     fun select(sessionId: String, reqId: String): WatchReaderState {
         val history = (historyFor(sessionId) ?: ReaderHistory(sessionId))
             .copy(status = LoadStatus.LOADING, error = null, pendingReqId = reqId, loadingOlder = false)
-        return copy(surface = ReaderSurface.CHAT, selectedSessionId = sessionId).putHistory(history)
+        return copy(surface = ReaderSurface.CHAT, selectedSessionId = sessionId, fixed = null).putHistory(history)
     }
 
     /** Re-reads the latest page of the selected conversation; null when nothing is selected. */
@@ -521,11 +584,38 @@ data class WatchReaderState(
                 history == null || response.sessionId != selectedSessionId -> this
                 response.ok && response.offset != (if (history.loadingOlder) history.nextOlderOffset else 0) -> this
                 response.ok -> putHistory(merge(history, response))
-                response.error == ReaderError.NOT_OWNED -> copy(selectedSessionId = null, surface = ReaderSurface.SESSIONS,
+                // An open fixed reader is independent of the selection: only a screen showing this conversation falls back to the list.
+                response.error == ReaderError.NOT_OWNED -> copy(selectedSessionId = null, surface = if (surface == ReaderSurface.CHAT) ReaderSurface.SESSIONS else surface,
                     histories = histories.filterNot { it.sessionId == history.sessionId }, sessions = sessions.copy(stale = true))
                 else -> putHistory(history.copy(status = LoadStatus.ERROR, error = response.error, pendingReqId = null, loadingOlder = false))
             }
         }
+        ReaderKind.ROUTING, ReaderKind.LIVE -> {
+            val open = fixed
+            val history = open?.history
+            when {
+                open == null || history == null || history.pendingReqId != response.reqId || ReaderKind.of(open.kind) != response.kind -> this
+                response.ok && response.offset != (if (history.loadingOlder) history.nextOlderOffset else 0) -> this
+                response.ok -> copy(fixed = open.copy(history = mergeFixed(history, response)))
+                // The Phone says the record is not this app's: nothing of it stays on this screen.
+                response.error == ReaderError.NOT_OWNED -> copy(fixed = open.copy(history = ReaderHistory(history.sessionId, status = LoadStatus.ERROR, error = response.error)))
+                else -> copy(fixed = open.copy(history = history.copy(status = LoadStatus.ERROR, error = response.error, pendingReqId = null, loadingOlder = false)))
+            }
+        }
+    }
+
+    /** The Phone's order is authoritative: a late bubble may sit anywhere, so rows of a page replace theirs and keep that page's order. */
+    private fun mergeFixed(history: ReaderHistory, page: ReaderResponse): ReaderHistory {
+        val settled = history.copy(status = LoadStatus.READY, error = null, pendingReqId = null, loadingOlder = false, partial = page.partial || (history.loadingOlder && history.partial))
+        val pageIds = page.messages.mapTo(HashSet()) { it.rowId }
+        val hiddenIds = page.hidden.mapTo(HashSet()) { it.rowId }
+        val cached = history.messages.filter { it.rowId !in pageIds && it.rowId !in hiddenIds }
+        if (history.loadingOlder) return settled.copy(messages = page.messages + cached, nextOlderOffset = page.nextOffset, hasOlder = page.hasOlder)
+        val overlaps = history.messages.any { it.rowId in pageIds }
+        val merged = cached + page.messages
+        val fresh = history.messages.isEmpty() || (page.messages.isNotEmpty() && !overlaps && page.hasOlder)
+        return if (fresh || merged.size > WatchReaderLimits.MAX_MESSAGES_PER_SESSION) settled.copy(messages = page.messages, nextOlderOffset = page.nextOffset, hasOlder = page.hasOlder)
+        else settled.copy(messages = merged)
     }
 
     /**
@@ -547,6 +637,9 @@ data class WatchReaderState(
 
     private fun settleFailure(reqId: String, status: LoadStatus, error: String): WatchReaderState {
         if (sessions.pendingReqId == reqId) return copy(sessions = sessions.copy(status = status, error = error, pendingReqId = null))
+        fixed?.takeIf { it.history.pendingReqId == reqId }?.let { open ->
+            return copy(fixed = open.copy(history = open.history.copy(status = status, error = error, pendingReqId = null, loadingOlder = false)))
+        }
         val history = pendingHistoryRequest(reqId) ?: return this
         return putHistory(history.copy(status = status, error = error, pendingReqId = null, loadingOlder = false))
     }

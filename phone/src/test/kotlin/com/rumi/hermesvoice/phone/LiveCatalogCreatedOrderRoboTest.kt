@@ -95,6 +95,26 @@ class LiveCatalogCreatedOrderRoboTest : PhoneRoboBase() {
         return media.last()
     }
 
+    @Test fun publicCallReplaysItsOutstandingCatalogueAfterFramelessTypeError() {
+        holdFrom(0)
+        assertTrue(app.live.start())
+        assertTrue(await(20_000) { reached.count == 0L && app.live.state.value.started })
+        val fixture = media.single()
+        release.countDown()
+        fun packets(type: String) = fixture.sent.map { JSONObject(it) }.filter { it.optString("type") == type }
+        assertTrue(await(20_000) { packets("session.instructions.append").isNotEmpty() })
+        val initial = packets("session.instructions.append")
+        if (initial.size > 1) fixture.event?.invoke(JSONObject().put("type", "session.instructions.appended")
+            .put("client_event_id", initial.first().getString("event_id")).toString())
+        val expected = if (initial.size > 1) initial.drop(1) else initial
+        fixture.event?.invoke("""{"type":"error","error":{"type":"invalid_request_error","code":"invalid_value","param":"type","message":"Allowed types: session.context.append"}}""")
+        assertTrue(await(5_000) { packets("session.context.append").any { it.optString("channel") == "speakable" } })
+        val retry = packets("session.context.append").filter { it.optString("channel") == "commentary" }
+        assertEquals(expected.map { it.getString("event_id") }, retry.map { it.getString("event_id") })
+        assertTrue(app.live.state.value.started)
+        assertTrue(app.live.state.value.ready)
+    }
+
     @Test fun C25_01_aColdLiveCallReadsTheWholeCatalogInCreationOrderWithTheSameCurrentEligibility() {
         val delta = conversation("delta"); fake.setCreatedSource(delta, "tui")
         val beta = conversation("beta"); fake.rows.getValue(beta).archived = true
@@ -245,11 +265,13 @@ class LiveCatalogCreatedOrderRoboTest : PhoneRoboBase() {
         assertEquals("aliases that depend on each other are assigned by the default order's scan", created(0) + recent(0), listReads())
     }
 
-    @Test fun C25_06_anIncompleteCreationOrderCatalogRefusesLiveOpensNothingAndTakesNothingIn() {
+    @Test fun C25_06_anIncompleteCreationOrderCatalogKeepsStartedMediaButNoAuthorityOrPartialRegistration() {
         conversation("alpha"); noise(250); marked("late")
-        fake.failListFromOffset = 100; fake.restLog.clear()
-        assertTrue(app.live.start()); assertTrue(await(20_000) { !app.live.active })
-        assertTrue(app.live.state.value.status, app.live.state.value.status.startsWith("Live conversation catalog is incomplete"))
+        fake.failListFromOffset = 100; fake.restLog.clear(); holdFrom(100)
+        assertTrue(app.live.start()); assertTrue(await(20_000) { reached.count == 0L && app.live.state.value.started })
+        release.countDown()
+        assertTrue(await(20_000) { app.live.state.value.catalogueUnavailable })
+        assertTrue(app.live.active); assertFalse(app.live.state.value.ready); assertTrue(app.live.state.value.choices.isEmpty())
         assertEquals("nothing more for an incomplete catalog (R29: the one route and media acquired beside the read)", listOf("route", "transport"), steps.toList())
         assertEquals(1, liveSetupEvents().size); assertEquals("live_catalog", liveSetupEvents().single().stage?.wire)
         assertTrue(fake.prompts.isEmpty())

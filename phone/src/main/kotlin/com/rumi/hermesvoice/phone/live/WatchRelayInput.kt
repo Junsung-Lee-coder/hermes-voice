@@ -16,6 +16,14 @@ interface ExternalLiveInput:AutoCloseable {
     fun mute(muted:Boolean)
 }
 
+/** The input of an output-only call: zero PCM, no AudioRecord, no microphone owner. */
+internal class SilentLiveInput:ExternalLiveInput {
+    private val silence=com.rumi.hermesvoice.core.live.LiveSilence()
+    override fun fill(buffer:ByteBuffer,format:Int,channels:Int,rate:Int):Long=silence.fill(buffer)
+    override fun mute(muted:Boolean)=Unit
+    override fun close()=Unit
+}
+
 internal class WatchRelayInput(private val current:()->Boolean,private val failed:()->Unit):ExternalLiveInput {
     /** R40: the Watch's 16 kHz uplink at the ADM's own native input rate, never resampled; each 20 ms packet fills two 10 ms buffers. */
     override val inputRate=WatchRelayAudio.UPLINK_RATE

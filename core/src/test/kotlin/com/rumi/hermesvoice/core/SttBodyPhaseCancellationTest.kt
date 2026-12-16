@@ -128,7 +128,7 @@ class SttBodyPhaseCancellationTest {
         override suspend fun submit(storedSessionId: String, text: String, attachments: List<OutgoingAttachment>): SubmittedTurn {
             if (storedSessionId == "router_session") {
                 return Scripted(Channel<RecipientEvent>(Channel.UNLIMITED).apply {
-                    trySend(RecipientEvent.Complete("""{"destination":"work","ack":"Sending to work."}""", "complete"))
+                    trySend(RecipientEvent.Complete(SyntheticRouter.routedReply("""{"destination":"work","ack":"Sending to work."}""", text), "complete"))
                 })
             }
             submitted += text

@@ -22,9 +22,9 @@ class LivePhoneIntegrationR2CoreTest {
         assertTrue("a clarification turn creates a new request instead of being dropped", second is LiveEvent.Confirmation)
         second as LiveEvent.Confirmation
         assertEquals("d2", second.request.delegationId)
-        assertTrue(second.request.text.contains("notes 정리") && second.request.text.contains("notes work"))
+        assertEquals("both turns reach the routing agent", listOf("notes 정리", "notes work"), d.routingView("d2")!!.lines.map { it.text })
         assertNull("a superseded delegation can never be confirmed", d.confirm("d1", "scope", "s", "x"))
-        assertNotNull(d.confirm("d2", "scope", "s", second.request.text))
+        assertNotNull(d.confirm("d2", "scope", "s", "the routing agent's request"))
         assertNull(d.receive(delegation("d2", 400)))
         assertNull("no new speech after a confirmed request", d.receive(delegation("d3", 450)))
     }

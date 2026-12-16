@@ -9,7 +9,7 @@ class LiveWakeContextTest {
     @Test fun finalRecognizerInputIsAppContextNotInventedProviderTaskFieldsAndIsConsumedOnce(){
         val d=LiveDialogue("call","scope","wake request")
         val request=(d.receive(delegation("d")) as LiveEvent.Confirmation).request
-        assertEquals("wake request",request.text);assertTrue(request.context.contains("wake request"))
+        assertEquals("wake request",d.routingView("d")!!.lines.single().text);assertTrue(request.context.contains("wake request"))
         assertNotNull(d.confirm("d","scope","allowed-id","wake request"))
         assertNull(d.receive(delegation("d2")))
     }

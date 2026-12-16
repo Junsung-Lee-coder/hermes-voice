@@ -135,7 +135,7 @@ class SttTransportRecoveryTest {
         override suspend fun submit(storedSessionId: String, text: String, attachments: List<OutgoingAttachment>): SubmittedTurn {
             if (storedSessionId == "router_session") {
                 return Scripted(Channel<RecipientEvent>(Channel.UNLIMITED).apply {
-                    trySend(RecipientEvent.Complete("""{"destination":"work","ack":"Sending to work."}""", "complete"))
+                    trySend(RecipientEvent.Complete(SyntheticRouter.routedReply("""{"destination":"work","ack":"Sending to work."}""", text), "complete"))
                 })
             }
             submitted += voiceWords(text)
@@ -466,15 +466,15 @@ class SttTransportRecoveryTest {
 
     // ---- production policy ----------------------------------------------------------------------------------------------
 
-    @Test fun `the production policy is unchanged`() {
+    @Test fun `the production policy allows five minutes with six attempts`() {
         val policy = SttRecoveryPolicy()
-        assertEquals(180_000L, policy.budgetMs)
+        assertEquals(300_000L, policy.budgetMs)
         assertEquals(6, policy.maxAttempts)
         assertEquals(listOf(5_000L, 15_000L, 30_000L, 60_000L, 60_000L), policy.backoffMs)
     }
 
     @OptIn(ExperimentalCoroutinesApi::class)
-    @Test fun `with the production policy a persistent transport failure makes at most six attempts within 180 seconds`() = runTest {
+    @Test fun `with the production policy a persistent transport failure makes at most six attempts within 300 seconds`() = runTest {
         val clockScope: TestScope = this
         val calls = AtomicInteger()
         val times = Collections.synchronizedList(mutableListOf<Long>())
@@ -494,7 +494,7 @@ class SttTransportRecoveryTest {
         assertEquals(VoiceTurnStage.TRANSCRIBING, outcome.stage)
         assertTrue("attempts ${calls.get()}", calls.get() in 4..6)
         assertEquals(listOf(0L, 5_000L, 20_000L, 50_000L, 110_000L), times.toList().take(5))
-        assertTrue("budget respected: ${clockScope.currentTime}", clockScope.currentTime <= 180_000L)
+        assertTrue("budget respected: ${clockScope.currentTime}", clockScope.currentTime <= 300_000L)
         assertTrue(submitted.isEmpty())
         assertEquals(SttCode.UNAVAILABLE, ev.last { it.phase == SttPhase.EXHAUSTED }.code)
     }

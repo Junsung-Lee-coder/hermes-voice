@@ -11,8 +11,8 @@ class LiveDialogueTest {
     @Test fun transcriptAndDelegationNeverSubmitUntilExplicitBoundConfirmation() {
         val d = LiveDialogue("call", "scope")
         d.receive(input("금요일 파일을 확인해 주세요"))
-        val pending = d.receive(delegation()) as LiveEvent.Confirmation
-        assertEquals("금요일 파일을 확인해 주세요", pending.request.text)
+        assertTrue(d.receive(delegation()) is LiveEvent.Confirmation)
+        assertEquals("the provider's words, for the routing agent", "금요일 파일을 확인해 주세요", d.routingView("d1")!!.lines.single().text)
         assertNull(d.confirm("wrong", "scope", "alpha", "요청"))
         assertNull(d.confirm("d1", "changed", "alpha", "요청"))
         val bound = d.confirm("d1", "scope", "alpha", "금요일 파일을 확인해 주세요")!!
@@ -34,7 +34,7 @@ class LiveDialogueTest {
         d.receive(input("목요일, 아니 금요일"))
         assertNull(d.receive(delegation("d2").replace("\"client\"", "\"responses\"")))
         val p = d.receive(delegation("d3")) as LiveEvent.Confirmation
-        assertEquals("목요일, 아니 금요일", p.request.text)
+        assertEquals("목요일, 아니 금요일", d.routingView("d3")!!.lines.single().text)
         assertTrue(p.request.context.contains("User:"))
     }
     @Test fun noPartialBeyondOffsetAndNoEmptyOrControlSubmission() {

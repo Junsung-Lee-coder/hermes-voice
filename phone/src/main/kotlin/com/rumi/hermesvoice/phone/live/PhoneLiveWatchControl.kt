@@ -1,5 +1,6 @@
 package com.rumi.hermesvoice.phone.live
 
+import android.util.Log
 import com.google.android.gms.wearable.*
 import com.rumi.hermesvoice.core.VoiceOrigin
 import com.rumi.hermesvoice.core.watchlink.WatchLinkPaths
@@ -23,6 +24,8 @@ class PhoneLiveWatchControl(private val app: PhoneApp) {
         if(remote?.receiveAudio(channel)!=true)Wearable.getChannelClient(app).close(channel)
     }
     internal fun admitting(node:String,call:String){if(owner?.first==node)ownerCall=call}
+    /** This Watch's control is the only way to its microphone; without it a reopen is futile. */
+    internal fun canReopen(node:String)=owner?.first==node
     internal fun transport(w:PhoneApp.Wiring,node:String):LiveTransport {
         val (ownerNode,id)=owner ?: error("Watch control lease missing")
         check(ownerNode==node)
@@ -30,8 +33,10 @@ class PhoneLiveWatchControl(private val app: PhoneApp) {
         val transmit:suspend(ByteArray)->Unit={ bytes -> Wearable.getMessageClient(app).sendMessage(node,WatchLinkPaths.LIVE_STATUS,bytes).await() }
         // B: the Watch's own Start said its audio is ordinary and no Phone private output is selected: the Watch owns the media directly.
         // Otherwise the qualified Phone-owned relay, unchanged. Decided here, before any media; never switched inside a call.
-        if(ownerDirect&&app.headset.output()==null){remote=null;return WatchDirectLiveTransport(app,w.dashboard,node,id,ownerCall!!,processEpoch,transmit).also{direct=it}}
+        if(ownerDirect&&app.headset.output()==null){Log.i(TAG,"media selected path=direct");remote=null;return WatchDirectLiveTransport(app,w.dashboard,node,id,ownerCall!!,processEpoch,
+            {bytes->Wearable.getMessageClient(app).sendMessage(node,WatchLinkPaths.LIVE_STATUS,bytes)}).also{direct=it}}
         direct=null
+        Log.i(TAG,"media selected path=relay")
         return WatchLiveTransport(app,w.dashboard,node,id,ownerCall!!,processEpoch,transmit).also { remote=it }
     }
     private var owner: Pair<String,String>? = null
@@ -54,16 +59,27 @@ class PhoneLiveWatchControl(private val app: PhoneApp) {
         if(j.optInt("v") !in 1..2) return
         val id=j.optString("id").takeIf{it.matches(Regex("[a-zA-Z0-9-]{1,80}"))}?:return
         val op=j.optString("op")
-        if(j.optInt("v")==1 && op !in setOf("start","end","mute","mode","status","idle")) return
+        if(j.optInt("v")==1 && op !in setOf("start","end","mute","mode","status","idle","lost")) return
         val probe=(j.opt("probe") as? String)?.takeIf{it.length<=80}.orEmpty()
         val wakeControl=op=="start" && (j.opt("wake")==true || j.has("wake_claim_id") || j.has("recognized"))
         val wakeClaim=(j.opt("wake_claim_id") as? String)?.takeIf{com.rumi.hermesvoice.core.wake.WakeClaimMessage.isValidClaimId(it)}
-        if(op=="start" && ((j.has("wake") && j.opt("wake") !is Boolean) || (j.has("wake_claim_id") && wakeClaim==null)))return
+        if(op=="start" && ((j.has("wake") && j.opt("wake") !is Boolean) || (j.has("wake_claim_id") && wakeClaim==null))){
+            Log.i(TAG,"start refused reason=bad_wake_fields");return
+        }
+        if(op=="start")Log.i(TAG,"start received wake=$wakeControl claim=${wakeClaim!=null}")
         val wakeWiring=if(op=="start")runCatching{app.wiring()}.getOrNull() else null
         val wakeScope=if(op=="start")app.bodyScope() else null
         val wakeRevision=if(op=="start")app.settings.watchSettings().revision else null
         val startAuthority=if(op=="start")app.live.startAuthority() else null
-        fun releaseUnadmitted(){if(wakeControl && wakeClaim!=null)wakeWiring?.core?.wakeAdmission?.release(wakeClaim,VoiceOrigin.WATCH,node)}
+        fun releaseUnadmitted(){
+            if(wakeControl && wakeClaim!=null && !app.live.holdsWakeClaim(VoiceOrigin.WATCH,node,wakeClaim))
+                wakeWiring?.core?.wakeAdmission?.release(wakeClaim,VoiceOrigin.WATCH,node)
+        }
+        fun refuseStart(reason:String,status:String?=null){
+            Log.i(TAG,"start refused reason=$reason")
+            releaseUnadmitted()
+            if(status!=null)inactive(node,id,probe,status)
+        }
         app.mainScope.launch {
             // R35: a Watch v2 media packet is handed on before any wait, so the current transport sees exactly the Wear listener's own
             // arrival order (one listener thread, FIFO onto main). Only that transport consumes it, and it admits only its exact owner
@@ -79,15 +95,16 @@ class PhoneLiveWatchControl(private val app: PhoneApp) {
                 for((source,request) in pendingStarts)if(source==node && retired.size<1024)retired+=request
             }
             if(op=="start"){
-                if(pendingStarts.size>=1024){releaseUnadmitted();inactive(node,id,probe,"Pending control history full; use a new Talk press");return@launch}
+                if(pendingStarts.size>=1024){refuseStart("pending_history_full","Pending control history full; use a new Talk press");return@launch}
                 pendingStarts+=pending
             }
             try {
             val capable=try{Wearable.getCapabilityClient(app).getCapability(WatchLinkPaths.CAPABILITY_WATCH,CapabilityClient.FILTER_REACHABLE).await().nodes.any{it.id==node}}
-                catch(cancelled:CancellationException){releaseUnadmitted();throw cancelled}catch(_:Exception){false}
-            if(!capable){releaseUnadmitted();return@launch}
+                catch(cancelled:CancellationException){releaseUnadmitted();throw cancelled}
+                catch(error:Exception){Log.w(TAG,"Watch capability lookup failed cause=${error.javaClass.simpleName}");false}
+            if(!capable){if(op=="start")refuseStart("watch_not_reachable");return@launch}
             if(op=="start" && (wakeWiring==null || wakeScope==null || app.existingWiring()!==wakeWiring || app.bodyScope()!=wakeScope || app.settings.watchSettings().revision!=wakeRevision || (app.live.startAuthority()!=startAuthority && !(owner==(node to id) && ownerCall==app.live.callIdentity() && app.live.active)))){
-                releaseUnadmitted();inactive(node,id,probe,"Live settings, account or control changed; use a new Talk press or wake phrase");return@launch
+                refuseStart("start_authority_changed","Live settings, account or control changed; use a new Talk press or wake phrase");return@launch
             }
             if(op=="mode" || op=="idle") {
                 val latest=app.settings.watchSettings()
@@ -104,28 +121,42 @@ class PhoneLiveWatchControl(private val app: PhoneApp) {
                 app.sharedVoiceSettings.value=saved;app.live.settingsChanged();publish(saved);return@launch
             }
             val owns=owner==(node to id) && ownerCall==app.live.callIdentity()
+            // The Watch no longer has this control: nothing can reopen it, and the debt's text fallback comes now rather than at the setup bound.
+            if(op=="lost") {
+                if(owner==(node to id)){
+                    owner=null
+                    if(app.live.active&&app.live.state.value.origin==VoiceOrigin.WATCH)app.live.endFailure("Watch can no longer open this call; what was owed is saved",LiveFailureStage.WATCH_CONTROL_LOST)
+                }
+                return@launch
+            }
+            // An end without the flag is the Watch's own Stop or Live OFF: only that device's authority goes.
+            if(op=="end"&&j.opt("hangup")!=true&&owner?.first==node)app.live.watchRevoked()
+            if(op=="end"&&j.opt("navigated")==true)app.live.watchNavigated(node)
             if(op=="status") {
-                if(owns) sendState(probe) else inactive(node,id,probe,"Previous Phone Live call ended; Talk starts a new call")
+                // Work still owed to this control keeps it through any other call: only a control nothing is owed to is retired.
+                if(owns||(owner==(node to id)&&app.live.owesTo(VoiceOrigin.WATCH,node))) sendState(probe) else inactive(node,id,probe,"Previous Phone Live call ended; Talk starts a new call")
                 return@launch
             }
             if(op=="start") {
                 if(owns && app.live.active){sendState(probe);return@launch}
-                if(id in retired || retired.size>=1024){releaseUnadmitted();inactive(node,id,probe,"Previous control was closed or the control history is full; use a new Talk press or Phone Talk");return@launch}
+                if(id in retired || retired.size>=1024){refuseStart("retired_or_history_full","Previous control was closed or the control history is full; use a new Talk press or Phone Talk");return@launch}
                 retired+=id // before any foreground/media admission; duplicate start never creates a second session.
-                if(app.live.active){releaseUnadmitted();inactive(node,id,probe,"Phone audio is busy");return@launch}
+                if(app.live.active&&!app.live.listenOnly){refuseStart("busy","Phone audio is busy");return@launch} // a late reply playing with no microphone gives way
+                if(!app.settings.watchSettings().watchLiveEnabled){refuseStart("live_off","Watch Live is off on Phone");return@launch}
                 val recognized=j.opt("recognized") as? String
-                if(recognized!=null && recognized.length>6000){releaseUnadmitted();inactive(node,id,probe,"Wake request is too long; open Live and restate it");return@launch}
+                if(recognized!=null && recognized.length>6000){refuseStart("request_too_long","Wake request is too long; open Live and restate it");return@launch}
                 val sentRevision=j.opt("wake_revision")
                 if(wakeControl && j.has("wake_revision") && ((sentRevision !is Long && sentRevision !is Int) || (sentRevision as Number).toLong()!=wakeRevision)){
-                    releaseUnadmitted();inactive(node,id,probe,"Wake settings changed; say a new wake phrase");return@launch
+                    refuseStart("wake_revision","Wake settings changed; say a new wake phrase");return@launch
                 }
                 owner=node to id;ownerDirect=j.opt(com.rumi.hermesvoice.core.live.WatchDirectLive.START)==true
                 app.live.start(VoiceOrigin.WATCH,node,recognized,wakeTurn=wakeControl,wakeClaimId=wakeClaim,wakeSettingsRevision=wakeRevision)
                 ownerCall=if(app.live.active) app.live.callIdentity() else null
+                Log.i(TAG,"start replying active=${app.live.active}")
                 sendState(probe);return@launch
             }
             if(owns) {
-                if(op=="end") app.live.end("Ended from Watch; Hermes work continues")
+                if(op=="end") { if(j.opt("hangup")==true) app.live.end("Ended from Watch; Hermes work continues",kind="hangup") else app.live.end("Ended from Watch; Hermes work continues",originOnly=true) }
                 if(op=="mute") (j.opt("muted") as? Boolean)?.let{app.live.setMuted(it)}
                 sendState(probe)
             } else inactive(node,id,probe,"Previous Phone Live call ended")
@@ -146,15 +177,16 @@ class PhoneLiveWatchControl(private val app: PhoneApp) {
         val s=app.live.state.value
         val owns=ownerCall==app.live.callIdentity()
         // "listening": the Phone-confirmed moment Watch speech can reach the provider (an older Watch ignores the field).
-        send(node,envelope(id,probe).put("active",s.active&&owns).put("muted",s.muted).put("end_reason",s.endReason).put("listening",owns&&s.listening)
+        send(node,envelope(id,probe).put("active",s.active&&owns).put("muted",s.muted).put("end_reason",s.endReason).put("owes",app.live.owesTo(VoiceOrigin.WATCH,node)).put("listening",owns&&s.listening)
             .put("status",if(!s.active||owns)(s.status+if(s.inputNotice.isNotBlank())" · "+s.inputNotice else "").take(300) else "Previous Watch-controlled Live ended"))
     }
     private fun send(node:String,json:JSONObject) {
         val bytes=json.toString().toByteArray(Charsets.UTF_8)
         app.mainScope.launch {
             try{Wearable.getMessageClient(app).sendMessage(node,WatchLinkPaths.LIVE_STATUS,bytes).await()}
-            catch(cancelled:CancellationException){throw cancelled}catch(_:Exception){}
+            catch(cancelled:CancellationException){throw cancelled}
+            catch(error:Exception){Log.w(TAG,"Watch Live state send unconfirmed cause=${error.javaClass.simpleName}")}
         }
     }
-    companion object { const val COMMAND=WatchLinkPaths.LIVE_CONTROL;const val STATE=WatchLinkPaths.LIVE_STATUS }
+    companion object { private const val TAG="HermesVoiceLiveControl";const val COMMAND=WatchLinkPaths.LIVE_CONTROL;const val STATE=WatchLinkPaths.LIVE_STATUS }
 }

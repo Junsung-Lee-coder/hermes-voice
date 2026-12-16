@@ -7,14 +7,23 @@ import com.rumi.hermesvoice.core.SpokenAudio
 import com.rumi.hermesvoice.core.auth.HermesBearerSession
 import com.rumi.hermesvoice.core.auth.HermesDashboardEndpoint
 import com.rumi.hermesvoice.core.auth.HermesTokenStore
+import com.rumi.hermesvoice.core.live.LiveProfileSelection
+import com.rumi.hermesvoice.core.live.LiveReplayOverlap
+import com.rumi.hermesvoice.core.live.LivePriorVoice
+import com.rumi.hermesvoice.core.live.LiveStartupBudget
+import com.rumi.hermesvoice.core.live.LiveTextMessage
+import com.rumi.hermesvoice.core.live.LiveStartupProfile
 import com.rumi.hermesvoice.core.sessions.HermesSessionsApi
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
 import java.util.Base64
+import java.util.UUID
+import java.util.concurrent.TimeUnit
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
@@ -24,12 +33,17 @@ import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import com.rumi.hermesvoice.core.live.StockLiveProfile
 import okhttp3.Call
+import okhttp3.Authenticator
 import okhttp3.Callback
+import okhttp3.CookieJar
 import okhttp3.HttpUrl
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.RequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import okhttp3.ResponseBody.Companion.toResponseBody
@@ -172,6 +186,14 @@ data class HistoryPage(val sessionId: String, val messages: List<HistoryMessage>
     }
 }
 
+data class LiveSessionAnswer(val id: String, val sdp: String,
+                             val dialect: com.rumi.hermesvoice.core.live.LiveDialect)
+
+data class LivePostHistoryCounts(
+    val developer: Int, val user: Int, val assistant: Int, val adjacentDuplicates: Int,
+    val priorVoiceUser: Int = 0, val priorVoiceAssistant: Int = 0,
+)
+
 /**
  * Client for the authenticated dashboard REST surface the Phone uses directly:
  * `/auth/native/token` + `/auth/native/refresh` (RFC 8252 bearer pair), `/api/auth/ws-ticket`,
@@ -185,14 +207,21 @@ class HermesDashboardClient(
     private val http: OkHttpClient,
     private val tokens: HermesTokenStore,
     private val profile: String? = null,
+    private val liveProfileEnabled: Boolean = false,
+    private val livePostHistoryCounts: ((LivePostHistoryCounts) -> Unit)? = null,
 ) : HermesSpeechGateway, HermesSessionsApi, StoredFileSource {
     private val refreshLock = Mutex()
+    private val wireProfile = profile?.trim()?.takeIf(String::isNotEmpty)
 
     suspend fun exchangeNativeCode(code: String, codeVerifier: String, persist: Boolean = true): HermesBearerSession = withContext(Dispatchers.IO) {
         val body = JSONObject().put("code", code).put("code_verifier", codeVerifier)
-        val session = execute(request(endpoint.route("auth/native/token"), "POST", body, bearer = null)).use {
+        val url = endpoint.route("auth/native/token")
+        val binding = liveProfileLoginBinding()
+        val session = execute(request(url, "POST", body, bearer = null), if (binding != null) privateHttp else http).use {
             if (it.code != 200) throw HermesHttpException(it.code, "native token exchange failed (${it.code})")
-            HermesBearerSession.fromJson(it.body?.string().orEmpty())
+            if (binding != null && !isDirectTlsResponse(it, url))
+                throw HermesProtocolException("native token exchange did not use the configured HTTPS endpoint")
+            HermesBearerSession.fromJson(it.body?.string().orEmpty()).copy(liveProfileLogin = binding)
         }
         if (persist) tokens.save(session)
         session
@@ -207,18 +236,208 @@ class HermesDashboardClient(
         return json.optString("ticket").ifBlank { throw HermesProtocolException("ws-ticket response has no ticket") }
     }
 
+    private fun liveProfileLoginBinding(): String? {
+        if (!liveProfileEnabled || !endpoint.baseUrl.isHttps) return null
+        val selection = LiveProfileSelection.fromSetting(profile) ?: return null
+        return "$endpoint\n${selection.setting}"
+    }
+
+    private val privateHttp by lazy {
+        http.newBuilder().cache(null).followRedirects(false).followSslRedirects(false)
+            .cookieJar(CookieJar.NO_COOKIES).authenticator(Authenticator.NONE)
+            .proxyAuthenticator(Authenticator.NONE).retryOnConnectionFailure(false).build()
+    }
+
+    private val profileHttp by lazy { privateHttp.newBuilder().callTimeout(PROFILE_READ_MS, TimeUnit.MILLISECONDS).build() }
+
+    private fun isDirectTlsResponse(response: Response, url: HttpUrl): Boolean =
+        url.isHttps && response.request.url == url && response.handshake != null &&
+            response.cacheResponse == null && response.priorResponse == null
+
+    private fun currentProfileLogin(session: HermesBearerSession): Boolean =
+        session.liveProfileLogin != null && session.liveProfileLogin == liveProfileLoginBinding() &&
+            session.provider.isNotBlank() && session.userId.isNotBlank() &&
+            (session.expiresAt ?: 0) > System.currentTimeMillis() / 1_000 && tokens.load() == session
+
+    private suspend fun <T> withPrivateCall(client: OkHttpClient, request: Request, block: suspend (Call) -> T): T =
+        withContext(Dispatchers.IO) {
+            coroutineScope {
+                val call = client.newCall(request)
+                val watcher = launch(start = CoroutineStart.UNDISPATCHED) {
+                    try { awaitCancellation() } finally { call.cancel() }
+                }
+                try { block(call) } finally { watcher.cancel() }
+            }
+        }
+
+    private class StockRead(val json: JSONObject? = null, val status: Int = 0)
+
+    /** Keep completed documents if a sibling stalls. The phone still owns the outer 5,000 ms deadline. */
+    suspend fun liveStartupProfile(defaultOnly: Boolean = false): LiveStartupProfile? {
+        val requested = LiveProfileSelection.fromSetting(profile) ?: return null
+        if (defaultOnly && requested.setting.isNotEmpty()) return null
+        if (liveProfileLoginBinding() == null) return null
+        val session = tokens.load()?.takeIf(::currentProfileLogin) ?: return null
+        val name = requested.profile
+        val docs = java.util.concurrent.ConcurrentHashMap<String, String>()
+        val unauthorized = java.util.concurrent.atomic.AtomicBoolean()
+
+        suspend fun get(url: HttpUrl, checkScope: Boolean = false): StockRead {
+            val read = request(url, "GET", null, session.accessToken).newBuilder()
+                .header("Cache-Control", "no-store").build()
+            return try {
+                withPrivateCall(profileHttp, read) { call ->
+                    if (unauthorized.get() || !currentProfileLogin(session)) return@withPrivateCall StockRead()
+                    call.await().use { response ->
+                        if (response.code == 401) unauthorized.set(true)
+                        if (!isDirectTlsResponse(response, url) || response.header("Age") != null ||
+                            response.header("Location") != null || response.cacheControl.isPublic ||
+                            !currentProfileLogin(session)) return@use StockRead()
+                        if (response.code != 200) return@use StockRead(status = response.code)
+                        val media = response.body?.contentType()
+                        if (media?.type != "application" || media.subtype != "json") return@use StockRead()
+                        val body = boundedText(response, LiveStartupProfile.MAX_RESPONSE_BYTES, strictUtf8 = true)
+                        if (checkScope && !StockLiveProfile.scopeShape(body)) return@use StockRead()
+                        StockRead(StockLiveProfile.decode(body, name), 200)
+                    }
+                }
+            } catch (_: IOException) { currentCoroutineContext().ensureActive(); StockRead() }
+            catch (_: JSONException) { StockRead() }
+            catch (_: StoredFileTooLargeException) { StockRead() }
+        }
+
+        suspend fun memory(home: String, file: String) {
+            val path = "$home/memories/$file"
+            fun url(route: String) = endpoint.route(route).newBuilder()
+                .addQueryParameter("profile", name).addQueryParameter("path", path).build()
+            val stat = url("api/fs/stat")
+            val before = get(stat).json?.let { StockLiveProfile.local(it, path) } ?: return
+            val row = get(url("api/fs/read-text")).json ?: return
+            val text = StockLiveProfile.memory(row, path, before) ?: return
+            if (get(stat).json?.let { StockLiveProfile.local(it, path) } == before) docs[file] = text
+        }
+
+        val extension = withTimeoutOrNull(PROFILE_READ_MS) {
+            // An unscoped POST targets the running dashboard. "active" only controls future CLI launches.
+            if (requested.setting.isEmpty()) {
+                val scope = get(endpoint.route("api/profiles/active"), checkScope = true)
+                if (scope.json?.opt("current") != "default") return@withTimeoutOrNull null
+            }
+            val soul = get(endpoint.route("api/profiles/$name/soul"))
+            soul.json?.let(StockLiveProfile::soul)?.let { docs["SOUL.md"] = it }
+            if (unauthorized.get()) return@withTimeoutOrNull null
+            val roster = get(endpoint.route("api/profiles"))
+            // Only absent stock routes permit the legacy extension. Never fill a denied or invalid file.
+            if (soul.status in setOf(404, 405) && roster.status in setOf(404, 405))
+                return@withTimeoutOrNull pluginProfile(requested, session)
+            val home = roster.json?.let { StockLiveProfile.directory(it, name) } ?: return@withTimeoutOrNull null
+            coroutineScope {
+                launch { memory(home, "USER.md") }
+                launch { memory(home, "MEMORY.md") }
+            }
+            null
+        }
+        currentCoroutineContext().ensureActive()
+        if (unauthorized.get() || !currentProfileLogin(session)) return null
+        return extension ?: LiveStartupProfile.native(docs, session)
+    }
+
+    private suspend fun pluginProfile(requested: LiveProfileSelection, session: HermesBearerSession): LiveStartupProfile? {
+        val url = endpoint.route(LiveStartupProfile.ROUTE)
+        val nonce = UUID.randomUUID().toString().replace("-", "")
+        val request = request(url, "GET", null, session.accessToken).newBuilder()
+            .header("Cache-Control", "no-store")
+            .header(LiveStartupProfile.SELECTOR_HEADER, requested.mode)
+            .header(LiveStartupProfile.NONCE_HEADER, nonce)
+            .apply { if (requested.mode == "explicit") header(LiveStartupProfile.PROFILE_HEADER, requested.profile) }
+            .build()
+        return try {
+            withPrivateCall(profileHttp, request) { call ->
+                if (!currentProfileLogin(session)) return@withPrivateCall null
+                call.await().use { response ->
+                    val media = response.body?.contentType()
+                    val cache = response.cacheControl
+                    if (response.code != 200 || !isDirectTlsResponse(response, url) ||
+                        !cache.noStore || !cache.isPrivate || cache.isPublic ||
+                        response.header("Age") != null || response.header("Location") != null ||
+                        media?.type != "application" || media.subtype != "json" || !currentProfileLogin(session)) null
+                    else LiveStartupProfile.parse(
+                        boundedText(response, LiveStartupProfile.MAX_RESPONSE_BYTES, strictUtf8 = true),
+                        requested, endpoint.toString(), nonce, session)?.takeIf { currentProfileLogin(session) }
+                }
+            }
+        } catch (_: IOException) { currentCoroutineContext().ensureActive(); null }
+        catch (_: JSONException) { null }
+        catch (_: StoredFileTooLargeException) { null }
+    }
+
     /** Existing host-owned credential boundary; no project key or model override is accepted by the app. */
-    suspend fun createLiveSession(sdp: String, history: JSONArray = JSONArray()): Pair<String, String> {
+    suspend fun createLiveSession(
+        sdp: String, history: JSONArray = JSONArray(), startupProfile: LiveStartupProfile? = null,
+        startupCurrent: (() -> Boolean)? = null,
+    ): LiveSessionAnswer =
+        createLiveSession(sdp, history, startupProfile, startupCurrent, phoneOrigin = false)
+
+    suspend fun createLiveSession(
+        sdp: String, history: JSONArray, startupProfile: LiveStartupProfile?,
+        startupCurrent: (() -> Boolean)?, phoneOrigin: Boolean,
+    ): LiveSessionAnswer {
         com.rumi.hermesvoice.core.diag.diagMark(com.rumi.hermesvoice.core.diag.DiagStage.LIVE_SESSION)
         require(sdp.isNotBlank() && sdp.length <= 262144)
-        val json = authorized(endpoint.route("api/audio/voice-live/session"), "POST",
-            JSONObject().put("sdp", sdp).put("history", history), maxBytes = 1024 * 1024)
+        val url = endpoint.route("api/audio/voice-live/session")
+        val admitted = startupProfile?.takeIf { currentProfileLogin(it.login) }
+        val input = admitted?.appendTo(history) ?: history
+        val body = JSONObject().put("sdp", sdp).put("history", input)
+        val json = if (admitted != null && input !== history) {
+            // Use the same Live route scope as a normal call. The empty selector has no profile query.
+            val target = scopedUrl(url, scoped = true)
+            val request = oneShotLiveRequest(target, body, admitted.login.accessToken)
+            // Keep the private prompt on the verified connection. A rejection cannot refresh and
+            // resubmit its body, or surface an error body that might have echoed the prompt.
+            withPrivateCall(privateHttp, request) { call ->
+                if (startupCurrent?.invoke() == false || !currentProfileLogin(admitted.login))
+                    throw HermesAuthRequiredException("Live sign-in changed")
+                call.await().use { response ->
+                    if (response.code !in 200..299 || !isDirectTlsResponse(response, target) ||
+                        response.header("Location") != null || !currentProfileLogin(admitted.login)) {
+                        throw HermesHttpException(response.code, "Private Live startup was refused")
+                    }
+                    parseObject(response, maxBytes = 1024 * 1024)
+                }
+            }
+        } else if (phoneOrigin) withContext(Dispatchers.IO) {
+            // A Live creation POST cannot be replayed by the normal 401 refresh path.
+            val login = synchronized(tokens) {
+                if (startupCurrent?.invoke() == false) throw HermesAuthRequiredException("Live sign-in changed")
+                tokens.load() ?: throw HermesAuthRequiredException("Hermes dashboard sign-in required")
+            }
+            val request = oneShotLiveRequest(scopedUrl(url, scoped = true), body, login.accessToken)
+            withPrivateCall(privateHttp, request) { call ->
+                if (startupCurrent?.invoke() == false) throw HermesAuthRequiredException("Live sign-in changed")
+                call.await().use { response ->
+                    if (response.code == 401) throw HermesAuthRequiredException("Live sign-in rejected")
+                    if (response.code !in 200..299) throw failure(url, response, read = false, bounded = true)
+                    parseObject(response, maxBytes = 1024 * 1024)
+                }
+            }
+        } else authorized(url, "POST", body, maxBytes = 1024 * 1024, startupCurrent = startupCurrent)
         val id = json.optJSONObject("session")?.optString("id").orEmpty()
         val transport = json.optJSONObject("transport")
         val answer = transport?.optString("sdp").orEmpty()
         if (!json.optBoolean("ok") || id.isBlank() || transport?.optString("type") != "webrtc" || answer.isBlank())
             throw HermesProtocolException("Live session response is incomplete; no automatic reconnect")
-        return id to answer // SDP bytes, including final CRLF, are not trimmed.
+        return LiveSessionAnswer(id, answer, com.rumi.hermesvoice.core.live.LiveWire.dialect(json)) // SDP bytes, including final CRLF, are not trimmed.
+    }
+
+    private fun oneShotLiveRequest(target: HttpUrl, body: JSONObject, token: String): Request {
+        val original = request(target, "POST", body, token)
+        val payload = checkNotNull(original.body)
+        return original.newBuilder().post(object : RequestBody() {
+            override fun contentType() = payload.contentType()
+            override fun contentLength() = payload.contentLength()
+            override fun isOneShot() = true
+            override fun writeTo(sink: okio.BufferedSink) = payload.writeTo(sink)
+        }).header("Cache-Control", "no-store").build()
     }
 
     override suspend fun transcribe(audio: ByteArray, mimeType: String): String {
@@ -273,7 +492,7 @@ class HermesDashboardClient(
             .addQueryParameter("limit", limit.coerceIn(1, 100).toString())
             .addQueryParameter("offset", offset.coerceAtLeast(0).toString())
             .build()
-        val json = authorized(url, "GET", null)
+        val json = authorized(url, "GET", null, cancelBody = order == "created")
         val rows = json.optJSONArray("sessions") ?: JSONArray()
         val sessions = (0 until rows.length()).mapNotNull { rows.optJSONObject(it)?.let(StoredSession::fromJson) }
         return StoredSessionPage(sessions, json.optInt("total", sessions.size))
@@ -344,7 +563,7 @@ class HermesDashboardClient(
     /** `PATCH /api/sessions/{id}` with `{archived}`; the profile rides in the body as the route expects. */
     override suspend fun setArchived(sessionId: String, archived: Boolean) {
         val body = JSONObject().put("archived", archived)
-        if (!profile.isNullOrBlank()) body.put("profile", profile)
+        wireProfile?.let { body.put("profile", it) }
         val json = authorized(endpoint.route("api/sessions").newBuilder().addPathSegment(sessionId).build(),
             "PATCH", body, scoped = false)
         if (!json.optBoolean("ok", false)) throw HermesProtocolException("archive update was not acknowledged")
@@ -356,19 +575,25 @@ class HermesDashboardClient(
      * main thread (NetworkOnMainThreadException), which is where ViewModel coroutines run.
      */
     private suspend fun authorized(url: HttpUrl, method: String, body: JSONObject?, scoped: Boolean = true, synthesis: Boolean = false,
-                                   maxBytes: Long = Long.MAX_VALUE, sttBoundary: Boolean = false): JSONObject =
+                                   maxBytes: Long = Long.MAX_VALUE, sttBoundary: Boolean = false, cancelBody: Boolean = false,
+                                   startupCurrent: (() -> Boolean)? = null): JSONObject =
         withContext(Dispatchers.IO) {
-            if (!synthesis && !sttBoundary && maxBytes == Long.MAX_VALUE) return@withContext authorizedOnIo(url, method, body, scoped, http, null, maxBytes, false)
+            if (!synthesis && !sttBoundary && !cancelBody && maxBytes == Long.MAX_VALUE && startupCurrent == null) return@withContext authorizedOnIo(url, method, body, scoped, http, null, maxBytes, false)
             // The synthesis request has no elapsed limit, a transcription is bounded by its caller's remaining budget or a
             // Stop, and a stored-file read (the only caller of [maxBytes]) can be stopped while its body is still
             // arriving, so their live call (a refresh round trip included) is cancelled with the coroutine: this also ends a
             // blocking body read, which coroutine cancellation alone would not.
             val current = java.util.concurrent.atomic.AtomicReference<Call?>()
             coroutineScope {
-                val watcher = launch { try { awaitCancellation() } finally { current.get()?.cancel() } }
+                // Install the catalogue guard before body I/O can block this worker. The Call
+                // remains owned through the complete success, refusal or refresh body.
+                val watcher = launch(start = if (cancelBody) kotlinx.coroutines.CoroutineStart.UNDISPATCHED else kotlinx.coroutines.CoroutineStart.DEFAULT) {
+                    try { awaitCancellation() } finally { current.get()?.cancel() }
+                }
                 try {
                     if (synthesis) authorizedOnIo(url, method, body, scoped, synthesisHttp, current)
-                    else authorizedOnIo(url, method, body, scoped, http, current, maxBytes, sttBoundary)
+                    else authorizedOnIo(url, method, body, scoped, http,
+                        current, maxBytes, sttBoundary, cancelBody, startupCurrent)
                 } finally {
                     watcher.cancel()
                 }
@@ -387,22 +612,31 @@ class HermesDashboardClient(
         http.newBuilder().readTimeout(0, java.util.concurrent.TimeUnit.MILLISECONDS).callTimeout(0, java.util.concurrent.TimeUnit.MILLISECONDS).build()
     }
 
+    private fun scopedUrl(url: HttpUrl, scoped: Boolean): HttpUrl =
+        if (scoped && wireProfile != null) url.newBuilder().addQueryParameter("profile", wireProfile).build() else url
+
     private suspend fun authorizedOnIo(url: HttpUrl, method: String, body: JSONObject?, scoped: Boolean,
                                        client: OkHttpClient, current: java.util.concurrent.atomic.AtomicReference<Call?>?,
-                                       maxBytes: Long = Long.MAX_VALUE, sttBoundary: Boolean = false): JSONObject {
-        val target = if (scoped && !profile.isNullOrBlank()) {
-            url.newBuilder().addQueryParameter("profile", profile).build()
-        } else {
-            url
+                                       maxBytes: Long = Long.MAX_VALUE, sttBoundary: Boolean = false, cancelBody: Boolean = false,
+                                       startupCurrent: (() -> Boolean)? = null): JSONObject {
+        val target = scopedUrl(url, scoped)
+        fun requireCurrentStartup() {
+            if (startupCurrent?.invoke() == false) throw HermesAuthRequiredException("Live sign-in changed")
         }
-        var session = tokens.load() ?: throw HermesAuthRequiredException("Hermes dashboard sign-in required")
+        // Bind the credential read to the Phone's captured login before attaching startup history.
+        val initial = if (startupCurrent == null) tokens.load() else synchronized(tokens) {
+            requireCurrentStartup()
+            tokens.load()
+        }
+        var session = initial ?: throw HermesAuthRequiredException("Hermes dashboard sign-in required")
         // At the speech boundary only, the request's own I/O failure (and a body cut short) is classified by type; see
         // [SttTransportClassifier]. Everything else, and every other route, keeps the plain IOException.
         val callRef = current ?: if (sttBoundary) java.util.concurrent.atomic.AtomicReference<Call?>() else null
         // A stored-file read ([maxBytes]) also answers to its caller's Stop, and its refusal is read through a small peek.
         val storedRead = maxBytes != Long.MAX_VALUE
-        val ownsCancel = sttBoundary || storedRead
+        val ownsCancel = sttBoundary || storedRead || cancelBody
         repeat(2) { attempt ->
+            requireCurrentStartup()
             val response = try {
                 execute(request(target, method, body, session.accessToken), client, callRef)
             } catch (error: IOException) {
@@ -415,9 +649,9 @@ class HermesDashboardClient(
                 when {
                     response.code == 401 && attempt == 0 -> session = refreshAfterRejection(session, callRef)
                     response.code == 401 -> throw HermesAuthRequiredException("Hermes dashboard rejected the refreshed session")
-                    response.code !in 200..299 -> throw failure(url, response, read = method == "GET", bounded = storedRead).also { if (ownsCancel) currentCoroutineContext().ensureActive() }
+                    response.code !in 200..299 -> throw failure(url, response, read = method == "GET", bounded = storedRead || cancelBody).also { if (ownsCancel) currentCoroutineContext().ensureActive() }
                     else -> return try {
-                        parseObject(response, maxBytes)
+                        parseObject(response, maxBytes).also { if (ownsCancel) currentCoroutineContext().ensureActive() }
                     } catch (error: IOException) {
                         if (ownsCancel) currentCoroutineContext().ensureActive()
                         throw sttTransportOr(error, callRef, sttBoundary)
@@ -437,6 +671,7 @@ class HermesDashboardClient(
     /** Coalesced: callers that saw the same rejected access token share one refresh round trip. */
     private suspend fun refreshAfterRejection(rejected: HermesBearerSession,
                                               call: java.util.concurrent.atomic.AtomicReference<Call?>? = null): HermesBearerSession = refreshLock.withLock {
+        val cancellation = if (call != null) currentCoroutineContext() else null
         val current = tokens.load() ?: throw HermesAuthRequiredException("Hermes dashboard sign-in required")
         if (current.provider != rejected.provider || current.userId != rejected.userId) {
             throw HermesAuthRequiredException("Hermes dashboard sign-in changed")
@@ -445,6 +680,7 @@ class HermesDashboardClient(
         // The refresh mutex coalesces this client, not a browser sign-in/sign-out. Compare and
         // commit under the token store's own monitor; never retain it over network/body reads.
         fun commitIfCurrent(refreshed: HermesBearerSession?) = synchronized(tokens) {
+            cancellation?.ensureActive()
             if (tokens.load() != current) throw HermesAuthRequiredException("Hermes dashboard sign-in changed during refresh")
             if (refreshed == null) tokens.clear() else tokens.save(refreshed)
         }
@@ -453,9 +689,17 @@ class HermesDashboardClient(
             throw HermesAuthRequiredException("Hermes dashboard session expired")
         }
         val body = JSONObject().put("refresh_token", current.refreshToken).put("provider", current.provider)
-        execute(request(endpoint.route("auth/native/refresh"), "POST", body, bearer = null), http, call).use { response ->
+        val url = endpoint.route("auth/native/refresh")
+        val binding = liveProfileLoginBinding()?.takeIf { it == current.liveProfileLogin }
+        execute(request(url, "POST", body, bearer = null), if (binding != null) privateHttp else http, call).use { response ->
             when (response.code) {
-                200 -> HermesBearerSession.fromJson(refreshBody(response, call)).also(::commitIfCurrent)
+                200 -> {
+                    if (binding != null && !isDirectTlsResponse(response, url))
+                        throw HermesProtocolException("native refresh did not use the configured HTTPS endpoint")
+                    val refreshed = HermesBearerSession.fromJson(refreshBody(response, call))
+                    val sameIdentity = current.provider == refreshed.provider && current.userId == refreshed.userId
+                    refreshed.copy(liveProfileLogin = binding.takeIf { sameIdentity }).also(::commitIfCurrent)
+                }
                 400, 401 -> {
                     commitIfCurrent(null)
                     throw HermesAuthRequiredException("Hermes dashboard session expired; sign in again")
@@ -475,10 +719,44 @@ class HermesDashboardClient(
 
     private fun request(url: HttpUrl, method: String, body: JSONObject?, bearer: String?): Request = Request.Builder()
         .url(url)
-        .method(method, body?.toString()?.toRequestBody(JSON))
+        .method(method, serializeRequestBody(url, method, body)?.toRequestBody(JSON))
         .header("Accept", "application/json")
-        .apply { if (bearer != null) header("Authorization", "Bearer $bearer") }
+        .apply {
+            if (bearer != null) header("Authorization", "Bearer $bearer")
+        }
         .build()
+
+    private fun serializeRequestBody(url: HttpUrl, method: String, body: JSONObject?): String? {
+        val serialized = body?.toString() ?: return null
+        val report = livePostHistoryCounts ?: return serialized
+        if (method == "POST" && url.encodedPath == endpoint.route("api/audio/voice-live/session").encodedPath) {
+            runCatching {
+                val history = JSONObject(serialized).getJSONArray("history")
+                var developer = 0
+                var user = 0
+                var assistant = 0
+                var duplicates = 0
+                var previous: LiveTextMessage? = null
+                for (index in 0 until history.length()) {
+                    val row = history.getJSONObject(index)
+                    val role = row.getString("role")
+                    when (role) {
+                        "developer" -> developer++
+                        "user" -> user++
+                        "assistant" -> assistant++
+                    }
+                    val current = LiveTextMessage(role, LiveStartupBudget.text(row))
+                    if (previous?.let { LiveReplayOverlap.same(it, current) } == true) duplicates++
+                    previous = current
+                }
+                val priorVoice = history.optJSONObject(0)?.takeIf { it.optString("role") == "developer" }
+                    ?.let { LivePriorVoice.entries(LiveStartupBudget.text(it)) }.orEmpty()
+                report(LivePostHistoryCounts(developer, user, assistant, duplicates,
+                    priorVoice.count { it.role == "user" }, priorVoice.count { it.role == "assistant" }))
+            }
+        }
+        return serialized
+    }
 
     private fun parseObject(response: Response, maxBytes: Long = Long.MAX_VALUE): JSONObject = try {
         JSONObject(if (maxBytes == Long.MAX_VALUE) response.body?.string().orEmpty() else boundedText(response, maxBytes))
@@ -487,10 +765,10 @@ class HermesDashboardClient(
     }
 
     /**
-     * The body as text, refusing (before holding more than [maxBytes]) anything larger: a stored file is never read unbounded.
-     * Only stored files are read this way, and their JSON is [maxBytes] only when the file itself passes the preview limit.
+     * Refuse a bounded JSON reply once its byte limit is exceeded.
      */
-    private fun boundedText(response: Response, maxBytes: Long): String {
+    private fun boundedText(response: Response, maxBytes: Long,
+                            strictUtf8: Boolean = false): String {
         val body = response.body ?: return ""
         if (body.contentLength() > maxBytes) throw previewTooLarge()
         val source = body.source()
@@ -499,7 +777,9 @@ class HermesDashboardClient(
             if (source.read(buffer, 8192) == -1L) break
         }
         if (buffer.size > maxBytes) throw previewTooLarge()
-        return buffer.readUtf8()
+        return if (strictUtf8)
+            Charsets.UTF_8.newDecoder().decode(java.nio.ByteBuffer.wrap(buffer.readByteArray())).toString()
+        else buffer.readUtf8()
     }
 
     private fun previewTooLarge() = StoredFileTooLargeException(
@@ -617,11 +897,11 @@ class HermesDashboardClient(
     }
 
     private fun failure(url: HttpUrl, response: Response, read: Boolean = false, bounded: Boolean = false): HermesHttpException {
+        val path = url.encodedPath
         val retryAfter = retryAfterMillis(response)
         val detail = runCatching {
             JSONObject(if (bounded) response.peekBody(ERROR_BODY_BYTES).string() else response.body?.string().orEmpty()).optString("detail")
         }.getOrNull()
-        val path = url.encodedPath
         // Only the transcription route carries the speech envelope, and only an allowlisted code is taken from it: the
         // server's wording is replaced by the fixed text of that code, never shown. Any other detail on that route (a
         // legacy or proxy answer) is dropped too: it may carry a URL, token or path and must not reach a message or UI.
@@ -645,6 +925,7 @@ class HermesDashboardClient(
     }
 
     companion object {
+        internal const val PROFILE_READ_MS = 15_000L
         const val MAX_TRANSCRIBE_BYTES = 25 * 1024 * 1024
         private const val MIB = 1024 * 1024
         private const val DOWNLOAD_BUFFER = 64 * 1024

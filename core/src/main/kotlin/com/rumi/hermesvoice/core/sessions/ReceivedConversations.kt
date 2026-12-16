@@ -127,6 +127,26 @@ class ReceivedConversations(private val store: KeyValueStore, private val namesp
         val rows=view(ns).getJSONObject("sessions").optJSONObject(id)?.optJSONObject("rows")?:return false
         return rows.keys().asSequence().any { rows.getJSONObject(it).let { row -> !row.optBoolean("read") && !row.optBoolean("baseline") && !displayHidden(ns,id,row) } }
     }
+    /** R92/R102: the unread mark and arrival time of every listed conversation from ONE namespace read and one snapshot (a list revision
+     *  decorates the whole list without an exact sign-in check per row). Same meaning as [unread] and [receivedAt]. */
+    fun overview(ids:Collection<String>):Map<String,Pair<Boolean,Double>> {
+        val ns=namespace()?:return emptyMap()
+        val sessions=view(ns).getJSONObject("sessions")
+        return ids.associateWith { id ->
+            val s=sessions.optJSONObject(id)
+            val rows=s?.optJSONObject("rows")
+            val unread=rows!=null && rows.keys().asSequence().any { rows.getJSONObject(it).let { row -> !row.optBoolean("read") && !row.optBoolean("baseline") && !displayHidden(ns,id,row) } }
+            unread to (s?.optDouble("received",0.0)?:0.0)
+        }
+    }
+    /** R92/R102: whether [displayed] of [visible] would mark anything read, from the published immutable snapshot alone: no namespace
+     *  read, no monitor, no transaction. A display of rows already read is then a no-op (still a success, as [displayed] says). With no
+     *  published snapshot of [ns] the answer is true (the transaction decides). */
+    fun displayChanges(ns:String,id:String,visible:List<HistoryMessage>):Boolean {
+        val snapshot=hint?.takeIf { it.optString("scope")==ns }?:return true
+        val rows=snapshot.optJSONObject("sessions")?.optJSONObject(id)?.optJSONObject("rows")?:return false
+        return visible.any { m -> rows.optJSONObject(identity(ns,id,m.rowId,m.messageUid))?.let { !it.optBoolean("read") }==true }
+    }
     /** Exact canonical-origin metadata may arrive after a generic history observation/Phone post.
      * Live Watch custody outranks an inferred legacy route, but never another proven original node. */
     @Synchronized fun expect(id:String,rowId:Long,watchNode:String?=null,quiet:Boolean?=null,watchReceipt:Boolean=false):Boolean {
@@ -218,6 +238,26 @@ class ReceivedConversations(private val store: KeyValueStore, private val namesp
             s.optJSONObject("live_watch_nodes")?.remove(it.toString())
         }
         return commit(ns,r)
+    }
+    /**
+     * C138 (review137 F1): the awaited final addresses ([expect]) of [id] that the server's own page shows can never become a reply this phone
+     * receives: a row the page returned ([rawIds]) that is not a received reply on it ([shown]): a row of an internal or hidden kind, a silent
+     * control, a tool step, a row of another role or without text, or a finish that is not a reply. Each is no longer awaited (no alert is owed
+     * for it; a kept row is not changed). An address the page did not return stays awaited. Call after [ingest] of the same page (a received
+     * reply at an awaited address is consumed there). The settled addresses (empty: none), or null when the change could not be saved.
+     */
+    @Synchronized fun settleUnreceivable(id:String,rawIds:List<Long>,shown:List<HistoryMessage>):List<Long>? {
+        val ns=namespace()?:return null;val r=root(ns)
+        val s=r.getJSONObject("sessions").optJSONObject(id)?:return emptyList()
+        val a=s.optJSONArray("expected")?:return emptyList()
+        val expected=(0 until a.length()).map { a.getLong(it) }
+        if(expected.isEmpty()) return emptyList()
+        val returned=rawIds.toHashSet();val receivable=shown.filter { it.received }.map { it.rowId }.toHashSet()
+        val settled=expected.filter { it in returned && it !in receivable }
+        if(settled.isEmpty()) return emptyList()
+        s.put("expected",JSONArray(expected.filter { it !in settled }))
+        settled.forEach { k -> listOf("expected_nodes","origin_quiet","live_watch_nodes").forEach { s.optJSONObject(it)?.remove(k.toString()) } }
+        return if(commit(ns,r)) settled else null
     }
     /** Capacity only. A positively hidden row can never be read, and it is never pending, so the disposal rule above
      * cannot free it. When nothing else is disposable the oldest one is dropped, unchanged, to make room. A row the

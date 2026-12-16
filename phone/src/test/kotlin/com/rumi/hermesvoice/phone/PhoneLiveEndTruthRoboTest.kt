@@ -42,11 +42,13 @@ class PhoneLiveEndTruthRoboTest : PhoneNavRoboBase() {
     private val media = ArrayList<Media>()
     private val lost = ArrayList<() -> Unit>()
     private val held = CountDownLatch(1); private val release = CountDownLatch(1)
+    private var startsSession = true
     @Volatile private var now = 1_000L
     private inner class Media : LiveTransport {
         @Volatile var event: ((String) -> Unit)? = null
         override suspend fun connect(history: JSONArray, event: (String) -> Unit) {
             this.event = event
+            if (!startsSession) kotlinx.coroutines.awaitCancellation()
             event("{\"type\":\"session.started\",\"session\":{\"id\":\"live-end-truth\"}}")
         }
         override fun send(json: String) = true
@@ -124,6 +126,7 @@ class PhoneLiveEndTruthRoboTest : PhoneNavRoboBase() {
     @Test fun L27_04_aWatchCallsSetupFailureIsNotPaintedAsThePhoneUsersFailedAction() {
         pairWatch(); titled("Alpha", "alpha")
         showing()
+        startsSession = false // R146 T1: no effect on this Watch-origin call (its transport is the real WatchLiveTransport, not this fixture's media); it stays genuinely unstarted because that transport awaits the Watch's "connected"
         fake.failListFromOffset = 0
         fromWatch("start")
         assertTrue("the Watch call failed in its setup", await(20_000) {

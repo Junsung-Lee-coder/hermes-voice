@@ -12,6 +12,7 @@ import com.google.android.gms.tasks.TaskCompletionSource
 import com.google.android.gms.tasks.Tasks
 import com.google.android.gms.wearable.*
 import com.rumi.hermesvoice.core.diag.DiagCode
+import com.rumi.hermesvoice.core.live.WatchDirectLive
 import com.rumi.hermesvoice.core.live.LiveDialogue
 import com.rumi.hermesvoice.core.live.LiveWire
 import com.rumi.hermesvoice.core.live.WatchLiveWire
@@ -154,16 +155,20 @@ class WatchDirectNetworkR42RoboTest {
         live.toggle();idle()
         val start=v1().last{it.optString("op")=="start"};id=start.getString("id");return start
     }
-    private fun openDirect(muted:Boolean=false){phone("open",JSONObject().put("direct",true).put("muted",muted).put("private",false).toString())}
+    private fun openDirect(muted: Boolean = false, framelessControl: Boolean = false) {
+        val options = JSONObject().put("direct", true).put("muted", muted).put("private", false)
+        if (framelessControl) options.put(WatchDirectLive.FRAMELESS_CONTROL, true)
+        phone("open", options.toString())
+    }
     /** Talk, the Phone's direct open, and the Watch's own offer handed to the Phone. */
-    private fun offered(muted:Boolean=false):Peer{
+    private fun offered(muted: Boolean = false, framelessControl: Boolean = false): Peer {
         val start=talk();assertEquals("an ordinary Watch Start tells the Phone direct media is possible",true,start.opt("direct"))
-        openDirect(muted)
+        openDirect(muted, framelessControl)
         assertTrue("the Watch made its own offer and handed it to the Phone",await{ops("offer").isNotEmpty()})
         return peers.single()
     }
-    private fun connected():Peer{
-        val peer=offered()
+    private fun connected(framelessControl: Boolean = false): Peer {
+        val peer = offered(framelessControl = framelessControl)
         phone("answer",PROVIDER_ANSWER);assertTrue("the Watch reports its peer negotiated",await{ops("connected").isNotEmpty()})
         provider(peer,started());assertTrue(await{ops("event").any{JSONObject(it.body).optString("type")=="session.started"}})
         return peer
@@ -172,6 +177,35 @@ class WatchDirectNetworkR42RoboTest {
         verify(exactly=0){connectivity.requestNetwork(any<NetworkRequest>(),any<ConnectivityManager.NetworkCallback>())}
         verify(exactly=0){connectivity.registerNetworkCallback(any<NetworkRequest>(),any<ConnectivityManager.NetworkCallback>())}
         verify(exactly=0){connectivity.bindProcessToNetwork(any())}
+    }
+
+    private val framelessEvents = listOf(
+        """{"type":"delegation.created","item":{"id":"d","type":"delegation","target":"client"}}""",
+        """{"type":"session.context.appended","start_ms":3,"end_ms":4}""",
+        """{"type":"delegation.context.appended","extra":true}""",
+    )
+
+    @Test fun framelessControlUsesTheOptedInRelayAndTheSameOutboundDataChannel() {
+        val peer = connected(framelessControl = true)
+        val before = ops("event").size
+        framelessEvents.forEach { provider(peer, it) }
+        val error = """{"type":"error","error":{"type":"invalid_request_error"}}"""
+        provider(peer, error)
+        assertTrue(await { ops("event").size >= before + 4 })
+        assertEquals(framelessEvents + error, ops("event").drop(before).map { it.body })
+        val command = LiveWire.append("commentary", "d", "reply", com.rumi.hermesvoice.core.live.LiveDialect.FRAMELESS).single()
+        phone("send", command)
+        assertTrue(await { peer.toProvider.contains(command) })
+    }
+
+    @Test fun framelessControlIsOmittedWhenThePhoneDidNotOptIn() {
+        val peer = connected()
+        val before = ops("event").size
+        framelessEvents.forEach { provider(peer, it) }
+        val error = """{"type":"error","error":{"type":"invalid_request_error"}}"""
+        provider(peer, error)
+        assertTrue(await { ops("event").size > before })
+        assertEquals(listOf(error), ops("event").drop(before).map { it.body })
     }
 
     @Test fun W01_anOrdinaryWatchCallRunsItsOwnPeerOverTheBluetoothDefaultNetworkAndHandsOnlyTheOfferToThePhone(){

@@ -65,6 +65,9 @@ interface WakeDevicePort {
      * as a later reply) may start using this device's microphone or speaker meanwhile.
      */
     fun holdMicrophone(held: Boolean) {}
+
+    /** A matched phrase could no longer hand off. Only a fixed reason reaches the platform. */
+    fun handoffBlocked(reason: String) {}
 }
 
 /**
@@ -167,19 +170,18 @@ class WakeDeviceController(
     private var captureOwner: Any? = null
 
     /**
-     * A Live replacement has no recorder completion. Its owner calls this settlement only after
-     * that Live microphone has stopped, before publishing idle. This is local handoff custody,
-     * NOT proof of request acceptance: Live retains all claim consumption/refusal/uncertainty
-     * authority. A stale completion can never settle a later capture or return a claim.
+     * Transfers claim custody to the Live caller, which already has the claim ID. From here only
+     * Live may return an unsent claim. The settlement ends local capture ownership after Live's
+     * microphone has stopped, before publishing idle. It cannot settle a later capture.
      */
     fun liveCaptureSettlement(): () -> Unit {
         val owner = captureOwner
+        if (owner != null && capturing) forgetClaim()
         return { step {
             if (owner != null && captureOwner === owner && capturing) {
                 capturing = false
                 captureOwner = null
                 acceptedWithCharging = false
-                forgetClaim()
             }
         } }
     }
@@ -530,6 +532,12 @@ class WakeDeviceController(
     fun onHandoffDue(captureIdle: Boolean): Boolean = step {
         // The handoff was accepted when it was scheduled (under a granted claim where one was needed): it does not ask the current settings again.
         if (!handoffGate.claim(handoffGeneration, generation, resumed, captureIdle)) {
+            port.handoffBlocked(when {
+                !resumed -> "not_present"
+                !captureIdle -> "capture_busy"
+                handoffGeneration != generation -> "stale_generation"
+                else -> "cancelled"
+            })
             if (!capturing) releaseClaim()
             return@step false
         }
@@ -559,7 +567,10 @@ class WakeDeviceController(
     }
 
     private fun onHandoff(generation: Long, handoff: WakeOutcome.Handoff) {
-        if (!enabledHere || !resumed) return releaseUnacceptedClaim()
+        if (!enabledHere || !resumed) {
+            port.handoffBlocked(if (!enabledHere) "wake_disabled" else "not_present")
+            return releaseUnacceptedClaim()
+        }
         // The phrase is heard: the microphone is this episode's before anything is held, cued or recorded.
         holdMicrophone()
         if (arbitrated) {
@@ -574,7 +585,14 @@ class WakeDeviceController(
     }
 
     private fun proceed(generation: Long, handoff: WakeOutcome.Handoff) {
-        if (!enabledHere || !resumed || generation != this.generation) return releaseUnacceptedClaim()
+        if (!enabledHere || !resumed || generation != this.generation) {
+            port.handoffBlocked(when {
+                !enabledHere -> "wake_disabled"
+                !resumed -> "not_present"
+                else -> "stale_generation"
+            })
+            return releaseUnacceptedClaim()
+        }
         acceptedWithCharging = chargingOverride
         port.wakeAccepted()
         when (handoff.contract) {

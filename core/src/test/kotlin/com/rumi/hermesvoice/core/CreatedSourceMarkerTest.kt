@@ -321,7 +321,7 @@ class CreatedSourceMarkerTest {
         assertEquals("discord", h.fake.rows.getValue(tip).createdSource)
         val listed = list()
         assertEquals(listOf(tip), listed.map { it.stored.id })
-        assertEquals(listOf(first.copy(storedSessionId = tip)), h.registry.all())
+        assertEquals(listOf(first.copy(storedSessionId = tip, formerIds = listOf("disc-1"))), h.registry.all())
         assertTrue(send(tip) is ChatSendResult.Replied)
         assertEquals(listOf(tip to "ping"), h.fake.prompts.toList())
         assertTrue(runBlocking { repo.history(tip) }.messages.any { it.text == "hello from discord" })

@@ -42,16 +42,24 @@ object SettingsHelp {
 
     fun liveIdle() = HelpTopic("live_idle", "Live idle grace", listOf(
         "Choose every whole second from 1 through 60; default 10 seconds. Phone owns the saved setting and syncs it to Watch. Changing or restoring it never starts a call.",
-        "Genuine user speech and Live output keep dialogue active. Silent Hermes work, polling and keepalives do not. Each call also has a five-minute absolute cap.",
-        "After automatic idle suspension, an authorized late answer can start Live and the originating device microphone automatically so you can answer immediately. Explicit End, Stop following, OFF, sign-out, target/account changes or lost private output revoke this permission. Permission/background refusal keeps the answer in chat with an actionable status, not TTS.",
-        "Automatic microphone continuation belongs to the running app processes and validated conversation/follow window. It reopens the originating device microphone only after its permission, foreground and audio-route admission. A Watch reply never opens the Phone microphone."
+        "Genuine user speech and Live output keep dialogue active. Silent Hermes work, polling and keepalives do not. Each call also has a 30-minute absolute cap, including setup.",
+        "Hanging up (Talk, End Live, the notification's Stop, Watch's end) closes the microphone and media at once and doesn't cancel work already delegated. The routing agent's handoff and every later reply in the conversation that took the work can reopen Live on the device that delegated it, on a new connection, within the Follow for window. It's told as that conversation's reply. If two devices delegated to one conversation, a later reply goes to the one that delegated last. Replies in other conversations don't reopen it.",
+        "After automatic idle suspension, a new final answer in the conversation the call was following can also reopen Live, as long as the call has no delegated work still out.",
+        "While Live is on, a notification-backed service keeps the app receiving replies, and a call's end leaves it running. It starts no call or microphone by itself. Reopening needs Android's admission and the audio route at that moment, so it isn't guaranteed. When it can't reopen, what wasn't spoken stays as on-screen text and a notification, and it's tried again on a new result or when you open the app; Talk on that device hears it. Watch work never opens the Phone microphone.",
+        "That device's Live OFF, a headset privacy change, sign-out or an account change take the authority back, and a request not yet sent is reported as not submitted. Navigating, and the background relay's or standby's Stop, don't cancel delegated work.",
+    ))
+
+    fun lateReplyLiveMic() = HelpTopic("late_reply_live_mic", "늦은 답변 재생 시 Live 마이크 켜기", listOf(
+        "OFF, the default: an eligible reply that arrives after a call plays through Live with no Live microphone, and nothing you say reaches Live. If the latest delivered request observed by this Phone was typed, session replies stay text-only even with Live ON. Turning this off during an eligible playback stops its microphone; the reply keeps playing.",
+        "ON: that playback also opens the Live microphone, so you can answer, under the current permission and private-audio rules. Without them it plays with no microphone.",
+        "This doesn't change a call you start with Talk or a wake phrase, or wake-phrase listening. Changing it starts nothing. Live uses the setting from this Phone on the Watch too.",
     ))
 
     fun live(device: String) = HelpTopic("${device.lowercase()}_live_enabled", "$device Live", listOf(
         "OFF keeps recording, transcription, Hermes and reply speech unchanged. ON makes this device’s Talk and enabled microphone entrypoints use Live. Changing the setting never starts the microphone. Phone and Watch modes are independent.",
         "Live sends audio to OpenAI and is billed while connected, including silence and mute. The host keeps the API key. End stops Live audio, not an already submitted Hermes task. Connections are not retried automatically.",
-        "Live discusses which eligible conversation you mean instead of using the hidden Hermes router. Say the conversation’s title or alias; the app checks it and sends the request once, without a Phone tap. Only its visible recent messages and arriving replies go to Live; canonical history, alerts and unread remain separate. Live uses no separate TTS. End explicitly revokes automatic late-answer microphone continuation.",
-        if (device == "Watch") "Watch Live uses real Watch microphone/speaker audio through the paired Wear channel. The Phone owns provider media/network using Phone Wi-Fi or cellular; Watch does not need its own internet. Phone Live mode may be OFF, and this relay never uses the Phone microphone or input permission. No backend key is stored on Watch. A private Phone headset has exclusive output priority: Watch microphone and work continue, while provider audio plays only on that Phone headset. Output admission failure retains input/text and never enables a public speaker. Phone/relay loss stops Live without direct-Watch, Phone-mic or TTS fallback. Say the conversation for a request; Phone checks it and sends it." else "Private headset output needs a positively confirmed Android communication route. If unavailable or disconnected, Live stops without a speaker fallback."
+        "Live uses this account's registered routing agent to normalize the request and choose an eligible conversation, ask a question or find no work. The app rechecks the agent's destination and sends only its normalized request once; the role-labelled transcript remains separate context. Live can discuss small talk and simple questions directly. Only the bound conversation's visible recent messages and arriving replies go to Live; canonical history, alerts and unread remain separate. Live uses no separate TTS. End stops this call's audio; replies from a conversation that took work can still come back, as Live idle grace explains.",
+        if (device == "Watch") "Watch Live uses real Watch microphone/speaker audio. An ordinary call runs on its own WebRTC connection from the Watch, over the Watch's default internet route (Bluetooth through the Phone, Wi-Fi or LTE); the Phone keeps the sign-in and asks for the session. With a private or headset route the call uses the paired Wear channel and the Phone's network instead; a failed direct call never falls back to that relay. Phone Live mode may be OFF, and a Watch call never uses the Phone microphone or input permission unless you chose a verified Phone headset input. No backend key is stored on Watch. A private Phone headset has exclusive output priority: Watch microphone and work continue, while provider audio plays only on that Phone headset. Output admission failure retains input/text and never enables a public speaker. Phone/relay loss stops Live without direct-Watch, Phone-mic or TTS fallback. You don't need to name a conversation or use a set sentence; the routing agent chooses it and Phone rechecks that choice before sending." else "Private headset output needs a positively confirmed Android communication route. If unavailable or disconnected, Live stops without a speaker fallback."
     ))
 
     fun spokenReplies() = HelpTopic(SPOKEN_REPLIES, "Spoken replies", listOf(
@@ -140,21 +148,23 @@ object SettingsHelp {
                 "One that arrived must get a free speaker within 10 minutes of arriving (plus up to 3 seconds for a listening window " +
                 "to close). Once it plays, no total time cuts a long reply. Preparing its speech has no time limit: it ends with the " +
                 "audio, an error, a disconnect or Stop. On the Watch, playback that doesn't advance for about 30 seconds is given up on.",
-            "Turning this off, the background relay's Stop, or background listening's Stop ends it and every waiting reply.",
+            "Turning this off, the background relay's Stop, or background listening's Stop ends it and every waiting reply. Work delegated from a Live call isn't cancelled by any of them.",
+            "The same duration is how long work delegated from a Live call can reopen Live after the call ends. After $window its " +
+                "results stay in the conversation and in notifications. Reopening also needs Android's admission and the audio route at that moment, which isn't guaranteed. By default it plays with no Live microphone.",
         ))
     }
 
     fun routing() = HelpTopic(ROUTING, "Voice routing", listOf(
-        "On (the default): Hermes picks the conversation for each voice request, or creates one when none fits.",
-        "Off: a voice request goes to the conversation open on the device you spoke to (this phone's Chat, or the conversation " +
-            "open on the Watch). With none open, nothing is sent and you're asked to open one.",
+        "A regular voice request goes directly to the conversation selected when you start on that phone or Watch. " +
+            "If the selection changes or becomes unavailable before delivery, the request is stopped.",
+        "With no conversation selected, On (the default) lets Hermes pick or create one. With Off, nothing is sent and you're asked to select a conversation.",
         "This is one setting on this phone for both devices.",
     ))
 
     fun phoneNavigation() = HelpTopic(PHONE_NAVIGATION, "Open the routed conversation on this phone", listOf(
         "Off by default. When on, once a voice request has been delivered, this phone shows the conversation it went to " +
             "(only while this app is open; the Watch keeps its own conversation unless the Watch option below is on).",
-        "Only used while routing is on. Your choice is kept while routing is off.",
+        "Only used while routing is on. It applies when the router picks or creates a conversation. Your choice is kept while routing is off.",
     ))
 
     fun watchNavigation() = HelpTopic(WATCH_NAVIGATION, "Open the routed conversation on Watch", listOf(
@@ -166,7 +176,7 @@ object SettingsHelp {
         "Nothing is opened and the screen doesn't wake: the Watch's conversation list and chat show it the next time you look. " +
             "If you pick a conversation or change screens on the Watch after speaking, your choice stays and the late move is " +
             "ignored; so is one from an older request, a repeated one, or one after Stop.",
-        "Only used while routing is on. Your choice is kept while routing is off. The Watch remembers the selection only while " +
+        "Only used while routing is on. It applies when the router picks or creates a conversation. Your choice is kept while routing is off. The Watch remembers the selection only while " +
             "its app process runs: after the Watch app is restarted, no conversation is selected.",
     ))
 
@@ -264,7 +274,7 @@ object SettingsHelp {
             "and is never spoken over another audio, and it isn't dropped.",
         "Stop on a request (the Stop beside it, or cancelling a queued one) ends only that request. The Stop on the Watch, the " +
             "notification's Stop and turning \"Speak later replies\" off keep ending everything of that device or feature at once.",
-        "A long reply is not cut by a total time limit. Waiting for Hermes to answer ends after 15 minutes without any new " +
+        "A long reply is not cut by a total time limit. Waiting for Hermes to answer ends after 30 minutes without any new " +
             "response from Hermes: each new response restarts that time, a keep-alive signal doesn't. Preparing the speech has no " +
             "time limit: it ends with the audio, an error, a disconnect or Stop. On the Watch, playback that doesn't advance for " +
             "about 30 seconds is given up on (a Watch that reports no playback progress gets a limit based on the clip's size " +

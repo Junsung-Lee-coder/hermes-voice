@@ -59,7 +59,11 @@ class PhoneDiagnostics(private val app: PhoneApp) {
     private val client = DiagWatchClient { bytes ->
         val node = watchNode() ?: return@DiagWatchClient false
         askedNode = node
-        val path = if (DiagWire.decodeRequestAny(bytes)?.first == DiagWireV2.SCHEMA) WatchLinkPaths.DIAG_REQUEST_V2 else WatchLinkPaths.DIAG_REQUEST
+        val path = when (DiagWire.decodeRequestAny(bytes)?.first) {
+            DiagWireV2.SCHEMA_3 -> WatchLinkPaths.DIAG_REQUEST_V3
+            DiagWireV2.SCHEMA -> WatchLinkPaths.DIAG_REQUEST_V2
+            else -> WatchLinkPaths.DIAG_REQUEST
+        }
         Wearable.getMessageClient(app).sendMessage(node, path, bytes).await()
         true
     }

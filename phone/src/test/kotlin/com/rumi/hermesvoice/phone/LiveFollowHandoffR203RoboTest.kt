@@ -61,7 +61,9 @@ class LiveFollowHandoffR203RoboTest : PhoneRoboBase() {
             if (holdPoll == id && app.live.state.value.active) { holdPoll = null; pollEntered.countDown(); pollGate.await(15, TimeUnit.SECONDS) }
             0
         }
-        app.settings.saveWatchSettings(WatchSettings(phoneLiveEnabled = true))
+        // These resumes are about the microphone: the owner's late-reply opt-in, under current admission.
+        app.live.backgroundMicAdmitted = { true }
+        app.settings.saveWatchSettings(WatchSettings(phoneLiveEnabled = true, lateReplyLiveMic = true))
     }
     @After fun tearDown() { pollGate.countDown(); app.live.end(); settle(); baseTearDown() }
     private fun ready(target: String) {

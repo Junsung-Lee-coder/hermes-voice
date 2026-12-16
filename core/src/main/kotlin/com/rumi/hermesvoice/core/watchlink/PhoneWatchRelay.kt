@@ -235,7 +235,7 @@ class WatchTurnIntake(
     private val diag: DiagLog? = null,
     /** Where a final "not sent" state is kept until the originating Watch acknowledges it; null: it is only sent once. */
     private val failures: WatchFailureOutbox? = null,
-    /** The Phone's routing switch for an upload, read when it arrives (routing off uses the Watch's selection). Last, so it is the trailing lambda. */
+    /** The Phone's routing switch for an upload, read when it arrives and the Watch has no selection. Last, so it is the trailing lambda. */
     private val routing: (WatchTurnUpload) -> TurnRouting = { TurnRouting.Model },
 ) {
     /**
@@ -292,7 +292,9 @@ class WatchTurnIntake(
         return TurnStateMessage(turnId, "done", text, true, replay = !heard).encode()
     }
 
-    suspend fun onTurnChannel(path: String, bytes: ByteArray?, transport: WatchTransport): VoiceTurnOutcome? {
+    suspend fun onTurnChannel(path: String, bytes: ByteArray?, transport: WatchTransport,
+                              captureCurrent: (WatchTurnUpload) -> Boolean = { true },
+                              deliveryCurrent: suspend (WatchTurnUpload) -> Boolean = { true }): VoiceTurnOutcome? {
         val upload = try {
             if (bytes == null) throw LinkProtocolException("recording transfer failed or too large")
             WatchTurnUpload.fromFrame(path, LinkFrame.decode(bytes))
@@ -305,6 +307,11 @@ class WatchTurnIntake(
                 runCatching { transport.sendMessage(WatchLinkPaths.STATE, TurnStateMessage(turnId, "rejected", detail, true).encode()) }
             }
             return null
+        }
+        if (!captureCurrent(upload)) {
+            val outcome = VoiceTurnOutcome.NotAdmitted(TurnRouting.SELECTION_EXPIRED)
+            retainFailure(upload.turnId, transport, VoiceOutcomeText.describe(outcome))
+            return outcome
         }
         val states = Channel<TurnStateMessage>(Channel.UNLIMITED)
         val navigations = Channel<WatchNavigation>(Channel.UNLIMITED)
@@ -328,7 +335,7 @@ class WatchTurnIntake(
             }
 
             // Only the destination's acceptance of the transcript moves the Watch (not the router's decision, the acknowledgement
-            // or a failure), only for a routed request (routing off already used the Watch's own selection), and only while the
+            // or a failure), only for a routed request (direct delivery already used the Watch's own selection), and only while the
             // choice held when the request was accepted and still holds now. An upload without a generation (an older Watch) is not told.
             override fun onDelivered(route: AssembledRoute) {
                 submitting = true
@@ -341,7 +348,7 @@ class WatchTurnIntake(
         }
         origins[upload.turnId] = transport.nodeId
         return try {
-            relay(upload, transport, states, navigations, listener)
+            relay(upload, transport, states, navigations, listener, deliveryCurrent)
         } catch (cancelled: CancellationException) {
             // The turn was stopped on the Phone (its background relay was stopped): the Watch is told, so it does not wait on.
             withContext(NonCancellable) {
@@ -362,7 +369,8 @@ class WatchTurnIntake(
     }
 
     private suspend fun relay(upload: WatchTurnUpload, transport: WatchTransport, states: Channel<TurnStateMessage>,
-                              navigations: Channel<WatchNavigation>, listener: VoiceTurnListener): VoiceTurnOutcome =
+                              navigations: Channel<WatchNavigation>, listener: VoiceTurnListener,
+                              deliveryCurrent: suspend (WatchTurnUpload) -> Boolean): VoiceTurnOutcome =
         coroutineScope {
             val forwarder = launch {
                 for (state in states) runCatching { transport.sendMessage(WatchLinkPaths.STATE, state.encode()) }
@@ -375,7 +383,7 @@ class WatchTurnIntake(
                 orchestrator.run(VoiceTurnRequest(upload.turnId, VoiceOrigin.WATCH, upload.audio, upload.mimeType,
                     WatchPlaybackSink(transport, acks, diag = diag), listener, recognizedText = upload.recognizedText,
                     wakeTurn = upload.trigger == TurnTrigger.WAKE_PHRASE, wakeClaimId = upload.wakeClaimId,
-                    originNodeId = transport.nodeId, routing = routing(upload)))
+                    originNodeId = transport.nodeId, routing = routing(upload), deliveryCurrent = { deliveryCurrent(upload) }))
             } finally {
                 states.close()
                 navigations.close()
@@ -406,6 +414,8 @@ class WatchTurnIntake(
 object VoiceOutcomeText {
     /** The start of every status that says the request never left the Phone. */
     const val NOT_SENT = "Not sent"
+    private const val SELECTION_EXPIRED_TEXT =
+        "Not sent: the conversation selection or sign-in changed or couldn't be verified. Try again"
 
     fun describe(outcome: VoiceTurnOutcome): String = when (outcome) {
         is VoiceTurnOutcome.Completed ->
@@ -425,7 +435,8 @@ object VoiceOutcomeText {
                 outcome.possiblySent -> "Acceptance uncertain: check the conversation. Do not retry this request"
                 outcome.authRequired -> "$head: sign in on the phone"
                 outcome.reason == TurnRouting.TARGET_UNAVAILABLE ->
-                    "Not sent: routing is off and the selected conversation isn't available. Select another"
+                    "Not sent: the selected conversation isn't available. Select another"
+                outcome.reason == TurnRouting.SELECTION_EXPIRED -> SELECTION_EXPIRED_TEXT
                 outcome.diagCause == com.rumi.hermesvoice.core.diag.DiagCause.STT_UNAVAILABLE ->
                     "$head: the speech server stayed unavailable; the recording was discarded. Say it again"
                 else -> com.rumi.hermesvoice.core.diag.DiagLabels.detail(outcome.diagStage, outcome.diagCause)
@@ -436,6 +447,7 @@ object VoiceOutcomeText {
         is VoiceTurnOutcome.Duplicate -> "Duplicate turn ignored"
         is VoiceTurnOutcome.NotAdmitted ->
             if (outcome.reason == TurnRouting.NO_TARGET) "Not sent: routing is off. Open a conversation first"
+            else if (outcome.reason == TurnRouting.SELECTION_EXPIRED) SELECTION_EXPIRED_TEXT
             else if (outcome.reason == "wake_claim_missing") "Not sent: the wake settings changed while you spoke. Say it again"
             else if (outcome.reason.startsWith("wake_claim")) "Not sent: the wake phrase was answered elsewhere or timed out. Say it again"
             else "Not sent: ${outcome.reason.take(120)}"

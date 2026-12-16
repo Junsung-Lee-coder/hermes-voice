@@ -162,6 +162,8 @@ data class WatchSettings(
     val phoneLiveEnabled: Boolean = false,
     val watchLiveEnabled: Boolean = false,
     val liveIdleSeconds: Int = 10,
+    /** An automatic late-reply playback may also resume the conversational microphone. Default OFF, and never inferred from any other setting: OFF plays with no Live capture. */
+    val lateReplyLiveMic: Boolean = false,
 ) {
     init {
         require(liveIdleSeconds in 1..60) { "Live idle grace must be 1–60 seconds" }
@@ -237,6 +239,7 @@ data class WatchSettings(
         .put("phone_live_enabled", phoneLiveEnabled)
         .put("watch_live_enabled", watchLiveEnabled)
         .put("live_idle_seconds", liveIdleSeconds)
+        .put("late_reply_live_mic", lateReplyLiveMic)
         .toString()
 
     companion object {
@@ -320,8 +323,9 @@ data class WatchSettings(
             val phoneLive = when (val value = json.opt("phone_live_enabled")) { null -> false; is Boolean -> value; else -> return null }
             val watchLive = when (val value = json.opt("watch_live_enabled")) { null -> false; is Boolean -> value; else -> return null }
             val idle = when (val value = json.opt("live_idle_seconds")) { null -> 10; is Int, is Long -> (value as Number).toLong().takeIf { it in 1L..60L }?.toInt() ?: return null; else -> return null }
+            val lateMic = when (val value = json.opt("late_reply_live_mic")) { null -> false; is Boolean -> value; else -> return null }
             return WatchSettings(location, patterns, haptics, silence, revision, phoneStandby, watchStandby,
-                phoneScreenOff, watchScreenOff, watchNavigate, privateAudio, phoneCharging, watchCharging, phoneLive, watchLive, idle)
+                phoneScreenOff, watchScreenOff, watchNavigate, privateAudio, phoneCharging, watchCharging, phoneLive, watchLive, idle, lateMic)
         }
 
         /** The Watch's own stored copy; a missing or unreadable one is the safe default (wake OFF). */
@@ -367,9 +371,10 @@ class AppSettings(private val store: KeyValueStore) {
         get() = store.getString(KEY_DASHBOARD_URL).orEmpty()
         set(value) = store.putString(KEY_DASHBOARD_URL, value.trim())
 
+    // Keep the saved selector exact for private Live admission. Ordinary REST/RPC wiring still trims it.
     var profile: String
         get() = store.getString(KEY_PROFILE).orEmpty()
-        set(value) = store.putString(KEY_PROFILE, value.trim())
+        set(value) = store.putString(KEY_PROFILE, value)
 
     var playFirstResponse: Boolean
         get() = store.getBoolean(KEY_PLAY_FIRST, false)
@@ -471,6 +476,7 @@ class AppSettings(private val store: KeyValueStore) {
                 phoneLiveEnabled = settings.phoneLiveEnabled,
                 watchLiveEnabled = settings.watchLiveEnabled,
                 liveIdleSeconds = settings.liveIdleSeconds,
+                lateReplyLiveMic = settings.lateReplyLiveMic,
             ).toJson(),
         )
         store.putString(KEY_WATCH_REVISION, revision.toString())
@@ -553,6 +559,7 @@ class AppSettings(private val store: KeyValueStore) {
             record?.phoneLiveEnabled ?: false,
             record?.watchLiveEnabled ?: false,
             record?.liveIdleSeconds ?: 10,
+            record?.lateReplyLiveMic ?: false,
         )
     }
 

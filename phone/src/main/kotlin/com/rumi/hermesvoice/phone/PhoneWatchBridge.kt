@@ -19,6 +19,7 @@ import com.rumi.hermesvoice.core.wake.WakeClaimService
 import com.rumi.hermesvoice.core.wake.WakeEpochItem
 import com.rumi.hermesvoice.core.watchlink.BoundedRead
 import com.rumi.hermesvoice.core.watchlink.PhoneReaderService
+import com.rumi.hermesvoice.core.watchlink.ReaderKind
 import com.rumi.hermesvoice.core.watchlink.ReaderAccepted
 import com.rumi.hermesvoice.core.watchlink.ReaderError
 import com.rumi.hermesvoice.core.watchlink.ReaderRequest
@@ -27,7 +28,12 @@ import com.rumi.hermesvoice.core.watchlink.ReplayRequest
 import com.rumi.hermesvoice.core.watchlink.TurnStateMessage
 import com.rumi.hermesvoice.core.watchlink.WatchLinkPaths
 import com.rumi.hermesvoice.core.watchlink.WatchTransport
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+import org.json.JSONObject
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
@@ -59,6 +65,31 @@ class DataLayerWatchTransport(context: Context, override val nodeId: String) : W
     }
 }
 
+private class WatchSelectionCheck(val node: String, val confirmed: CompletableDeferred<Unit> = CompletableDeferred())
+
+// A response may arrive through a new listener service instance.
+private val selectionChecks = ConcurrentHashMap<String, WatchSelectionCheck>()
+
+private suspend fun confirmWatchSelection(transport: WatchTransport, turnId: String, target: String, account: String): Boolean {
+    val nonce = UUID.randomUUID().toString()
+    val check = WatchSelectionCheck(transport.nodeId)
+    selectionChecks[nonce] = check
+    return try {
+        withTimeoutOrNull(3_000L) {
+            val query = JSONObject().put("turn", turnId).put("target", target).put("account", account).put("nonce", nonce)
+            transport.sendMessage(WatchLinkPaths.VOICE_SELECTION_CHECK, query.toString().encodeToByteArray())
+            check.confirmed.await()
+            true
+        } == true
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (_: Exception) {
+        false
+    } finally {
+        selectionChecks.remove(nonce, check)
+    }
+}
+
 /**
  * Receives Watch turns (`/hv/v1/turn/<id>` channels), playback ACKs (`/hv/v1/played`) and reader
  * requests (`/hv/v1/reader/request`). Turns are handed to the shared
@@ -77,6 +108,8 @@ class PhoneWatchListenerService : WearableListenerService() {
         val context = applicationContext
         val app = PhoneApp.from(context)
         val transport = DataLayerWatchTransport(context, channel.nodeId)
+        val wiring = runCatching { app.wiring() }.getOrNull()
+        val origin = wiring?.let(app::asyncActionOrigin)
         // In the application scope, as a tracked turn: it outlives this service call and the screen.
         app.launchTurn(turnId, phoneOrigin = false) {
             val client = Wearable.getChannelClient(context)
@@ -95,21 +128,35 @@ class PhoneWatchListenerService : WearableListenerService() {
             } finally {
                 runCatching { client.close(channel).await() }
             }
-            val wiring = runCatching { app.wiring() }.getOrNull()
-            if (wiring == null) {
+            if (wiring == null || origin == null || !app.asyncActionCurrent(origin)) {
                 runCatching {
                     transport.sendMessage(WatchLinkPaths.STATE, TurnStateMessage(turnId, "rejected", "Set up Hermes on the phone", true).encode())
                 }
                 return@launchTurn
             }
             Log.i(TAG, "watch turn ${turnId.take(12)} received bytes=${bytes?.size ?: -1}")
-            val outcome = wiring.core.watchIntake.onTurnChannel(path, bytes, transport)
+            val outcome = wiring.core.watchIntake.onTurnChannel(path, bytes, transport, captureCurrent = { upload ->
+                val captureAccount = upload.captureAccount
+                val accountMatches = if (captureAccount == null) upload.target == null else captureAccount == wiring.namespace
+                app.asyncActionCurrent(origin) && accountMatches
+            }) { upload ->
+                val target = upload.target
+                app.asyncActionCurrent(origin) &&
+                    (target == null || (wiring.namespace?.let {
+                        confirmWatchSelection(transport, upload.turnId, target, it)
+                    } == true)) &&
+                    app.asyncActionCurrent(origin)
+            }
             Log.i(TAG, "watch turn ${turnId.take(12)} outcome=${outcome?.javaClass?.simpleName ?: "rejected"}")
         }
     }
 
     override fun onMessageReceived(event: MessageEvent) {
         when (event.path) {
+            WatchLinkPaths.VOICE_SELECTION_CONFIRMED -> {
+                val nonce = event.data.decodeToString()
+                selectionChecks[nonce]?.takeIf { it.node == event.sourceNodeId }?.confirmed?.complete(Unit)
+            }
             WatchLinkPaths.LIVE_CONTROL -> PhoneApp.from(this).liveWatch.receive(event.sourceNodeId, event.data)
             FinalRecovery.RECEIPT -> PhoneApp.from(this).finalRecovery.onReceipt(event.sourceNodeId, event.data)
             WatchLinkPaths.PLAYED -> {
@@ -174,13 +221,16 @@ class PhoneWatchListenerService : WearableListenerService() {
     private fun answerWakeClaim(nodeId: String, data: ByteArray) {
         val context = applicationContext
         val app = PhoneApp.from(context)
-        val wiring = runCatching { app.wiring() }.getOrNull() ?: return
+        val wiring = runCatching { app.wiring() }
+            .onFailure { Log.w(TAG, "wake claim unavailable reason=wiring cause=${it.javaClass.simpleName}") }
+            .getOrNull() ?: return
         val verdict = WakeClaimService.handle(wiring.core.wakeAdmission, nodeId, data)
-        Log.i(TAG, "wake claim from=${nodeId.take(8)} verdict=${verdict?.verdict ?: "released"} holder=${wiring.core.wakeAdmission.holder()} " +
+        Log.i(TAG, "wake claim verdict=${verdict?.verdict ?: "released"} holder=${wiring.core.wakeAdmission.holder()} " +
             "epoch=${wiring.core.wakeAdmission.epoch}")
         verdict ?: return
         app.appScope.launch {
             runCatching { Wearable.getMessageClient(context).sendMessage(nodeId, WatchLinkPaths.WAKE_VERDICT, verdict.encode()).await() }
+                .onFailure { Log.w(TAG, "wake verdict send unconfirmed cause=${it.javaClass.simpleName}") }
         }
     }
 
@@ -200,6 +250,7 @@ class PhoneWatchListenerService : WearableListenerService() {
         var retriesSpent: Int? = null
         var recovery = false
         var recoveryScope: String? = null
+        val fixedRead = request.kind == ReaderKind.ROUTING || request.kind == ReaderKind.LIVE
         app.appScope.launch {
           try {
             if(app.bodyScope()!=requestedNamespace || app.settings.dashboardUrl!=url || app.settings.profile!=profile) return@launch
@@ -224,9 +275,11 @@ class PhoneWatchListenerService : WearableListenerService() {
                 else -> {
                     // App-owned recovery is requested once this read was answered, not here, where its own list and history reads
                     // would compete with the Watch's read on the same dashboard.
-                    recovery = true
+                    // A fixed read is the Watch looking at a record; it asks nothing of recovery (a Live reader re-reads while it is on screen).
+                    recovery = !fixedRead
                     recoveryScope = origin?.namespace
-                    PhoneReaderService(wiring.core.sessions, readLog = { Log.i(TAG, it) }, stillCurrent = ::current)
+                    PhoneReaderService(wiring.core.sessions, readLog = { Log.i(TAG, it) }, stillCurrent = ::current,
+                        liveTranscript = { offset, limit -> origin?.namespace?.let { namespace -> app.liveTranscript.open(namespace); app.liveTranscript.page(namespace, offset, limit) } })
                         .handle(data, carriedRetries, onPart = sendPart) { retriesSpent = it }
                 }
             } ?: return@launch
@@ -242,7 +295,7 @@ class PhoneWatchListenerService : WearableListenerService() {
                 decoded.copy(scope = currentScope, bodyScope = origin?.namespace?.takeIf { currentOrigin }) else
                 ReaderResponse(request.reqId, request.kind, ok = false, error = ReaderError.UNAVAILABLE,
                     sessionId = request.sessionId, scope = currentScope)
-            val scopedBytes = if (scoped.ok && scoped.scope != null) app.finalRecovery.reader(nodeId, scoped).encode() else scoped.encode()
+            val scopedBytes = if (scoped.ok && scoped.scope != null && !fixedRead) app.finalRecovery.reader(nodeId, scoped).encode() else scoped.encode()
             // The LOCAL wait for this answer's Data Layer task is bounded (as FinalRecovery.send): when it ends unresolved the delivery is
             // UNKNOWN. The task is neither cancelled nor sent again, and the read is released below either way; no outcome is a receipt.
             val sent: Boolean? = try {
@@ -283,6 +336,16 @@ object WatchSettingsSync {
         val request = PutDataMapRequest.create(WatchLinkPaths.SETTINGS).apply {
             dataMap.putString("json", settings.toJson())
             dataMap.putLong("updated_at", System.currentTimeMillis())
+        }.asPutDataRequest().setUrgent()
+        Wearable.getDataClient(context).putDataItem(request).await()
+    }
+}
+
+/** Publishes whether this Phone has an account for Live, as a retained Data Layer item a hidden or unreachable Watch still hears. */
+object LiveAccountSync {
+    suspend fun publish(context: Context, item: com.rumi.hermesvoice.core.watchlink.LiveAccountItem) {
+        val request = PutDataMapRequest.create(WatchLinkPaths.LIVE_ACCOUNT).apply {
+            dataMap.putString("json", item.toJson())
         }.asPutDataRequest().setUrgent()
         Wearable.getDataClient(context).putDataItem(request).await()
     }

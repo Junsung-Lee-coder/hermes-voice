@@ -13,7 +13,7 @@ import org.junit.Test
  * v19 review R2 (EP-F1): the in-app timeout wording is asserted on the real [HelpTopic] paragraphs, not on the README.
  * The behaviours the wording describes are pinned to the code's own constants and proven behaviourally elsewhere
  * (SynthesisNoCutoffTest: no synthesis cutoff, Stop cancels the call; WatchPlaybackProgressTest: the 30 s no-advance stall;
- * VoiceTurnAwarenessTest / LaterReplyCompletionTest: the 15 minute response silence).
+ * VoiceTurnAwarenessTest / LaterReplyCompletionTest: the 30 minute response silence).
  */
 class HelpTimeoutSemanticsTest {
     private val later: HelpTopic = SettingsHelp.laterReplies(30)
@@ -40,9 +40,9 @@ class HelpTimeoutSemanticsTest {
     }
 
     @Test
-    fun `the waiting help states the real bounds - 15 minutes of response silence, no speech preparation limit, 30 seconds of Watch playback not advancing`() {
+    fun `the waiting help states the real bounds - 30 minutes of response silence, no speech preparation limit, 30 seconds of Watch playback not advancing`() {
         val p = paragraphWith(waiting, "total time limit")
-        assertTrue(p, p.contains("15 minutes without any new response from Hermes"))
+        assertTrue(p, p.contains("30 minutes without any new response from Hermes"))
         assertTrue(p, p.contains("Preparing the speech has no time limit"))
         assertTrue(p, p.contains("Stop"))
         assertTrue(p, p.contains("about 30 seconds"))

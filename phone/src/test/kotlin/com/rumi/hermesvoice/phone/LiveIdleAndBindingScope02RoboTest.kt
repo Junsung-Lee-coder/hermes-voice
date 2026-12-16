@@ -27,7 +27,7 @@ class LiveIdleAndBindingScope02RoboTest : PhoneRoboBase() {
         app.live.routeFactory={object:LiveRoute{override fun open()=true;override fun valid()=true;override fun close(){}}}
         app.live.transportFactory={opens++;object:LiveTransport{
             override suspend fun connect(history:JSONArray,event:(String)->Unit){receiver=event;event("{\"type\":\"session.started\",\"session\":{\"id\":\"p\"}}")}
-            override fun send(json:String):Boolean{packets+=json;return true}
+            override fun send(json:String):Boolean{packets+=json;if(JSONObject(json).optString("type")=="session.commentary.append")receiver?.invoke(JSONObject().put("type","session.commentary.appended").put("client_event_id",JSONObject(json).getString("event_id")).toString());return true}
             override fun mute(muted:Boolean){};override fun output(enabled:Boolean){};override fun silence(){silenced=true};override fun close(){}
         }}
         app.live.admission={app.live.admitted(it)}
@@ -36,7 +36,7 @@ class LiveIdleAndBindingScope02RoboTest : PhoneRoboBase() {
     @After fun tearDown(){app.live.end();settle();baseTearDown()}
     private fun ready(){assertTrue(app.live.start());assertTrue(await{app.live.state.value.ready})}
     private fun input(text:String="work"){receiver!!(JSONObject().put("type","session.input_transcript.delta").put("delta",text).put("start_ms",0).put("end_ms",100).toString());settle()}
-    @Test fun unknownFinalWithoutCanonicalStopRemainsTextOnlyWithoutGuessingOrResend(){
+    @Test fun aRowlessOwnFinalAfterIdleIsToldOnANewConnectionWithoutGuessingOrResend(){
         val target=conversation("alpha");fake.turnBehavior={"hold"};fake.scripts[target]={listOf(FakeHermesDashboard.complete("late-scope02-final"))}
         ready();input()
         receiver!!("{\"type\":\"session.delegation.created\",\"offset_ms\":200,\"delegation\":{\"id\":\"d\",\"type\":\"delegation\",\"target\":\"client\"}}")
@@ -46,15 +46,17 @@ class LiveIdleAndBindingScope02RoboTest : PhoneRoboBase() {
         assertFalse(app.live.active);assertEquals("idle",app.live.state.value.endReason);assertTrue(silenced);assertFalse(app.phoneMic.occupied)
         fake.finishHeldTurn(target)
         assertTrue(await{fake.rows.getValue(target).messages.any{it.optString("content")=="late-scope02-final"}})
+        // The turn's own completion needs no row: the same text is what the connected call would have said (owner decision for R4-09).
+        assertTrue(await{packets.any{JSONObject(it).optString("type")=="session.commentary.append" && it.contains("late-scope02-final")}})
         settle();PhoneViewModel(app);settle()
-        assertEquals(1,opens);assertEquals(1,fake.prompts.size);assertTrue(app.settings.watchSettings().phoneLiveEnabled)
+        assertEquals(2,opens);assertEquals(1,fake.prompts.size);assertTrue(app.settings.watchSettings().phoneLiveEnabled)
         assertEquals(0,fake.speakRequests.get())
-        assertFalse(packets.any{JSONObject(it).optString("type")=="session.commentary.append" && it.contains("late-scope02-final")})
     }
     @Test fun realDialogueExtendsIdleButAbsoluteCapAndExplicitEndRemainDistinct(){
         ready()
-        repeat(33){now+=9000;input("hello ");assertTrue(app.live.active)}
-        now=301000;app.live.checkLifetime();assertFalse(app.live.active);assertEquals("cap",app.live.state.value.endReason)
+        repeat(199){now+=9000;input("hello ");assertTrue(app.live.active)}
+        now=1_800_999;app.live.checkLifetime();assertTrue(app.live.active)
+        now=1_801_000;app.live.checkLifetime();assertFalse(app.live.active);assertEquals("cap",app.live.state.value.endReason)
         ready();app.live.end();assertEquals("explicit",app.live.state.value.endReason)
         receiver!!("{\"type\":\"session.started\"}");settle();assertFalse(app.live.active);assertEquals(2,opens)
     }

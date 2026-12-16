@@ -111,6 +111,8 @@ class WatchActivity : ComponentActivity() {
         })
         setContent {
             val talk by app.talk.collectAsStateWithLifecycle()
+            val live by app.live.state.collectAsStateWithLifecycle()
+            val settings by app.settings.collectAsStateWithLifecycle()
             val reader by app.reader.collectAsStateWithLifecycle()
             val listening by voice.wakeListening.collectAsStateWithLifecycle()
             val owed by app.owedFailure.collectAsStateWithLifecycle()
@@ -121,6 +123,7 @@ class WatchActivity : ComponentActivity() {
                 val history = reader.selectedHistory
                 // Two screens only: the selected conversation's history, otherwise the conversation list.
                 val inChat = reader.surface == ReaderSurface.CHAT && history != null
+                val fixed = reader.fixed?.takeIf { reader.surface == ReaderSurface.FIXED }
                 // A "not sent" state is on screen on either screen's status line while it is not replaced by the recording line.
                 val failureOnScreen = owed != null && talk.phase != WatchPhase.RECORDING
                 LaunchedEffect(owed?.turnId, failureOnScreen) {
@@ -130,23 +133,31 @@ class WatchActivity : ComponentActivity() {
                 // The whole main screen takes the one-second hold that starts and stops recording (no Talk button).
                 ReaderRoot(
                     modifier = Modifier.readerSwipe(::onSwipe),
-                    surfaceKey = reader.surface to history?.sessionId,
+                    surfaceKey = reader.surface to (fixed?.history?.sessionId ?: history?.sessionId),
                     recording = talk.phase == WatchPhase.RECORDING,
                     enabled = { lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) && app.talk.value.phase != WatchPhase.SENDING },
                     onHoldToggle = ::onTalkPressed,
+                    live = live,
+                    liveEnabled = settings.watchLiveEnabled,
                 ) {
-                    if (inChat && history != null) ReceivedChatSurface(
+                    if (fixed != null) ChatSurface(
+                        title = fixed.kind.title, history = fixed.history, focusRequester = chatFocus, onOlder = app::loadFixedOlder, onRetry = app::refreshFixed,
+                        onScrollStep = onScrollStep, followGrowth = true,
+                        talkStatus = { TalkStatusLine(talk, listening, onReplay = app::replayReply, failure = owed?.detail, live = live) },
+                    )
+                    else if (inChat && history != null) ReceivedChatSurface(
                         title = reader.sessions.rows.firstOrNull { it.id == history.sessionId }?.title ?: "Conversation",
                         history = history, focusRequester = chatFocus, onOlder = app::loadOlder, onRetry = app::refreshSelected,
                         onScrollStep = onScrollStep,
                         onDisplayed = { app.contentDisplayed(history.sessionId, it) },
-                    ) { TalkStatusLine(talk, listening, onReplay = app::replayReply, failure = owed?.detail ?: reader.sessions.alertNotice) }
+                    ) { TalkStatusLine(talk, listening, onReplay = app::replayReply, failure = owed?.detail ?: reader.sessions.alertNotice, live = live) }
                     else SessionsSurface(reader.sessions, reader.selectedSessionId, sessionsFocus,
-                        onSelect = app::selectSession, onRefresh = app::loadSessions, onScrollStep = onScrollStep,
-                    ) { TalkStatusLine(talk, listening, onReplay = app::replayReply, failure = owed?.detail) }
+                        onSelect = app::selectSession, onRefresh = app::loadSessions, onScrollStep = onScrollStep, onSelectFixed = app::openFixedReader,
+                        onDeleteStoredChats = app::deleteStoredChats,
+                    ) { TalkStatusLine(talk, listening, onReplay = app::replayReply, failure = owed?.detail, live = live) }
                     // Bezel input goes to the list on screen; focus follows the surface.
-                    LaunchedEffect(inChat) {
-                        runCatching { if (inChat) chatFocus.requestFocus() else sessionsFocus.requestFocus() }
+                    LaunchedEffect(inChat, fixed != null) {
+                        runCatching { if (inChat || fixed != null) chatFocus.requestFocus() else sessionsFocus.requestFocus() }
                     }
                 }
             }
@@ -214,6 +225,7 @@ class WatchActivity : ComponentActivity() {
         // Titles for the chat header and the browser; the open conversation is re-read for new messages.
         app.refreshSessionTitlesOnResume()
         if (app.reader.value.selectedSessionId != null) app.refreshSelected()
+        if (app.reader.value.fixed != null) app.refreshFixed()
         askPermissionsOnce()
         qaHeardPending?.let { (text, final) ->
             qaHeardPending = null
@@ -280,6 +292,10 @@ class WatchActivity : ComponentActivity() {
     /** Back from a conversation's history: the list (nothing is cancelled, the selection stays). False on the list. */
     private fun backToSelector(): Boolean {
         val reader = app.reader.value
+        if (reader.surface == ReaderSurface.FIXED) {
+            app.closeFixedReader()
+            return true
+        }
         if (reader.surface != ReaderSurface.CHAT || reader.selectedHistory == null) return false
         app.toggleReaderSurface()
         Log.i(TAG, "back to the conversation list")

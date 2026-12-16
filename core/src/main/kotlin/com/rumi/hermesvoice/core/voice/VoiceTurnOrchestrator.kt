@@ -138,6 +138,8 @@ class VoiceTurnRequest(
      * transcript; speech-server recovery never waits past it. Null: only the recovery budget applies.
      */
     val callerDeadlineMs: Long? = null,
+    /** Revalidates the initiating device and capture identity immediately before delivery. */
+    val deliveryCurrent: suspend () -> Boolean = { true },
 ) {
     @Volatile var namespace: String? = null
         private set
@@ -162,7 +164,7 @@ enum class VoiceTurnStage {
 }
 
 /** What is durably known about a turn that asked for a new conversation (see [RecipientCreator]). */
-data class PriorCreate(val intent: CreateIntent, val submitted: Boolean)
+data class PriorCreate(val intent: CreateIntent, val submitted: Boolean, val request: String = "")
 
 /** A conversation the Phone created and registered for a turn: the destination and its actual title. */
 data class CreatedRecipient(val destination: DestinationEntry, val title: String)
@@ -180,7 +182,7 @@ interface RecipientCreator {
      * The created (or, for the same [turnId], previously created) destination, verified on the
      * dashboard and saved durably in the registry; throws on failure, a failed save, or ambiguity.
      */
-    suspend fun create(turnId: String, intent: CreateIntent): CreatedRecipient
+    suspend fun create(turnId: String, intent: CreateIntent, request: String = ""): CreatedRecipient
 
     /**
      * Called after the acknowledgement played and right before any transcript is submitted: throws
@@ -207,10 +209,15 @@ interface VoiceTurnListener {
     fun onAccepted(turnId: String, origin: VoiceOrigin) {}
     fun onStage(turnId: String, stage: VoiceTurnStage) {}
     fun onRouted(route: AssembledRoute) {}
+    fun onTranscribed(turnId: String, text: String) {}
     fun onResponse(turnId: String, decision: ResponseDecision) {}
 
     /** [cue] finished playing on [PlaybackCue.device], as confirmed by that device's sink. */
     fun onPlayed(cue: PlaybackCue) {}
+
+    /** Positive destination admission, BEFORE any awaited accepted-turn persistence. Local
+     * acceptance and the later onDelivered callback do not establish this input's order. */
+    fun onSubmitted(route: AssembledRoute) {}
 
     /** The destination accepted [route]'s original transcript (after the acknowledgement played). */
     fun onDelivered(route: AssembledRoute) {}
@@ -344,12 +351,14 @@ class VoiceTurnOrchestrator(
     private val conversations: HermesConversationPort,
     private val config: suspend (TurnRouting) -> VoiceTurnConfig,
     private val listener: VoiceTurnListener = object : VoiceTurnListener {},
-    private val routingTimeoutMs: Long = 120_000,
+    private val routingTimeoutMs: Long = 300_000,
+    /** Held across one turn of the routing session, shared with Live's routing passes: its events carry no per-prompt id, so turns there never overlap. */
+    private val routerLock: Mutex = Mutex(),
     /**
      * How long the destination may stay SILENT (no gateway event at all) while a turn waits for its reply. It is an
      * inactivity bound: every event restarts it, and the synthesis and playback of replies are not counted in it.
      */
-    private val responseTimeoutMs: Long = 15 * 60_000,
+    private val responseTimeoutMs: Long = 30 * 60_000,
     val playbackRoute: PlaybackRoute = PlaybackRoute(),
     private val inputGate: (ByteArray, String) -> AudioInputVerdict = AudioInputGate::assess,
     private val recipientCreator: RecipientCreator? = null,
@@ -504,6 +513,21 @@ class VoiceTurnOrchestrator(
     fun revokeUnplayed(): Boolean {
         val cleared = synchronized(unplayed) {
             unplayedRevoked = true
+            unplayed.clear()
+            unplayedStore?.clear() ?: true
+        }
+        publishUnplayed()
+        return cleared
+    }
+
+    /**
+     * C136 (audit129 A03): the user's ordinary "Delete chat messages": every reply kept here for a manual Replay leaves memory and the
+     * durable copy, as the conversation bodies do. Unlike [revokeUnplayed] the sign-in stays: a reply that ends without audio after this is
+     * kept again. Nothing is played, sent or requested again; Live, its transcript and text context are not touched here. True when the
+     * durable copy no longer holds any (false: its commit failed; nothing is claimed deleted).
+     */
+    fun purgeOrdinaryUnplayed(): Boolean {
+        val cleared = synchronized(unplayed) {
             unplayed.clear()
             unplayedStore?.clear() ?: true
         }
@@ -823,8 +847,7 @@ class VoiceTurnOrchestrator(
             } catch (error: IllegalArgumentException) {
                 return VoiceTurnOutcome.NotDelivered(VoiceTurnStage.TRANSCRIBING, "config_invalid: ${error.message}").typed(error, com.rumi.hermesvoice.core.diag.DiagStage.PREPARE)
             }
-            // Routing off: the selected conversation must be one of this app's active ones (never
-            // the router, an archived, deleted or foreign session); checked before anything is sent.
+            // A selected destination must be an active conversation in this account.
             val direct = (request.routing as? TurnRouting.Direct)?.let { routing ->
                 cfg.allowlist.entries.firstOrNull { it.storedSessionId == routing.storedSessionId }
                     ?: return VoiceTurnOutcome.NotDelivered(VoiceTurnStage.ROUTING, TurnRouting.TARGET_UNAVAILABLE).typed(IllegalArgumentException(), com.rumi.hermesvoice.core.diag.DiagStage.PREPARE)
@@ -847,26 +870,33 @@ class VoiceTurnOrchestrator(
                     }
                 }
             }
+            runCatching { request.listener?.onTranscribed(request.turnId, transcript) }
             if (transcript.isEmpty()) return VoiceTurnOutcome.NoSpeech
 
             // A replayed turn that already asked for a new conversation resumes with that one
             // (or fails closed if its creation is unresolved); it is not routed a second time.
             val prior = recipientCreator?.previous(request.turnId)
-            val decision: RoutingDecision = if (prior != null) RoutingDecision.Create(prior.intent)
-            else if (direct != null) RoutingDecision.Route(direct, DirectAck.compose(direct.alias, transcript))
+            if (direct != null && prior != null) {
+                return VoiceTurnOutcome.NotDelivered(VoiceTurnStage.ROUTING, TurnRouting.SELECTION_EXPIRED)
+            }
+            // A journal entry written before requests existed has none: that turn's own transcript is what its contract delivered.
+            val decision: RoutingDecision = if (direct != null) RoutingDecision.Route(direct, DirectAck.compose(direct.alias, transcript), transcript)
+            else if (prior != null) RoutingDecision.Create(prior.intent, prior.request.ifBlank { transcript })
             else {
                 stage = VoiceTurnStage.ROUTING
                 notifyStage(request, stage)
                 val router = cfg.routingStoredSessionId
                     ?: return VoiceTurnOutcome.NotDelivered(VoiceTurnStage.ROUTING, "config_invalid: no routing session").typed(IllegalArgumentException(), com.rumi.hermesvoice.core.diag.DiagStage.PREPARE)
-                val routingTurn = conversations.submit(router,
-                    RoutingContract.buildRoutingPrompt(transcript, cfg.allowlist))
                 var routingReply: RecipientEvent.Complete? = null
-                try {
-                    routingTurn.collect(routingTimeoutMs) { event -> if (event is RecipientEvent.Complete) routingReply = event }
-                } finally {
-                    routingTurn.release()
-                    diagnostic(request, "routing", routingTurn.diagnostics())
+                routerLock.withLock {
+                    val routingTurn = conversations.submit(router,
+                        RoutingContract.buildRoutingPrompt(transcript, cfg.allowlist))
+                    try {
+                        routingTurn.collect(routingTimeoutMs) { event -> if (event is RecipientEvent.Complete) routingReply = event }
+                    } finally {
+                        routingTurn.release()
+                        diagnostic(request, "routing", routingTurn.diagnostics())
+                    }
                 }
                 val reply = routingReply ?: return VoiceTurnOutcome.RoutingRejected(transcript, "routing_reply_missing")
                 when (val parsed = RoutingContract.parse(reply.text, reply.status, cfg.allowlist)) {
@@ -876,18 +906,20 @@ class VoiceTurnOrchestrator(
             }
             val route = when (decision) {
                 is RoutingDecision.Route ->
-                    AssembledRoute(request.turnId, request.origin, transcript, decision.destination, decision.ackText, direct = direct != null)
+                    AssembledRoute(request.turnId, request.origin, transcript, decision.destination, decision.ackText, direct = direct != null, request = decision.request)
                 is RoutingDecision.Create -> {
                     val creator = recipientCreator
                         ?: return VoiceTurnOutcome.RoutingRejected(transcript, "routing_create_unsupported")
                     stage = VoiceTurnStage.CREATING
                     notifyStage(request, stage)
-                    val created = creator.create(request.turnId, decision.intent)
+                    val created = creator.create(request.turnId, decision.intent, decision.request)
                     // Only now, with the conversation verified and saved, is the acknowledgement worded, by the
                     // Phone, from what really exists: its title and the alias the Phone assigned.
                     AssembledRoute(request.turnId, request.origin, transcript, created.destination,
-                        CreateAck.compose(created.title, created.destination.alias, transcript), created = true)
+                        CreateAck.compose(created.title, created.destination.alias, transcript), created = true, request = decision.request)
                 }
+                // Offered to Live's routing passes only, so [RoutingContract.parse] never returns these here.
+                is RoutingDecision.Clarify, RoutingDecision.NoWork -> return VoiceTurnOutcome.RoutingRejected(transcript, "routing_action_unknown")
             }
             notifyRouted(request, route)
             pendingTurns.update(request.turnId, PendingPhase.TRANSMITTING, route.destination.alias)
@@ -910,21 +942,28 @@ class VoiceTurnOrchestrator(
     }
 
     /**
-     * After the acknowledgement: submits the ORIGINAL transcript at once, even while an earlier request to the same
+     * After the acknowledgement: submits the turn's request at once, even while an earlier request to the same
      * session is still being answered. Not under [deliveryLock].
      */
     private suspend fun send(request: VoiceTurnRequest, prepared: Prepared): Any {
         val stage = VoiceTurnStage.DELIVERING
         val route = prepared.route
         try {
-            notifyStage(request, stage)
-            // After the acknowledgement, which can take a while: the destination must still be deliverable.
+            // Recheck ownership after the acknowledgement, then confirm the initiating selection.
             recipientCreator?.requireDeliverable(route.destination.storedSessionId)
+            if (!request.deliveryCurrent()) {
+                return VoiceTurnOutcome.NotDelivered(VoiceTurnStage.ROUTING, TurnRouting.SELECTION_EXPIRED)
+            }
+            notifyStage(request, stage)
             if (route.created && recipientCreator?.markSubmitted(request.turnId) == false) {
                 return VoiceTurnOutcome.Duplicate(request.turnId)
             }
             val submitted = conversations.submit(route.destination.storedSessionId,
-                if (request.sentByVoice) VoiceTurnPrompt.compose(route.originalTranscript) else route.originalTranscript)
+                if (request.sentByVoice) VoiceTurnPrompt.compose(route.request) else route.request)
+            // Receipt at the real submit boundary, not after the journal's awaited IO.
+            // Observer errors cannot discard positively accepted work or authorize resend.
+            runCatching { listener.onSubmitted(route) }
+            runCatching { request.listener?.onSubmitted(route) }
             diagnostic(request, "submitted", "status=${submitted.submitStatus} attributable=${submitted.attributable} " +
                 "created=${route.created} direct=${route.direct}")
             submitted.acceptance?.let { acceptance ->

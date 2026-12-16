@@ -11,7 +11,7 @@ sealed class TurnRouting {
     object Model : TurnRouting()
 
     /**
-     * Routing off: the router is not asked. The turn goes to the conversation the user selected on
+     * The turn goes directly to the conversation the user selected on
      * the device that sent it ([storedSessionId]; null when nothing was selected), and only if that
      * is one of this app's active conversations.
      */
@@ -21,17 +21,18 @@ sealed class TurnRouting {
         /** Routing off and no conversation selected on the sending device: refused before acceptance. */
         const val NO_TARGET = "routing_off_no_target"
 
-        /** Routing off and the selected conversation is not (or no longer) one of this app's active ones. */
+        /** The selected conversation is outside this account's active app conversations. */
         const val TARGET_UNAVAILABLE = "routing_off_target_unavailable"
 
-        /** A malformed selection counts as none: it is never looked up, let alone used. */
+        const val SELECTION_EXPIRED = "voice_selection_expired"
+
         fun of(routingEnabled: Boolean, selectedStoredSessionId: String?): TurnRouting =
-            if (routingEnabled) Model else Direct(selectedStoredSessionId?.takeIf(DestinationAllowlist::isValidSessionId))
+            if (selectedStoredSessionId == null && routingEnabled) Model else Direct(selectedStoredSessionId)
     }
 }
 
 /**
- * The acknowledgement for a turn sent with routing off, worded by the Phone from the conversation
+ * The acknowledgement for a direct turn, worded by the Phone from the conversation
  * the user selected (there is no router sentence). Korean when the request contains Hangul,
  * otherwise English, like [CreateAck].
  */
@@ -60,8 +61,14 @@ class RoutedNavigation(
     private var sequence = 0L
     private var manualEpoch = 0L
 
+    /**
+     * True while a turn from [VoiceOrigin] would bind the device's own New chat on screen (a chat with no destination yet): that turn's routed
+     * conversation is then shown as if "Open the routed conversation" were on, under the same once/newest/no-navigation-since rules.
+     */
+    @Volatile var bindsNewChat: (VoiceOrigin) -> Boolean = { false }
+
     override fun onAccepted(turnId: String, origin: VoiceOrigin) {
-        val enabled = autoNavigate()
+        val enabled = autoNavigate() || runCatching { bindsNewChat(origin) }.getOrDefault(false)
         synchronized(lock) {
             accepted[turnId] = Accepted(++sequence, enabled, manualEpoch)
             while (accepted.size > MAX_TRACKED) accepted.remove(accepted.keys.first())

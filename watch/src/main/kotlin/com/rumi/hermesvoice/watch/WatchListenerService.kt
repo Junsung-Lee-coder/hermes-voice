@@ -64,6 +64,7 @@ class WatchListenerService : WearableListenerService() {
             WatchLinkPaths.LIVE_STATUS -> app.scope.launch { app.live.onStatus(event.sourceNodeId, event.data) }
             "/hv/v1/finals/intake" -> app.onSessionFinals(event.sourceNodeId, event.data)
             "/hv/v1/finals/receipt_ack" -> app.onSessionFinalReceipt(event.sourceNodeId, event.data)
+            WatchLinkPaths.VOICE_SELECTION_CHECK -> app.scope.launch { app.confirmVoiceSelection(event.sourceNodeId, event.data) }
             WatchLinkPaths.STATE -> TurnStateMessage.decode(event.data)?.let { state ->
                 // The Phone node is needed only to acknowledge a "not sent" end to it.
                 val source = if (state.terminal && WatchTalkState.isRetainedFailure(state.detail)) event.sourceNodeId else null
@@ -72,6 +73,7 @@ class WatchListenerService : WearableListenerService() {
             WatchLinkPaths.STOP -> TurnStateMessage.decode(event.data)?.let { app.scope.launch { app.stopPlayback("stopped", it.turnId) } }
             WatchLinkPaths.DIAG_REQUEST -> app.onDiagRequest(event.sourceNodeId, event.data, DiagWire.SCHEMA)
             WatchLinkPaths.DIAG_REQUEST_V2 -> app.onDiagRequest(event.sourceNodeId, event.data, DiagWireV2.SCHEMA)
+            WatchLinkPaths.DIAG_REQUEST_V3 -> app.onDiagRequest(event.sourceNodeId, event.data, DiagWireV2.SCHEMA_3)
             WatchLinkPaths.WAKE_VERDICT -> {
                 val source = event.sourceNodeId
                 val data = event.data
@@ -106,6 +108,7 @@ class WatchListenerService : WearableListenerService() {
             when (event.dataItem.uri.path) {
                 WatchLinkPaths.SETTINGS -> app.scope.launch { app.applySettings(json) }
                 WatchLinkPaths.WAKE_EPOCH -> app.scope.launch { app.applyWakeEpoch(json) }
+                WatchLinkPaths.LIVE_ACCOUNT -> app.scope.launch { app.applyLiveAccount(json) }
             }
         }
     }

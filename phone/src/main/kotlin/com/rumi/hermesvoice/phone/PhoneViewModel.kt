@@ -29,6 +29,9 @@ import com.rumi.hermesvoice.core.diag.DiagClassify
 import com.rumi.hermesvoice.core.diag.DiagLabels
 import com.rumi.hermesvoice.core.chat.PendingSends
 import com.rumi.hermesvoice.core.net.HistoryPage
+import com.rumi.hermesvoice.core.live.FixedReader
+import com.rumi.hermesvoice.core.live.LiveTranscriptArchive
+import com.rumi.hermesvoice.core.live.LiveTranscriptSaveFailure
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.delay
 import com.rumi.hermesvoice.core.chat.ComposerDispatch
@@ -58,7 +61,6 @@ import com.rumi.hermesvoice.core.settings.VadSilence
 import com.rumi.hermesvoice.core.settings.WakeLocation
 import com.rumi.hermesvoice.core.settings.WatchSettings
 import com.rumi.hermesvoice.core.voice.MicrophoneClaim
-import com.rumi.hermesvoice.core.voice.TurnRouting
 import com.rumi.hermesvoice.core.voice.VoiceTurnRequest
 import com.rumi.hermesvoice.core.watchlink.CaptureCoordinator
 import com.rumi.hermesvoice.core.watchlink.CapturePort
@@ -79,6 +81,32 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
+/** A fixed entry on screen: a read-only record shown with the normal message UI. It is not [PhoneUiState.selected]: no work goes here and nothing else changes when it opens. */
+data class FixedReaderUi(
+    val kind: FixedReader,
+    val history: List<HistoryMessage> = emptyList(),
+    val loading: Boolean = true,
+    val hasOlder: Boolean = false,
+    val rawLoaded: Int = 0,
+    val olderLoading: Boolean = false,
+    val olderError: Boolean = false,
+    /** Why the record could not be read: never shown as an empty history. */
+    val error: String? = null,
+    /** Partial or unsaved: said beside the rows it concerns. */
+    val notice: String? = null,
+    /** A registered routing session answered, even with nothing to show on this page. */
+    val routerFound: Boolean = false,
+) {
+    val empty: String? get() = when {
+        loading || history.isNotEmpty() -> null
+        error != null -> error
+        kind == FixedReader.ROUTING && hasOlder -> "Nothing to show in the newest routing messages. Older ones can be loaded."
+        kind == FixedReader.ROUTING && routerFound -> "No routing messages to show yet."
+        kind == FixedReader.ROUTING -> "No routing conversation yet."
+        else -> "No Live transcript yet."
+    }
+}
+
 data class PhoneUiState(
     val dashboardUrl: String = "",
     val profile: String = "",
@@ -97,6 +125,10 @@ data class PhoneUiState(
     /** Stored ids whose archive or unarchive request is in flight; such a row ignores further gestures. */
     val archiving: Set<String> = emptySet(),
     val selected: OwnedSession? = null,
+    /** New: the same chat with empty content and no destination yet (only while [selected] is null); its first request is routed. */
+    val newChat: NewChat? = null,
+    /** The fixed entry being read, if any; [selected] and the rest of the conversation state stay as they were. */
+    val fixedReader: FixedReaderUi? = null,
     /** The selected conversation was opened but its newest page has not landed yet: nothing is baselined against its history, so a send waits. */
     val opening: Boolean = false,
     val history: List<HistoryMessage> = emptyList(),
@@ -121,6 +153,8 @@ data class PhoneUiState(
     val failedSends: List<FailedSend> = emptyList(),
     /** Messages shown the instant they were sent, until the conversation's own row for each is loaded (see [PendingSends]). */
     val pendingSends: List<PendingSend> = emptyList(),
+    /** R102: ids of [pendingSends] kept by an earlier process whose acceptance was never confirmed (shown as such, never sent again). */
+    val unconfirmedSends: Set<Long> = emptySet(),
     /** The transient "Hermes is working" bubbles, one per in-flight request; never stored, replaced by the final reply. */
     val activity: List<ActivityBubble> = emptyList(),
     /** The attachment being viewed (loading, shown or failed); null when no viewer is open. */
@@ -200,6 +234,8 @@ class PhoneViewModel(application: Application) : AndroidViewModel(application), 
     var onHandsFreeEnded: ((sent: Boolean) -> Unit)? = null
 
     /** The same capture lifecycle as the Watch's: exactly-once stop, eligibility check, never a partial send. */
+    private var handsFreeDestination: PhoneApp.VoiceCapture? = null
+
     private val captures = CaptureCoordinator(object : CapturePort {
         override fun stopRecorder(captureId: String, reason: CaptureStop): ByteArray? {
             val active = handsFreeRecorder?.takeIf { it.captureId == captureId }
@@ -232,8 +268,10 @@ class PhoneViewModel(application: Application) : AndroidViewModel(application), 
             handsFreeClaimId = null
             val microphone = handsFreeMicrophone
             handsFreeMicrophone = null
-            onHandsFreeEnded?.invoke(true)
-            submitVoice(wav, wakeTurn = true, wakeClaimId = claimId, microphone = microphone)
+            val destination = handsFreeDestination
+            handsFreeDestination = null
+            onHandsFreeEnded?.invoke(destination?.isCurrent?.invoke() == true)
+            submitVoice(wav, wakeTurn = true, wakeClaimId = claimId, microphone = microphone, destination = destination)
         }
 
         override fun uploadRecognized(turnId: String, text: String) {
@@ -245,6 +283,7 @@ class PhoneViewModel(application: Application) : AndroidViewModel(application), 
         override fun discard(message: String) {
             Log.i(TAG, "phone hands-free discarded: $message")
             handsFreeClaimId = null
+            handsFreeDestination = null
             handsFreeMicrophone?.release()
             handsFreeMicrophone = null
             onHandsFreeEnded?.invoke(false)
@@ -260,6 +299,13 @@ class PhoneViewModel(application: Application) : AndroidViewModel(application), 
     /** The one older-page read of the open conversation, and a counter that tells a finished read whether it is still the current one. */
     private var olderJob: Job? = null
     private val olderSeq = AtomicLong(0)
+
+    /**
+     * R111: the shown history is one gap-free run down to what this phone stored (it opened from the stored rows and every newest page
+     * since met them), so older rows may come from disk. A newest page that does not meet the shown rows leaves rows above the stored
+     * ones unread: the walk then goes to the server for this selection, which reads that gap before any older row.
+     */
+    private var olderOnDisk = false
 
     /** A conversation is being created; a second request meanwhile is ignored. */
     private var creating = false
@@ -277,6 +323,9 @@ class PhoneViewModel(application: Application) : AndroidViewModel(application), 
     /** Unsent text and attachments of conversations switched away from, so changing conversations never loses them. */
     private val drafts = HashMap<String, Pair<String, List<OutgoingAttachment>>>()
 
+    /** R102: kept requests of an earlier process shown here; each leaves the disk once the conversation's own rows carry it. */
+    private val restoredShown = HashSet<Long>()
+
     private val sendScreen = object : TextSends.Screen {
         override fun accepted(send: DispatchedSend, origin: PhoneApp.AsyncActionOrigin) {
             viewModelScope.launch { if (app.asyncActionCurrent(origin)) onSendAccepted(send) }
@@ -284,6 +333,39 @@ class PhoneViewModel(application: Application) : AndroidViewModel(application), 
 
         override fun finished(send: DispatchedSend, result: ChatSendResult, origin: PhoneApp.AsyncActionOrigin) {
             viewModelScope.launch { onSendFinished(send, result, origin) }
+        }
+    }
+
+    private val newChatScreen = object : NewChatSends.Screen {
+        override fun changed(key: String, turn: NewChatTurn, origin: PhoneApp.AsyncActionOrigin): Boolean {
+            // Another sign-in's outcome: nothing to show, and nothing for the application to keep either.
+            if (!app.asyncActionCurrent(origin)) return true
+            var shown = false
+            _state.update { s ->
+                val chat = s.newChat?.takeIf { it.key == key && s.selected == null }
+                if (chat == null) { shown = false; return@update s }
+                shown = true
+                s.copy(newChat = chat.copy(turns = chat.turns.map { if (it.id == turn.id) turn else it }),
+                    status = if (turn.phase == NewChatPhase.ROUTING || turn.phase == NewChatPhase.ACCEPTED) "Sending…" else "")
+            }
+            if (turn.phase == NewChatPhase.ROUTED) refresh()
+            return shown
+        }
+
+        override fun departed(line: String, origin: PhoneApp.AsyncActionOrigin) {
+            // Said once on the existing line beside Talk; the screen, its draft and any other conversation are left as they are.
+            if (app.asyncActionCurrent(origin)) _state.update { it.copy(failure = NewChatSends.withSaid(it.failure, line)) }
+        }
+
+        override fun bind(key: String, session: OwnedSession, pending: PendingSend, origin: PhoneApp.AsyncActionOrigin): Boolean {
+            val s = _state.value
+            val chat = s.newChat ?: return false
+            if (chat.key != key || s.selected != null || selection.get() != chat.generation || !app.asyncActionCurrent(origin)) return false
+            // The same chat surface continues as that conversation: what was typed meanwhile stays in its composer.
+            open(session, automatic = true)
+            _state.update { it.copy(pendingSends = PendingSends.add(it.pendingSends, pending), sendsInFlight = it.sendsInFlight + 1, status = "Sending…") }
+            _state.update { it.copy(chatOpenRequest = it.chatOpenRequest + 1) }
+            return true
         }
     }
 
@@ -305,10 +387,17 @@ class PhoneViewModel(application: Application) : AndroidViewModel(application), 
     init {
         // A request still waiting (or failed) when the screen before this one went away is shown again, and its outcome comes here.
         val sends = app.textSends.attach(sendScreen) { app.asyncActionCurrent(it) }
-        if (sends.active.isNotEmpty() || sends.failed.isNotEmpty()) {
+        app.newChatSends.attach(newChatScreen)
+        // A New chat outcome that arrived while no screen existed is said once now (never one of another sign-in).
+        app.newChatSends.takeUnsaid { app.asyncActionCurrent(it) }?.let { line -> _state.update { it.copy(failure = line) } }
+        if (sends.active.isNotEmpty() || sends.failed.isNotEmpty() || sends.kept.isNotEmpty()) {
+            // R102: requests an earlier process kept come back too (not in flight here, never sent again on their own).
+            restoredShown.addAll(sends.kept.map { it.send.id })
             _state.update {
-                it.copy(pendingSends = sends.active, sendsInFlight = sends.active.size, failedSends = sends.failed,
-                    status = if (sends.active.isNotEmpty()) "Sending…" else it.status)
+                it.copy(pendingSends = sends.active + sends.kept, sendsInFlight = sends.active.size, failedSends = sends.failed,
+                    unconfirmedSends = sends.unconfirmed,
+                    status = if (sends.active.isNotEmpty()) "Sending…" else it.status,
+                    failure = if (sends.unconfirmed.isEmpty()) it.failure else listOfNotNull(it.failure, UNCONFIRMED_KEPT).joinToString("\n"))
             }
         }
         app.conversationDisplay = display
@@ -320,6 +409,8 @@ class PhoneViewModel(application: Application) : AndroidViewModel(application), 
         // failure is logged here by a fixed category (never the text).
         viewModelScope.launch { app.finalRecovery.notices.collect { note -> _state.update { it.copy(recoveryNotice = note?.takeIf { n -> n.kind.actionable }) } } }
         viewModelScope.launch { app.cacheNotice.collect { note -> if (note != null) Log.w(TAG, "storage notice kind=cache"); _state.update { it.copy(cacheNotice = note) } } }
+        // R124 (R121 F03): a message store write the disk refused is said on the existing failure line beside Talk.
+        viewModelScope.launch { app.storageFailures.collect { Log.w(TAG, "storage notice kind=messages"); _state.update { it.copy(failure = PhoneApp.STORAGE_FAILURE) } } }
         viewModelScope.launch { app.playbackDevice.collect { device -> _state.update { it.copy(playbackDevice = device) } } }
         // "Open the routed conversation": only requests made while this screen exists (never a replayed old one).
         viewModelScope.launch { app.routedOpen.collect { storedSessionId -> openRouted(storedSessionId) } }
@@ -363,6 +454,112 @@ class PhoneViewModel(application: Application) : AndroidViewModel(application), 
                     voiceStatus = capture.voiceStatus.ifEmpty { it.voiceStatus }, micNotice = capture.micNotice,
                     failure = (if (first) null else capture.failure) ?: it.failure) }
                 first = false
+            }
+        }
+    }
+
+    // ── the fixed readers ────────────────────────────────────────────────────────────────────
+
+    /** Bumped when a fixed reader opens or closes; a read made for an earlier one is dropped when it lands. */
+    private val fixedSeq = AtomicLong(0)
+    private var fixedJob: Job? = null
+
+    /** Opens a read-only record. It selects, creates, submits and captures nothing, and a call in progress goes on: only a routed turn's pending screen move is cancelled, as by any user choice. */
+    fun openFixedReader(kind: FixedReader) {
+        app.routedNavigation.onManualNavigation()
+        val seq = fixedSeq.incrementAndGet()
+        fixedJob?.cancel()
+        _state.update { it.copy(failure = null, fixedReader = FixedReaderUi(kind)) }
+        when (kind) {
+            FixedReader.ROUTING -> loadRouting(seq)
+            FixedReader.LIVE -> showLiveTranscript()
+        }
+    }
+
+    fun closeFixedReader() {
+        fixedSeq.incrementAndGet()
+        fixedJob?.cancel()
+        _state.update { if (it.fixedReader == null) it else it.copy(fixedReader = null) }
+    }
+
+    private fun updateFixed(seq: Long, change: (FixedReaderUi) -> FixedReaderUi) {
+        if (fixedSeq.get() == seq) _state.update { state -> state.fixedReader?.let { state.copy(fixedReader = change(it)) } ?: state }
+    }
+
+    private fun loadRouting(seq: Long) {
+        val wiring = wiringOrStatus() ?: return updateFixed(seq) { it.copy(loading = false, error = ROUTING_UNREADABLE) }
+        val origin = actionOrigin(wiring)
+        fixedJob = viewModelScope.launch {
+            try {
+                val page = withReadRetries(lines = readLog, stillCurrent = { actionCurrent(origin) && fixedSeq.get() == seq }) { wiring.core.sessions.routerHistory(limit = HISTORY_PAGE) }
+                if (!actionCurrent(origin)) return@launch
+                updateFixed(seq) { it.copy(history = page?.messages.orEmpty(), loading = false, error = null, hasOlder = (page?.returned ?: 0) >= HISTORY_PAGE, rawLoaded = page?.returned ?: 0, routerFound = page != null) }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (auth: HermesAuthRequiredException) {
+                reportActionFailure(auth, origin)
+            } catch (_: Exception) {
+                if (actionCurrent(origin)) updateFixed(seq) { it.copy(loading = false, history = emptyList(), error = ROUTING_UNREADABLE) }
+            }
+        }
+    }
+
+    /** Saved rows come from this Phone before anything else, with no dashboard read; a speaking call's bubbles then grow here as they arrive. */
+    private fun showLiveTranscript() {
+        val seq = fixedSeq.get()
+        val scope = app.bodyScope() ?: return updateFixed(seq) { it.copy(loading = false, error = LIVE_UNREADABLE) }
+        app.liveTranscript.open(scope)
+        fixedJob = viewModelScope.launch {
+            app.liveTranscript.view.collect { view ->
+                updateFixed(seq) { it.copy(history = view.rows, loading = view.loading, hasOlder = view.hasOlder,
+                    error = LIVE_UNREADABLE.takeIf { view.loadFailed },
+                    // Saving and reading fail independently, and the same record can show both.
+                    notice = listOfNotNull(when (view.saveFailure) {
+                        LiveTranscriptSaveFailure.CAPACITY -> LiveTranscriptArchive.CAPACITY_NOTICE
+                        LiveTranscriptSaveFailure.WRITE -> LiveTranscriptArchive.WRITE_NOTICE
+                        null -> null
+                    }, "Some saved Live transcript could not be read.".takeIf { view.partial } ?: LIVE_UNREADABLE.takeIf { view.loadFailed }).joinToString(" ").ifEmpty { null }) }
+            }
+        }
+    }
+
+    /** The next older rows of the record on screen; one read at a time, a failure offers Retry. */
+    fun loadOlderFixed() {
+        val reader = _state.value.fixedReader ?: return
+        if (!reader.hasOlder || reader.olderLoading) return
+        val seq = fixedSeq.get()
+        updateFixed(seq) { it.copy(olderLoading = true, olderError = false) }
+        if (reader.kind == FixedReader.LIVE) {
+            viewModelScope.launch {
+                try { app.liveTranscript.loadOlder() } finally { updateFixed(seq) { it.copy(olderLoading = false) } }
+            }
+            return
+        }
+        val wiring = wiringOrStatus() ?: return updateFixed(seq) { it.copy(olderLoading = false, olderError = true) }
+        val origin = actionOrigin(wiring)
+        viewModelScope.launch {
+            try {
+                var steps = 0
+                while (steps++ < MAX_OLDER_STEPS) {
+                    val offset = _state.value.fixedReader?.rawLoaded ?: return@launch
+                    val page = wiring.core.sessions.routerHistory(limit = HISTORY_PAGE, offset = offset)
+                    if (!actionCurrent(origin) || fixedSeq.get() != seq) return@launch
+                    if (page == null) { updateFixed(seq) { it.copy(hasOlder = false) }; return@launch }
+                    updateFixed(seq) { current ->
+                        val known = current.history.mapTo(HashSet()) { it.rowId }
+                        current.copy(history = (current.history + page.messages.filter { it.rowId !in known }).sortedBy { it.rowId },
+                            rawLoaded = offset + page.returned, hasOlder = page.returned >= HISTORY_PAGE)
+                    }
+                    if (page.messages.isNotEmpty() || page.returned < HISTORY_PAGE) return@launch
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (auth: HermesAuthRequiredException) {
+                reportActionFailure(auth, origin)
+            } catch (_: Exception) {
+                updateFixed(seq) { it.copy(olderError = true) }
+            } finally {
+                updateFixed(seq) { it.copy(olderLoading = false) }
             }
         }
     }
@@ -423,6 +620,7 @@ class PhoneViewModel(application: Application) : AndroidViewModel(application), 
                 if (wait > 0) delay(wait)
                 if (!actionCurrent(origin)) break
                 if (selection.get() != generation || _state.value.selected?.storedSessionId != sessionId) break
+                val since = app.recentBodies.storeEpoch()
                 val page = try {
                     wiring.core.sessions.history(sessionId, limit = HISTORY_PAGE)
                 } catch (error: CancellationException) {
@@ -431,7 +629,7 @@ class PhoneViewModel(application: Application) : AndroidViewModel(application), 
                     continue
                 }
                 val done = page.messages.any { it.role != "user" && it.rowId > baseline } || attempt == FINAL_LOOKUP_WAITS_MS.lastIndex
-                if (!mergeLatest(sessionId, generation, page, release = done, origin = origin)) break
+                if (!mergeLatest(sessionId, generation, page, release = done, origin = origin, since = since)) break
                 if (done) return@launch
             }
             releaseClosing(sessionId)
@@ -439,14 +637,18 @@ class PhoneViewModel(application: Application) : AndroidViewModel(application), 
     }
 
     /** Merges a freshly read newest page into the conversation on screen; false when another conversation is on screen now. */
-    private suspend fun mergeLatest(sessionId: String, generation: Long, page: HistoryPage, release: Boolean, origin: ActionOrigin): Boolean {
+    private suspend fun mergeLatest(sessionId: String, generation: Long, page: HistoryPage, release: Boolean, origin: ActionOrigin, since: Long? = null): Boolean {
         if (!actionCurrent(origin)) return false
         if (selection.get() != generation || _state.value.selected?.storedSessionId != sessionId) return false
         app.finalRecovery.observeNewestAsync(page, app.bodyScope())
         val scope = app.sessionListScope()
-        app.recentBodies.remember(page, page.returned >= HISTORY_PAGE) {
+        app.recentBodies.remember(page, page.returned >= HISTORY_PAGE, since) {
             app.sessionListScope() == scope && selection.get() == generation && actionCurrent(origin)
         }
+        // R111: as in showNewest: a newest page that does not meet the shown history leaves an unread gap above any stored rows.
+        val shownIds = _state.value.takeIf { it.selected?.storedSessionId == sessionId && it.historyNamespace == origin.namespace }
+            ?.history.orEmpty().mapTo(HashSet()) { it.rowId }
+        if (page.messages.none { it.rowId in shownIds }) olderOnDisk = false
         val released = if (release) ActivityReducer.release(activityState, sessionId) else activityState
         _state.update { current ->
             if (selection.get() != generation || current.selected?.storedSessionId != sessionId) return@update current
@@ -465,6 +667,7 @@ class PhoneViewModel(application: Application) : AndroidViewModel(application), 
                 olderBound = if (joined) minOf(current.olderBound, page.rawFloor() ?: Long.MAX_VALUE) else page.rawFloor() ?: Long.MAX_VALUE)
         }
         if (release) activityState = released
+        settleKept()
         return true
     }
 
@@ -543,7 +746,8 @@ class PhoneViewModel(application: Application) : AndroidViewModel(application), 
             selection.incrementAndGet()
             cancelOlder()
             app.selectedConversationId = null
-            _state.update { it.copy(signedIn = false, conversations = emptyList(), selected = null, history = emptyList(),
+            closeFixedReader()
+            _state.update { it.copy(signedIn = false, conversations = emptyList(), selected = null, newChat = null, history = emptyList(),
                 hasOlder = false, rawLoaded = 0, status = "Sign in to Hermes (${error.message})", failure = "Sign in to Hermes (${error.message})") }
             return
         }
@@ -557,14 +761,14 @@ class PhoneViewModel(application: Application) : AndroidViewModel(application), 
     private val loginAttempt = AtomicLong(0)
 
     fun saveConnection(url: String, profile: String) {
-        val changed = url.trim() != app.settings.dashboardUrl || profile.trim() != app.settings.profile
+        val changed = url.trim() != app.settings.dashboardUrl || profile != app.settings.profile
         if(changed) loginAttempt.incrementAndGet()
         // The cached answers belong to the identity that heard them: forgotten before the new one is wired.
         val cacheCleared = if (changed) app.revokeUnplayedReplies() else true
         app.settings.dashboardUrl = url
         app.settings.profile = profile
         // A bearer pair belongs to the dashboard that minted it; never replay it elsewhere.
-        if (changed) { closeViewer(); app.invalidateSessionTitles(); app.manualCapture.cancel("Connection changed", failed = false); app.connectionCue.cancel(); app.tokens.clear() }
+        if (changed) { closeFixedReader(); closeViewer(); app.invalidateSessionTitles(); app.manualCapture.cancel("Connection changed", failed = false); app.connectionCue.cancel(); app.tokens.clear(); app.accountChanged(); restoredShown.clear() }
         displayedListScope = app.sessionListScope()
         selection.incrementAndGet()
         listing.incrementAndGet()
@@ -572,7 +776,7 @@ class PhoneViewModel(application: Application) : AndroidViewModel(application), 
         endArchiving()
         app.selectedConversationId = null
         _state.update { it.copy(dashboardUrl = app.settings.dashboardUrl, profile = app.settings.profile,
-            signedIn = app.tokens.load() != null, selected = null, history = emptyList(), conversations = emptyList(), archiving = emptySet(),
+            signedIn = app.tokens.load() != null, selected = null, newChat = null, history = emptyList(), conversations = emptyList(), archiving = emptySet(),
             pendingSends = if (changed) emptyList() else it.pendingSends, failedSends = if (changed) emptyList() else it.failedSends,
             sendsInFlight = if (changed) 0 else it.sendsInFlight,
             status = if (cacheCleared) "Saved" else "Saved. $UNPLAYED_NOT_CLEARED") }
@@ -589,18 +793,19 @@ class PhoneViewModel(application: Application) : AndroidViewModel(application), 
                 catch(error: Exception) { "Sign-in failed: ${error.message}" }
             if(loginAttempt.get()!=attempt) return@launch
             if(app.tokens.load()!=null && app.bodyScope()!=previousNamespace) {
-                selection.incrementAndGet();cancelOlder();closeViewer();drafts.clear()
-                _state.update { it.copy(selected=null,history=emptyList(),historyNamespace=null,conversations=emptyList(),
+                selection.incrementAndGet();cancelOlder();closeViewer();closeFixedReader();drafts.clear();restoredShown.clear()
+                _state.update { it.copy(selected=null,newChat=null,history=emptyList(),historyNamespace=null,conversations=emptyList(),
                     draft="",attachments=emptyList(),pendingSends=emptyList(),failedSends=emptyList()) }
             }
             val signedIn = app.tokens.load() != null
             _state.update { it.copy(status = message, signedIn = signedIn, failure = if (signedIn) null else message) }
-            if (signedIn) refresh()
+            if (signedIn) { app.accountChanged(); refresh() }
         }
     }
 
     fun signOut() {
         loginAttempt.incrementAndGet()
+        closeFixedReader()
         closeViewer()
         selection.incrementAndGet()
         cancelOlder()
@@ -611,11 +816,13 @@ class PhoneViewModel(application: Application) : AndroidViewModel(application), 
         app.manualCapture.cancel("Signed out", failed = false)
         app.connectionCue.cancel()
         app.phoneWake.onSignedOut()
+        app.accountChanged()
         listing.incrementAndGet()
         listJob?.cancel()
         endArchiving()
-        _state.update { it.copy(signedIn = false, conversations = emptyList(), archiving = emptySet(), selected = null, history = emptyList(),
-            pendingSends = emptyList(), failedSends = emptyList(), sendsInFlight = 0,
+        restoredShown.clear()
+        _state.update { it.copy(signedIn = false, conversations = emptyList(), archiving = emptySet(), selected = null, newChat = null, history = emptyList(),
+            pendingSends = emptyList(), failedSends = emptyList(), sendsInFlight = 0, unconfirmedSends = emptySet(),
             status = if (cacheCleared) "Signed out on this phone" else "Signed out on this phone. $UNPLAYED_NOT_CLEARED") }
     }
 
@@ -709,8 +916,10 @@ class PhoneViewModel(application: Application) : AndroidViewModel(application), 
 
     fun contentDisplayed(sessionId: String, rows: List<HistoryMessage>, namespace: String? = _state.value.historyNamespace) {
         val shown=_state.value
-        if(namespace==null || namespace!=app.bodyScope() || namespace!=shown.historyNamespace || shown.selected?.storedSessionId!=sessionId) return
-        app.finalRecovery.displayed(sessionId,rows.filter { row -> shown.history.any { it.rowId==row.rowId && it.messageUid==row.messageUid && it.text==row.text } })
+        if(namespace==null || namespace!=shown.historyNamespace || shown.selected?.storedSessionId!=sessionId) return
+        // R92/R102: the one exact sign-in check of this visible change; FinalRecovery takes it instead of checking again on this thread.
+        if(namespace!=app.bodyScope()) return
+        app.finalRecovery.displayed(sessionId,rows.filter { row -> shown.history.any { it.rowId==row.rowId && it.messageUid==row.messageUid && it.text==row.text } },namespace)
     }
 
     fun setShowArchived(show: Boolean) {
@@ -835,30 +1044,45 @@ class PhoneViewModel(application: Application) : AndroidViewModel(application), 
      * selected is dropped. The unsent draft is kept per conversation (the one switched away from
      * is stashed, the one opened gets its own back).
      */
-    fun open(session: OwnedSession, afterShown: () -> Unit = {}) {
+    fun open(session: OwnedSession, automatic: Boolean = false, afterShown: () -> Unit = {}) {
         val generation = selection.incrementAndGet()
         cancelOlder()
+        closeFixedReader()
         val switching = _state.value.selected?.storedSessionId != session.storedSessionId
         if (switching) {
-            app.live.navigationStarted()
+            olderOnDisk = false
+            // [automatic]: the "Open the routed conversation" setting moved the screen, not the user: a connected call and its answer follow stay.
+            if (!automatic) app.live.navigationStarted()
             // The screen is the target's from this moment: its own stashed draft, no history until its own page is known, no viewer of the old one.
             if (_state.value.viewer != null) closeViewer()
             val current = _state.value
             current.selected?.let { drafts[it.storedSessionId] = current.draft to current.attachments }
-            val (draft, attachments) = drafts.remove(session.storedSessionId) ?: ("" to emptyList())
-            _state.update { it.copy(selected = session, opening = true, history = emptyList(), historyNamespace = app.bodyScope(), hasOlder = false,
+            current.newChat?.let(::retireNewChat)
+            val stashed = drafts.remove(session.storedSessionId)
+            // A New chat on screen becomes this conversation: what its composer holds is kept (the target's own stash stays stashed).
+            val carried = current.selected == null && current.newChat != null && (current.draft.isNotEmpty() || current.attachments.isNotEmpty())
+            if (carried && stashed != null) drafts[session.storedSessionId] = stashed
+            val (draft, attachments) = if (carried) current.draft to current.attachments else stashed ?: ("" to emptyList())
+            _state.update { it.copy(selected = session, newChat = null, opening = true, history = emptyList(), historyNamespace = app.bodyScope(), hasOlder = false,
                 rawLoaded = 0, olderBound = Long.MAX_VALUE, olderEpoch = it.olderEpoch + 1, draft = draft, attachments = attachments,
                 olderLoading = false, olderError = false) }
         }
         launchGuarded { wiring, origin ->
             // Never replace a richer live reader/pagination cursor with its bounded saved newest page.
             if (_state.value.history.isEmpty()) withContext(Dispatchers.IO) { app.recentBodies.load(session.storedSessionId) }?.let { saved ->
+                var restored = false
                 if (actionCurrent(origin) && selection.get() == generation) _state.update {
+                    restored = false
                     if (it.selected?.storedSessionId != session.storedSessionId || it.history.isNotEmpty()) it
-                    else it.copy(history = saved.page.messages, opening = false, historyNamespace = app.bodyScope(), hasOlder = saved.hasOlder,
-                        rawLoaded = saved.page.returned, olderBound = saved.page.rawFloor() ?: Long.MAX_VALUE,
-                        olderEpoch = it.olderEpoch + 1, olderLoading = false, olderError = false)
+                    else {
+                        restored = true
+                        it.copy(history = saved.page.messages, opening = false, historyNamespace = app.bodyScope(), hasOlder = saved.hasOlder,
+                            rawLoaded = saved.page.returned, olderBound = saved.page.rawFloor() ?: Long.MAX_VALUE,
+                            olderEpoch = it.olderEpoch + 1, olderLoading = false, olderError = false)
+                    }
                 }
+                // What this phone stored is one run: the newest page it kept and the older pages read below it.
+                if (restored) olderOnDisk = true
             }
             showNewest(wiring, origin, session, generation, afterShown)
         }
@@ -866,6 +1090,8 @@ class PhoneViewModel(application: Application) : AndroidViewModel(application), 
 
     /** Reads and shows [session]'s newest page; false when another conversation was selected meanwhile (nothing is shown then). */
     private suspend fun showNewest(wiring: PhoneApp.Wiring, origin: ActionOrigin, session: OwnedSession, generation: Long, afterShown: () -> Unit): Boolean {
+        // R99/R102: a delete of the stored messages after this read began keeps its page off the disk (a later read stores again).
+        val since = app.recentBodies.storeEpoch()
         val page = try {
             withReadRetries(lines = readLog, stillCurrent = { actionCurrent(origin) && selection.get() == generation }) {
                 wiring.core.sessions.history(session.storedSessionId, limit = HISTORY_PAGE)
@@ -881,7 +1107,11 @@ class PhoneViewModel(application: Application) : AndroidViewModel(application), 
         if (selection.get() != generation) return false
         app.finalRecovery.observeNewestAsync(page, app.bodyScope())
         app.recentBodies.eligible(session.storedSessionId)
-        app.recentBodies.remember(page, page.returned >= HISTORY_PAGE) { actionCurrent(origin) && selection.get() == generation }
+        app.recentBodies.remember(page, page.returned >= HISTORY_PAGE, since) { actionCurrent(origin) && selection.get() == generation }
+        // R111: older rows from disk may continue the shown history only while each newest page meets it (no unread gap above them).
+        val priorIds = _state.value.takeIf { it.selected?.storedSessionId == session.storedSessionId && it.historyNamespace == origin.namespace }
+            ?.history.orEmpty().mapTo(HashSet()) { it.rowId }
+        if (page.messages.none { it.rowId in priorIds }) olderOnDisk = false
         // On the main thread, like every draft edit: the stash is never touched inside a retried update.
         val current = _state.value
         val (draft, attachments) = if (current.selected?.storedSessionId == session.storedSessionId) current.draft to current.attachments
@@ -896,6 +1126,7 @@ class PhoneViewModel(application: Application) : AndroidViewModel(application), 
                 olderBound = page.rawFloor() ?: Long.MAX_VALUE,
                 draft = draft, attachments = attachments, olderLoading = false, olderError = false)
         }
+        settleKept()
         // With routing off, a voice request made with the app closed goes to the conversation open here.
         app.selectedConversationId = session.storedSessionId
         afterShown()
@@ -911,10 +1142,11 @@ class PhoneViewModel(application: Application) : AndroidViewModel(application), 
         val session = _state.value.selected ?: return
         val generation = selection.get()
         launchGuarded { wiring, origin ->
+            val since = app.recentBodies.storeEpoch()
             val page = withReadRetries(lines = readLog, stillCurrent = { actionCurrent(origin) && selection.get() == generation }) {
                 wiring.core.sessions.history(session.storedSessionId, limit = HISTORY_PAGE)
             }
-            mergeLatest(session.storedSessionId, generation, page, release = false, origin = origin)
+            mergeLatest(session.storedSessionId, generation, page, release = false, origin = origin, since = since)
         }
     }
 
@@ -956,8 +1188,11 @@ class PhoneViewModel(application: Application) : AndroidViewModel(application), 
         val generation = selection.get()
         val seq = olderSeq.incrementAndGet()
         _state.update { it.copy(olderLoading = true, olderError = false) }
+        val since = app.recentBodies.storeEpoch()
         olderJob = viewModelScope.launch {
             try {
+                // R99 (Owner94): older messages this phone already stored come from its own disk first; the server is asked past them.
+                if (storedOlder(sessionId, generation, origin)) return@launch
                 var steps = 0
                 var held: HeldOlder? = null
                 while (steps < MAX_OLDER_STEPS) {
@@ -967,7 +1202,14 @@ class PhoneViewModel(application: Application) : AndroidViewModel(application), 
                     val pending = held?.takeIf { it.base == base && it.epoch == cursor.olderEpoch }?.page
                     val offset = base + (pending?.returned ?: 0)
                     val page = wiring.core.sessions.history(sessionId, limit = HISTORY_PAGE, offset = offset)
-                    when (applyOlderPage(sessionId, generation, base, cursor.olderEpoch, page, pending)) {
+                    val step = applyOlderPage(sessionId, generation, base, cursor.olderEpoch, page, pending)
+                    if (step != OlderStep.STALE && step != OlderStep.RACED) {
+                        // R99: an older page applied to the screen (its rows and the rows it names hidden) is kept on disk too (never in the
+                        // recent copy, which is the newest page alone).
+                        app.recentBodies.rememberOlder(page, page.returned >= HISTORY_PAGE, since) { actionCurrent(origin) && selection.get() == generation }
+                        settleKept()
+                    }
+                    when (step) {
                         OlderStep.SUSPECT -> held = HeldOlder(page, offset, cursor.olderEpoch)
                         OlderStep.SKIPPED, OlderStep.RACED -> held = null
                         else -> return@launch
@@ -984,6 +1226,32 @@ class PhoneViewModel(application: Application) : AndroidViewModel(application), 
                 if (olderSeq.get() == seq) _state.update { it.copy(olderLoading = false) }
             }
         }
+    }
+
+    /** R99: the next older rows of the open conversation from this phone's own disk (rows it showed before); false when it keeps none older
+     *  than those shown, or another conversation or sign-in is on screen now. */
+    private suspend fun storedOlder(sessionId: String, generation: Long, origin: ActionOrigin): Boolean {
+        if (!olderOnDisk) return false
+        val cursor = _state.value
+        if (cursor.historyNamespace != origin.namespace) return false
+        val floor = cursor.history.minOfOrNull { it.rowId } ?: return false
+        val saved = withContext(Dispatchers.IO) { app.recentBodies.older(sessionId, floor, HISTORY_PAGE) } ?: return false
+        if (!actionCurrent(origin)) return false
+        var added = false
+        _state.update { current ->
+            added = false
+            if (selection.get() != generation || current.selected?.storedSessionId != sessionId || current.historyNamespace != origin.namespace) return@update current
+            val known = current.history.mapTo(HashSet()) { it.rowId }
+            val fresh = saved.page.messages.filter { it.rowId !in known }
+            if (fresh.isEmpty()) return@update current
+            added = true
+            val combined = (current.history + fresh).sortedBy { it.rowId }
+            current.copy(history = combined, pendingSends = PendingSends.reconcile(current.pendingSends, sessionId, combined),
+                hasOlder = saved.hasOlder, rawLoaded = maxOf(current.rawLoaded, saved.page.returned),
+                olderBound = minOf(current.olderBound, fresh.minOf { it.rowId }))
+        }
+        if (added) settleKept()
+        return added
     }
 
     /** [base] is the cursor the walk started from; [pending] is the page held at [base] (read there, not yet passed), if any. */
@@ -1034,7 +1302,9 @@ class PhoneViewModel(application: Application) : AndroidViewModel(application), 
         val wiring = wiringOrStatus() ?: return
         val owned = wiring.core.sessions.activeConversation(storedSessionId) ?: return
         Log.i(TAG, "routed conversation opened alias=${owned.alias}")
-        if (_state.value.selected?.storedSessionId != storedSessionId) open(owned)
+        app.live.routedOpened(storedSessionId)
+        closeFixedReader()
+        if (_state.value.selected?.storedSessionId != storedSessionId) open(owned, automatic = true)
         _state.update { it.copy(chatOpenRequest = it.chatOpenRequest + 1) }
     }
 
@@ -1050,6 +1320,7 @@ class PhoneViewModel(application: Application) : AndroidViewModel(application), 
             return
         }
         Log.i(TAG, "reply alert conversation opened alias=${owned.alias}")
+        closeFixedReader()
         if (_state.value.selected?.storedSessionId != storedSessionId) open(owned) { app.consumePendingOpen(storedSessionId) }
         else {
             viewModelScope.launch {
@@ -1111,6 +1382,10 @@ class PhoneViewModel(application: Application) : AndroidViewModel(application), 
                 _state.update { it.copy(status = "Opening this conversation…", failure = "Not sent: this conversation is still opening") }
                 return
             }
+            val chat = current.newChat
+            if (current.selected == null && chat != null) {
+                if (sendNewChat(current, chat, wiring)) return else continue
+            }
             val admission = ComposerDispatch.admit(current.selected?.storedSessionId, ComposerDraft(current.draft, current.attachments), app.textSends.ids.incrementAndGet(), app.diagnostics.log)
             when (admission) {
                 is SendAdmission.Refused -> {
@@ -1129,6 +1404,94 @@ class PhoneViewModel(application: Application) : AndroidViewModel(application), 
                 }
             }
         }
+    }
+
+    /**
+     * New: the existing chat surface with empty content and no destination. Nothing is created, registered or titled here; the conversation
+     * the user was in keeps its own draft. The first real request is routed ([NewChatSends]).
+     */
+    fun startNewChat() {
+        if (!_state.value.signedIn) return
+        val generation = selection.incrementAndGet()
+        cancelOlder()
+        closeFixedReader()
+        if (_state.value.viewer != null) closeViewer()
+        val current = _state.value
+        current.selected?.let { drafts[it.storedSessionId] = current.draft to current.attachments }
+        current.newChat?.let(::retireNewChat)
+        app.selectedConversationId = null
+        // Only what the user typed in an earlier New chat comes back (never a conversation's own content).
+        val (draft, attachments) = drafts.remove(NEW_CHAT_DRAFT) ?: ("" to emptyList())
+        // Requests of earlier New chats that never reached Hermes come back here, with their body, for the user's own Retry or Dismiss.
+        val kept = app.newChatSends.takeRetained { app.asyncActionCurrent(it) }
+        // R99: more kept than one New chat offers: none is dropped, the rest wait for a later one, and that is said.
+        val waiting = app.newChatSends.waiting { app.asyncActionCurrent(it) }
+        _state.update { it.copy(selected = null, newChat = NewChat(java.util.UUID.randomUUID().toString(), generation, kept), opening = false,
+            history = emptyList(), historyNamespace = null, hasOlder = false, rawLoaded = 0, olderBound = Long.MAX_VALUE, olderEpoch = it.olderEpoch + 1,
+            olderLoading = false, olderError = false, draft = draft, attachments = attachments,
+            failure = if (waiting > 0) NewChatSends.waitingLine(waiting) else null) }
+    }
+
+    /** The user left the New chat (Back): it ends here; a request already given to Hermes goes on, but no longer moves this screen. */
+    fun leaveNewChat() {
+        val current = _state.value
+        val chat = current.newChat
+        if (chat == null || current.selected != null) return
+        selection.incrementAndGet()
+        // Its unsent text and attachments are kept for the next New chat, never dropped.
+        if (current.draft.isNotEmpty() || current.attachments.isNotEmpty()) drafts[NEW_CHAT_DRAFT] = current.draft to current.attachments
+        retireNewChat(chat)
+        _state.update { it.copy(newChat = null, draft = "", attachments = emptyList()) }
+    }
+
+    /** A New chat is ending: its requests that never reached Hermes are kept by the application for a later New chat (nothing else is kept). */
+    private fun retireNewChat(chat: NewChat) {
+        val wiring = app.existingWiring() ?: return
+        app.newChatSends.retain(chat.turns, app.asyncActionOrigin(wiring))
+    }
+
+    /** The first typed requests of a New chat: text only; true when admitted (or refused for good), false to re-read the state. */
+    private fun sendNewChat(current: PhoneUiState, chat: NewChat, wiring: PhoneApp.Wiring): Boolean {
+        if (current.attachments.isNotEmpty()) {
+            // The unsupported provisional-first transport, said exactly; the text and the attachments stay in the composer.
+            _state.update { it.copy(status = NewChatSends.ATTACHMENTS_FIRST, failure = NewChatSends.ATTACHMENTS_FIRST) }
+            return true
+        }
+        val text = current.draft.trim()
+        if (text.isEmpty()) return true
+        val id = app.textSends.ids.incrementAndGet()
+        val earlier = chat.turns.filter { it.phase == NewChatPhase.CLARIFY || it.phase == NewChatPhase.NO_WORK }.takeLast(4)
+            .flatMap { t -> listOfNotNull("user" to t.text, if (t.phase == NewChatPhase.CLARIFY && t.reply != null) "router" to t.reply else null) }
+        val next = current.copy(draft = "", newChat = chat.copy(turns = chat.turns + NewChatTurn(id, text, NewChatPhase.ROUTING)), status = "Sending…", failure = null)
+        if (!_state.compareAndSet(current, next)) return false
+        app.newChatSends.start(app.asyncActionOrigin(wiring), chat.key, id, text, earlier)
+        return true
+    }
+
+    /** Only a New chat request that never reached Hermes may be sent again, and only by the user. */
+    fun retryNewChat(id: Long) {
+        val wiring = wiringOrStatus() ?: return
+        while (true) {
+            val current = _state.value
+            val chat = current.newChat ?: return
+            val turn = chat.turns.firstOrNull { it.id == id && it.phase == NewChatPhase.NOT_SENT } ?: return
+            val earlier = chat.turns.filter { it.phase == NewChatPhase.CLARIFY || it.phase == NewChatPhase.NO_WORK }.takeLast(4)
+                .flatMap { t -> listOfNotNull("user" to t.text, if (t.phase == NewChatPhase.CLARIFY && t.reply != null) "router" to t.reply else null) }
+            val next = current.copy(newChat = chat.copy(turns = chat.turns.map { if (it.id == id) turn.copy(phase = NewChatPhase.ROUTING, reply = null) else it }), status = "Sending…")
+            if (_state.compareAndSet(current, next)) {
+                app.newChatSends.start(app.asyncActionOrigin(wiring), chat.key, id, turn.text, earlier)
+                return
+            }
+        }
+    }
+
+    fun dismissNewChat(id: Long) {
+        _state.update { s ->
+            val chat = s.newChat ?: return@update s
+            s.copy(newChat = chat.copy(turns = chat.turns.filterNot { it.id == id && it.phase == NewChatPhase.NOT_SENT }))
+        }
+        // R102/C136 (audit129 A02): the user's Dismiss ends its offer; its words stay kept (marked dismissed) until "Delete chat messages".
+        app.newChatSends.dismissed(id)
     }
 
     /**
@@ -1163,6 +1526,44 @@ class PhoneViewModel(application: Application) : AndroidViewModel(application), 
     fun dismissFailedSend(id: Long) {
         app.textSends.dismissFailed(id)
         _state.update { it.copy(failedSends = it.failedSends.filterNot { f -> f.send.id == id }) }
+    }
+
+    /** R102: kept requests of an earlier process this screen no longer shows (the conversation's own rows carry them): they leave the disk. */
+    private fun settleKept() {
+        if (restoredShown.isEmpty()) return
+        val shown = _state.value.pendingSends.mapTo(HashSet()) { it.send.id }
+        val gone = restoredShown.filter { it !in shown }.toSet()
+        if (gone.isEmpty()) return
+        restoredShown.removeAll(gone)
+        app.textSends.settled(gone)
+        _state.update { it.copy(unconfirmedSends = it.unconfirmedSends - gone) }
+    }
+
+    /**
+     * R99/R102 (Owner94/95) Settings "Delete chat messages": this phone's stored ordinary chat messages leave its disk
+     * ([PhoneApp.deleteChatMessages]) and what this screen shows of kept requests goes with them (a request still in flight stays).
+     *
+     * R124 (R121 F05/F06): what this screen shows of the deleted words goes too: the open New chat's requests and the router's words, the
+     * open conversation's shown rows (its server copy stays and is read again when the user reopens it), an open attachment viewer, and a
+     * New chat line beside Talk. A read of the open conversation started before the delete is not shown after it.
+     */
+    suspend fun deleteChatMessages(): Boolean {
+        val deleted = try { app.deleteChatMessages() } catch (cancelled: CancellationException) { throw cancelled } catch (_: Exception) { false }
+        if (!deleted) return false
+        val flying = app.textSends.activeIds()
+        restoredShown.clear()
+        selection.incrementAndGet()
+        cancelOlder()
+        olderOnDisk = false
+        if (_state.value.viewer != null) closeViewer()
+        _state.update { s ->
+            s.copy(failedSends = emptyList(), pendingSends = s.pendingSends.filter { it.send.id in flying }, unconfirmedSends = emptySet(),
+                newChat = s.newChat?.copy(turns = emptyList()),
+                history = emptyList(), hasOlder = false, rawLoaded = 0, olderBound = Long.MAX_VALUE, olderEpoch = s.olderEpoch + 1,
+                olderLoading = false, olderError = false, opening = false,
+                failure = s.failure?.takeUnless { line -> line.lines().any { it.startsWith("New chat:") } || line.contains(UNCONFIRMED_KEPT) })
+        }
+        return true
     }
 
     private fun onSendAccepted(send: DispatchedSend) {
@@ -1212,6 +1613,7 @@ class PhoneViewModel(application: Application) : AndroidViewModel(application), 
             return null
         }
         val origin = actionOrigin(wiring)
+        val since = app.recentBodies.storeEpoch()
         val page = try {
             wiring.core.sessions.history(sessionId, limit = HISTORY_PAGE)
         } catch (cancelled: CancellationException) {
@@ -1219,7 +1621,7 @@ class PhoneViewModel(application: Application) : AndroidViewModel(application), 
         } catch (_: Exception) {
             return null
         }
-        if (!mergeLatest(sessionId, generation, page, release = false, origin = origin)) return null
+        if (!mergeLatest(sessionId, generation, page, release = false, origin = origin, since = since)) return null
         return page.takeIf { app.presence.isVisible(sessionId) }
     }
 
@@ -1254,20 +1656,29 @@ class PhoneViewModel(application: Application) : AndroidViewModel(application), 
         if (origin == null || !app.asyncActionCurrent(origin) || origin.namespace == null ||
             message.rowId < 0 || ref !in com.rumi.hermesvoice.core.attachments.AttachmentRefs.extract(message.text)) return
         val wiring = origin.wiring
+        // C136 (owner126 N03): the attachment's full identity under this sign-in, frozen with the rest before suspension.
+        val cacheKey = ViewedAttachmentCache.key(origin.namespace ?: return, sessionId, message.rowId, message.messageUid, ref.kind.name, ref.path, ref.name)
         // All source identity is frozen before suspension. A later selection is irrelevant.
         showViewer(ref.name, origin) {
             // Read authority (including eligible archived history), not send/delivery authority.
             wiring.core.sessions.history(sessionId, limit = 1)
             if (!app.asyncActionCurrent(origin)) throw CancellationException("Attachment origin changed")
-            receive(wiring.dashboard, origin, ref)
+            receive(wiring.dashboard, origin, ref, cacheKey)
         }
     }
 
     /**
      * A file within the preview limit is read whole and shown (unchanged); a larger one, up to the dashboard's download limit,
      * is streamed to the viewed folder and shown from there. A refusal at the download limit is reported as it is.
+     * C136 (owner126 N03): a file read whole once is shown again from memory ([PhoneApp.viewedAttachments]) when the same attachment of the
+     * same message is opened again under the same sign-in, after the read authority above was checked again: it is not downloaded again.
      */
-    private suspend fun receive(dashboard: com.rumi.hermesvoice.core.net.HermesDashboardClient, origin: PhoneApp.AsyncActionOrigin, ref: AttachmentRef): ViewedAttachment {
+    private suspend fun receive(dashboard: com.rumi.hermesvoice.core.net.HermesDashboardClient, origin: PhoneApp.AsyncActionOrigin, ref: AttachmentRef,
+        cacheKey: String): ViewedAttachment {
+        app.viewedAttachments.get(cacheKey)?.let { kept ->
+            if (!app.asyncActionCurrent(origin)) throw CancellationException("Attachment origin changed")
+            return materialize(kept.name, kept.mimeType, kept.bytes)
+        }
         val stored = try {
             dashboard.fetchStoredFile(ref)
         } catch (error: com.rumi.hermesvoice.core.net.StoredFileTooLargeException) {
@@ -1276,7 +1687,9 @@ class PhoneViewModel(application: Application) : AndroidViewModel(application), 
             return download(dashboard, origin, ref)
         }
         if (!app.asyncActionCurrent(origin)) throw CancellationException("Attachment origin changed")
-        return materialize(ref.name.ifBlank { stored.name }, stored.mimeType, stored.bytes)
+        val name = ref.name.ifBlank { stored.name }
+        app.viewedAttachments.put(cacheKey, ViewedAttachmentCache.Entry(name, stored.mimeType, stored.bytes))
+        return materialize(name, stored.mimeType, stored.bytes)
     }
 
     private suspend fun download(dashboard: com.rumi.hermesvoice.core.net.HermesDashboardClient, origin: PhoneApp.AsyncActionOrigin, ref: AttachmentRef): ViewedAttachment {
@@ -1413,14 +1826,11 @@ class PhoneViewModel(application: Application) : AndroidViewModel(application), 
         submitVoice(wav)
     }
 
-    /** The routing switch and the conversation on this Phone, frozen now for the turn about to start. */
-    private fun routingNow(): TurnRouting = TurnRouting.of(app.settings.routingEnabled, _state.value.selected?.storedSessionId)
-
-    private fun submitVoice(wav: ByteArray, wakeTurn: Boolean = false, wakeClaimId: String? = null, microphone: MicrophoneClaim? = null) {
-        val routing = routingNow()
-        runPhoneTurn(UUID.randomUUID().toString(), microphone) { turnId ->
+    private fun submitVoice(wav: ByteArray, wakeTurn: Boolean = false, wakeClaimId: String? = null,
+                            microphone: MicrophoneClaim? = null, destination: PhoneApp.VoiceCapture? = app.voiceCapture()) {
+        runPhoneTurn(UUID.randomUUID().toString(), microphone, destination) { turnId, captured ->
             VoiceTurnRequest(turnId, VoiceOrigin.PHONE, wav, "audio/wav", PhoneSpeakerSink(getApplication()),
-                wakeTurn = wakeTurn, wakeClaimId = wakeClaimId, routing = routing, microphone = microphone)
+                wakeTurn = wakeTurn, wakeClaimId = wakeClaimId, routing = captured.routing, microphone = microphone, deliveryCurrent = { captured.isCurrent() })
         }
     }
 
@@ -1430,10 +1840,9 @@ class PhoneViewModel(application: Application) : AndroidViewModel(application), 
 
     /** A request the Phone's recognizer heard in full after the wake phrase: routed like speech, as text. */
     private fun submitRecognized(turnId: String, text: String, claimId: String?, microphone: MicrophoneClaim?) {
-        val routing = routingNow()
-        runPhoneTurn(turnId, microphone) { id ->
+        runPhoneTurn(turnId, microphone, app.voiceCapture()) { id, captured ->
             VoiceTurnRequest(id, VoiceOrigin.PHONE, ByteArray(0), "text/plain", PhoneSpeakerSink(getApplication()), recognizedText = text,
-                wakeTurn = true, wakeClaimId = claimId, routing = routing, microphone = microphone)
+                wakeTurn = true, wakeClaimId = claimId, routing = captured.routing, microphone = microphone, deliveryCurrent = { captured.isCurrent() })
         }
     }
 
@@ -1442,24 +1851,45 @@ class PhoneViewModel(application: Application) : AndroidViewModel(application), 
      * request then shows in [PhoneUiState.pending] and a new one may start). The turn belongs to the application ([PhoneApp.launchTurn]), not to this screen:
      * leaving or recreating the screen does not end it. The orchestrator takes [microphone] over
      * when it starts the turn; a turn that never ran gives it back when its job ends.
+     *
+     * R124 (R121 F12): the turn's outcome belongs to the sign-in it started in ([actionOrigin]). Once that sign-in has ended (a sign-out,
+     * another account, a changed connection), its late outcome, auth loss included, changes nothing on this screen: no status or failure
+     * line, no signed-out state, no history reload. A genuine auth loss of the current sign-in is still said and signs out. The voice
+     * busy state follows the application's own count ([PhoneApp.phoneTurns]), whatever the outcome.
      */
-    private fun runPhoneTurn(turnId: String, microphone: MicrophoneClaim? = null, request: (String) -> VoiceTurnRequest) {
+    private fun runPhoneTurn(turnId: String, microphone: MicrophoneClaim?, destination: PhoneApp.VoiceCapture?,
+                             request: (String, PhoneApp.VoiceCapture) -> VoiceTurnRequest) {
+        if (destination == null || !destination.isCurrent()) {
+            microphone?.release()
+            val line = "Not sent: the conversation selection or sign-in changed or couldn't be verified. Try again"
+            _state.update { it.copy(voiceStatus = line, failure = line) }
+            return
+        }
         val wiring = wiringOrStatus() ?: return run { microphone?.release() }
+        if (wiring !== destination.wiring) return run { microphone?.release() }
+        val origin = actionOrigin(wiring)
         _state.update { it.copy(voiceBusy = true, voiceStatus = "Sending…") }
         app.launchTurn(turnId, phoneOrigin = true, microphone) {
             try {
-                val outcome = wiring.core.orchestrator.run(request(turnId))
+                val outcome = wiring.core.orchestrator.run(request(turnId, destination))
                 Log.i(TAG, "phone turn ${turnId.take(12)} outcome=${outcome.javaClass.simpleName}")
+                val authLost = outcome is com.rumi.hermesvoice.core.voice.VoiceTurnOutcome.NotDelivered && outcome.authRequired
+                if (!actionCurrent(origin, authLost = authLost)) {
+                    Log.i(TAG, "phone turn ${turnId.take(12)} outcome not shown: its sign-in ended")
+                    return@launchTurn
+                }
                 _state.update { it.copy(voiceStatus = VoiceOutcomeText.describe(outcome), failure = VoiceOutcomeText.describe(outcome).takeIf { outcome.failed() } ?: it.failure) }
                 reloadSelected()
             } catch (error: HermesAuthRequiredException) {
+                if (!actionCurrent(origin, authLost = true)) return@launchTurn
                 _state.update { it.copy(signedIn = false, status = "Sign in to Hermes (${error.message})", failure = "Sign in to Hermes (${error.message})") }
             } catch (error: kotlinx.coroutines.CancellationException) {
-                _state.update { it.copy(voiceStatus = "Stopped") }
+                if (actionCurrent(origin)) _state.update { it.copy(voiceStatus = "Stopped") }
                 throw error
             } catch (error: Exception) {
                 val classified = DiagClassify.of(error)
                 Log.w(TAG, "phone turn failed cause=${classified.cause.wire}")
+                if (!actionCurrent(origin)) return@launchTurn
                 _state.update { it.copy(status = "Couldn't send: ${DiagLabels.cause(classified.cause)}", failure = "Couldn't send: ${DiagLabels.cause(classified.cause)}") }
             }
         }
@@ -1491,6 +1921,10 @@ class PhoneViewModel(application: Application) : AndroidViewModel(application), 
      * request. A later reply does not count: the episode owns the microphone, so that reply was stopped.
      */
     fun captureIdle(): Boolean = !app.live.active && !recorder.isRecording && !pushToTalkOpening && captures.activeId == null &&
+        !_state.value.voiceBusy && app.phoneTurns.value == 0
+
+    /** The retained wake handoff's own idle: a late reply playing with no microphone is no capture and gives way to the call this starts. [captureIdle] stays what wake arming reads, so no window opens over a playback. */
+    fun handoffIdle(): Boolean = (!app.live.active || app.live.listenOnly) && !recorder.isRecording && !pushToTalkOpening && captures.activeId == null &&
         !_state.value.voiceBusy && app.phoneTurns.value == 0
 
     /** A hands-free request is being recorded (a tap on Talk sends it). */
@@ -1531,6 +1965,7 @@ class PhoneViewModel(application: Application) : AndroidViewModel(application), 
             held?.release()
             return false
         }
+        handsFreeDestination = app.voiceCapture()
         // The wake episode's claim (taken when the phrase was heard), or a new one: BEFORE the microphone opens.
         val microphone = held ?: app.audio.claimMicrophone(VoiceOrigin.PHONE)
         handsFreeMicrophone = microphone
@@ -1790,6 +2225,9 @@ class PhoneViewModel(application: Application) : AndroidViewModel(application), 
         updateWatch(if (device == VoiceOrigin.PHONE) latest.copy(phoneLiveEnabled = on) else latest.copy(watchLiveEnabled = on))
     }
 
+    /** The opt-in itself starts nothing; see [com.rumi.hermesvoice.phone.live.PhoneLiveVoiceController.settingsChanged] for what turning it off stops. */
+    fun setLateReplyLiveMic(on: Boolean) = updateWatch(app.settings.watchSettings().copy(lateReplyLiveMic = on))
+
     fun updateWatch(settings: WatchSettings) {
         val saved = app.settings.saveWatchSettings(settings)
         app.sharedVoiceSettings.value = saved
@@ -1800,7 +2238,8 @@ class PhoneViewModel(application: Application) : AndroidViewModel(application), 
         viewModelScope.launch {
             val result = runCatching { WatchSettingsSync.publish(getApplication(), saved) }
             Log.i(TAG, "voice settings saved+published revision=${saved.revision} wake_location=${saved.wakeLocation} " +
-                "vad_silence_s=${saved.vadSilenceSeconds} ok=${result.isSuccess}")
+                "vad_silence_s=${saved.vadSilenceSeconds} watch_live=${saved.watchLiveEnabled} " +
+                "watch_standby=${saved.watchBackgroundWakeEnabled} watch_screen_off=${saved.watchBackgroundWakeScreenOffEnabled} ok=${result.isSuccess}")
             _state.update { it.copy(status = if (result.isSuccess) "Settings sent to the Watch" else "Watch not reachable; will apply when it syncs") }
         }
     }
@@ -1829,6 +2268,8 @@ class PhoneViewModel(application: Application) : AndroidViewModel(application), 
 
     override fun onCleared() {
         app.textSends.detach(sendScreen)
+        app.newChatSends.detach(newChatScreen)
+        app.newChatShown = false
         if (app.conversationDisplay === display) app.conversationDisplay = null
         viewerJob?.cancel()
         ViewedFiles.clear(app)
@@ -1842,12 +2283,20 @@ class PhoneViewModel(application: Application) : AndroidViewModel(application), 
     companion object {
         const val HISTORY_PAGE = 50
 
+        /** The drafts key of a left New chat's unsent composer content (not a session id: session ids never contain a space). */
+        private const val NEW_CHAT_DRAFT = "new chat draft"
+
         /** Raw pages read in one older-history request while they hold no shown message. */
         private const val MAX_OLDER_STEPS = 4
 
         /** Waits before each re-read of the history for a just-arrived final reply (the last one releases its bubble regardless). */
         private val FINAL_LOOKUP_WAITS_MS = longArrayOf(0, 400, 1_000, 2_500).toList()
         private const val TAG = "HermesVoice"
+        private const val ROUTING_UNREADABLE = "Routing conversation couldn't be read."
+        private const val LIVE_UNREADABLE = "Saved Live transcript couldn't be read."
+
+        /** R102: fixed text said for kept requests of an earlier process whose acceptance was never confirmed. */
+        internal const val UNCONFIRMED_KEPT = "A message from before the app closed wasn't confirmed by Hermes. Check the conversation; it won't be sent again."
 
         /** Fixed text (never the saved answers or an error): the saved-answer copy could not be removed yet; it stays hidden and is removed as soon as the phone allows. */
         internal const val UNPLAYED_NOT_CLEARED = "Saved answers on this phone could not be removed yet. They stay hidden and are not played; removal is tried again."

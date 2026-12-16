@@ -54,6 +54,7 @@ class SettingsHelpTest {
     fun `routing and navigation help state defaults, device ownership and subordinate conditions`() {
         val routing = SettingsHelp.routing().text
         assertTrue(routing.contains("the default") && routing.contains("one setting on this phone for both devices") && routing.contains("nothing is sent"))
+        assertTrue(routing.contains("goes directly") && routing.contains("when you start") && routing.contains("With no conversation selected"))
         val phone = SettingsHelp.phoneNavigation().text
         assertTrue(phone.contains("Off by default") && phone.contains("only while this app is open") && phone.contains("Only used while routing is on"))
         assertTrue(phone.contains("kept while routing is off"))

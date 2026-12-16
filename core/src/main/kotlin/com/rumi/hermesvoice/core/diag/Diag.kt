@@ -87,7 +87,27 @@ enum class DiagCode(val wire: String, val category: DiagCategory, val legacy: Bo
 
     /** The explicit fresh call's one ready-greeting request: [n] 1 the request was sent on the data channel, 2 the provider acknowledged
      *  it; [ms] Talk to that moment. Never evidence that a greeting was generated, spoken or played (see [LIVE_SPOKE]/[LIVE_PLAYBACK]). */
-    LIVE_GREETING("live_greeting", DiagCategory.LIVE, legacy = false, v3 = true);
+    LIVE_GREETING("live_greeting", DiagCategory.LIVE, legacy = false, v3 = true),
+
+    /**
+     * R56: one Phone Live call's audio route/focus attribution (phone live LiveAudioTrace), fixed numbers only. [stage] is the call's coarse
+     * phase ("live_route" setup, "live_start" started, "playback" its first frame reached the private output), [ms] the time since this
+     * call's Talk, and the records' order is their recording order. Never audio, text, ids, names or addresses.
+     * [LIVE_AUDIO_STEP] [n]: 0 the route's focus granted, 1 refused; 2 the private output plays its first frame under the call's route
+     * focus (no request of its own); 3 an output with no call focus owner was granted its own focus, 4 refused; 5 the call's media were
+     * silenced; 6 that own focus given back; 7 the output released, the shared focus left with the route; 8 the route gave its focus back.
+     * [LIVE_AUDIO_SIGNAL] [n]: 0 a route focus change ([status] the raw code: 1 gain, -1 loss, -2 transient loss, -3 can-duck loss; a
+     * gain is never taken as regaining it), 1 the route's device set left it invalid, 2 route becoming-noisy, 3 the route's communication
+     * device left it invalid, 4 an output's own focus change ([status] as for 0), 5 the output routed elsewhere or its proven route lost,
+     * 6 the output's device removed, 7 output becoming-noisy, 8 the output's route-probe bound reached, 9 an output write refused.
+     * [fail] "stale": it reached an owner that was already closed and was ignored; without it the open owner acted on it for this call.
+     * A focus change never says who asked for focus.
+     * [LIVE_AUDIO_END], once per call after its route closed: [n] the first signal this call accepted as a loss (0-9), or 10 none (the
+     * call ended another way), with that signal's raw code in [status] and the phase it came in as [stage].
+     */
+    LIVE_AUDIO_STEP("live_audio_step", DiagCategory.LIVE, legacy = false, v3 = true),
+    LIVE_AUDIO_SIGNAL("live_audio_signal", DiagCategory.LIVE, legacy = false, v3 = true),
+    LIVE_AUDIO_END("live_audio_end", DiagCategory.LIVE, legacy = false, v3 = true);
 
     /**
      * Frequent progress records: first to be evicted when the ring is full, and never a reason to write the journal on their own

@@ -69,7 +69,7 @@ class ActivityVoiceTurnTest {
                 val alias = if (text.contains("ZETA")) "home" else "work"
                 return Scripted(Channel<RecipientEvent>(Channel.UNLIMITED).apply {
                     trySend(RecipientEvent.Activity("🧭 routing must never be shown"))
-                    trySend(RecipientEvent.Complete("""{"destination":"$alias","ack":"Sending to $alias."}""", "complete"))
+                    trySend(RecipientEvent.Complete(SyntheticRouter.routedReply("""{"destination":"$alias","ack":"Sending to $alias."}""", text), "complete"))
                 })
             }
             return Scripted(scripts.getOrPut(voiceWords(text)) { Channel(Channel.UNLIMITED) })

@@ -6,6 +6,9 @@ import java.security.MessageDigest
 
 data class LiveSessionUpdate(val commentary: Boolean, val content: String, val rowId: Long = -1)
 
+/** A final told to Live is the whole reply up to this size, as a turn's own answer is; what the app plays is the session's reply, not its last words. */
+private const val MAX_SPOKEN_BYTES = 12000
+
 /** Display-only projection. It never advances a read cursor, settles an alert or confirms playback. */
 class LiveSessionContext(private val sessionId: String, private val knownRetries: Set<Long> = emptySet()) {
     init { require(knownRetries.size<=256) }
@@ -31,7 +34,7 @@ class LiveSessionContext(private val sessionId: String, private val knownRetries
             seen[row.rowId]=fingerprint
             val speak=!hydrate && row.final && spoken.add(row.rowId)
             if(hydrate && row.final) spoken.add(row.rowId)
-            val excerpt=row.text.takeLast(600)
+            val excerpt=if(speak&&row.text.toByteArray(Charsets.UTF_8).size<=MAX_SPOKEN_BYTES)row.text else row.text.takeLast(600)
             if(!hydrate || row.rowId in visible) updates+=LiveSessionUpdate(speak,"Session ${row.role}${if(excerpt.length<row.text.length) " (excerpt)" else ""}: $excerpt",row.rowId)
         }
         while(seen.size>256) { val id=seen.keys.first();seen.remove(id);spoken.remove(id);previous.remove(id) }

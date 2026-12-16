@@ -158,7 +158,12 @@ class WatchVoiceRuntime(private val app: WatchApp) {
         override fun startRequestCapture(silenceMs: Long): Boolean = startRequestCapture(silenceMs, null)
 
         override fun startRequestCapture(silenceMs: Long, claimId: String?): Boolean {
-            if (!hasMic()) return false
+            if (!hasMic()) {
+                Log.i(TAG, "wake handoff refused reason=microphone_permission")
+                app.notice("Watch microphone permission is required")
+                return false
+            }
+            Log.i(TAG, "wake handoff contract=SECOND_UTTERANCE visible=${presence.visible} armed=${presence.armed} live=${app.settings.value.watchLiveEnabled}")
             captureClaimId = claimId
             return startCapture(TurnTrigger.WAKE_PHRASE, silenceMs).also { if (!it) captureClaimId = null }
         }
@@ -172,6 +177,7 @@ class WatchVoiceRuntime(private val app: WatchApp) {
         override fun sendRecognized(request: String) = sendRecognized(request, null)
 
         override fun sendRecognized(request: String, claimId: String?) {
+            Log.i(TAG, "wake handoff contract=RECOGNIZED_REQUEST visible=${presence.visible} armed=${presence.armed} live=${app.settings.value.watchLiveEnabled}")
             if (app.settings.value.watchLiveEnabled) { app.live.start(request, wakeTurn = true, wakeClaimId = claimId); return }
             // The recognizer's FINAL result had the request after a leading wake phrase: send it whole.
             val turnId = app.newTurn(TurnTrigger.WAKE_PHRASE)
@@ -187,6 +193,10 @@ class WatchVoiceRuntime(private val app: WatchApp) {
         override fun closed(reason: String) {
             Log.i(TAG, "wake window closed reason=$reason")
             onWakeClosed(reason)
+        }
+
+        override fun handoffBlocked(reason: String) {
+            Log.i(TAG, "wake handoff refused reason=$reason visible=${presence.visible} armed=${presence.armed}")
         }
 
         // Platform facts only; the coordinator's port decides presence (visible, or an armed session).
@@ -389,7 +399,7 @@ class WatchVoiceRuntime(private val app: WatchApp) {
         // R37: Live ends first (its capture settlement, not the wake teardown, settles a claim it may already have sent), which
         // publishes an idle Live state while the session is still armed: no wake window may open for it until the Stop is done.
         stopping = true
-        app.live.end()
+        app.live.end() // R146 F4: the shipped v44 service Stop ends media and wake but keeps accepted work and owed delivery (hangup)
         chargingObserver.stop()
         wake.wake.onChargingChanged(false)
         // Tombstone old turn/speaker identities before wake/capture teardown can clear talk state.
@@ -446,6 +456,15 @@ class WatchVoiceRuntime(private val app: WatchApp) {
     }
 
     fun hasMic() = app.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+
+    /** A Live episode accepted before OFF cannot become a legacy request at its delayed handoff.
+     * Cancel synchronously at the applied setting boundary (StateFlow may conflate OFF -> ON). */
+    internal fun onLiveModeRevoked() {
+        wake.wake.onBusy()
+        // R146 F7: the revoked episode left no window and no rearm (ALREADY_ARMED, "busy" schedules nothing); the coordinator's own idle
+        // path opens the stable-OFF session's next window in a new generation. onBusy above keeps a Live-consumed claim unreleased.
+        coordinator.onIdle()
+    }
 
     /** False when the microphone permission has to be asked for first (the activity does that). */
     fun onTalkPressed(): Boolean {
@@ -660,7 +679,8 @@ class WatchVoiceRuntime(private val app: WatchApp) {
         app.scope.launch {
             app.settings.collect { coordinator.onEligibilityChanged() }
         }
-        app.scope.launch { app.live.state.collect { state -> if (state.active || state.pending) coordinator.onBusy() else coordinator.onIdle() } }
+        // An output-only media holds the speaker, not the microphone: a wake episode under way goes on.
+        app.scope.launch { app.live.state.collect { state -> if (state.active && state.listenOnly) coordinator.onPlaybackBusy() else if (state.active || state.pending) coordinator.onBusy() else coordinator.onIdle() } }
     }
 
     companion object {

@@ -5,6 +5,7 @@ import com.rumi.hermesvoice.core.live.LiveWire
 import com.rumi.hermesvoice.core.live.WatchDirectLive
 import com.rumi.hermesvoice.core.live.WatchLiveWire
 import com.rumi.hermesvoice.core.live.WatchRelayAudio
+import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -43,5 +44,17 @@ class WatchDirectLiveR42Test {
         assertFalse(WatchDirectLive.offer("")); assertFalse(WatchDirectLive.offer("phone-relay-ready"))
         assertFalse("beyond the paired control's payload bound", WatchDirectLive.offer("v=0" + "a".repeat(WatchLiveWire.MAX_PAYLOAD)))
         assertTrue(WatchDirectLive.offer("v=0" + "a".repeat(WatchLiveWire.MAX_PAYLOAD - 3)))
+    }
+
+    @Test fun framelessControlRelaysOnlyTheAssistantTurnIdentity() {
+        val raw = """{"type":"turn.created","turn":{"role":"assistant","id":"turn","transcript":"sample"},"extra":"sample"}"""
+        val publicRelay = WatchDirectLive.EventRelay(0, normalizeTranscripts = true)
+        val framelessRelay = WatchDirectLive.EventRelay(0, normalizeTranscripts = true, framelessControl = true)
+        assertNull(publicRelay.forward(raw, 0))
+        val forwarded = JSONObject(checkNotNull(framelessRelay.forward(raw, 0)))
+        assertEquals("turn", LiveWire.assistantTurnId(forwarded))
+        assertEquals(2, forwarded.length())
+        assertEquals(2, forwarded.getJSONObject("turn").length())
+        assertNull(framelessRelay.forward(raw.replace("assistant", "user"), 0))
     }
 }
