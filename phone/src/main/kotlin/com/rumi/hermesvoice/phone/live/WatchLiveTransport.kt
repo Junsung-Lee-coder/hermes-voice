@@ -12,7 +12,7 @@ import com.rumi.hermesvoice.phone.PhoneApp
 import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.tasks.await
-import com.rumi.hermesvoice.core.live.LiveStartupProfile
+import com.rumi.hermesvoice.core.live.LiveStartupContext
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.DataInputStream
@@ -194,7 +194,7 @@ internal class WatchLiveTransport(
         }
         return true
     }
-    private var startupProfile: LiveStartupProfile? = null
+    private var startupContext: LiveStartupContext? = null
     private var history:JSONArray?=null
     private var events:((String)->Unit)?=null
     private var activity:((Boolean)->Unit)?=null
@@ -215,8 +215,8 @@ internal class WatchLiveTransport(
 
     override suspend fun connect(history: JSONArray, event: (String) -> Unit) = connect(history, null, event)
 
-    override suspend fun connect(history: JSONArray, profile: LiveStartupProfile?, event: (String) -> Unit) {
-        check(current()); this.history = history; startupProfile = profile; events = event
+    override suspend fun connect(history: JSONArray, startupContext: LiveStartupContext?, event: (String) -> Unit) {
+        check(current()); this.history = history; this.startupContext = startupContext; events = event
         beginPrivate();opened=true
         if(privateOwned&&!listenOnly){
             if(androidx.core.content.ContextCompat.checkSelfPermission(app,android.Manifest.permission.RECORD_AUDIO)!=android.content.pm.PackageManager.PERMISSION_GRANTED)
@@ -241,8 +241,8 @@ internal class WatchLiveTransport(
                 offerConsumed=true
                 if(p.body!=WatchRelayAudio.OFFER){fail("Watch media version unavailable; update the paired apps, no direct-network fallback",LiveFailureStage.WATCH_SETUP);return}
                 val context=history?:return fail("Watch media arrived outside admission",LiveFailureStage.WATCH_SETUP)
-                val profile = startupProfile
-                startupProfile = null
+                val startup = startupContext
+                startupContext = null
                 val trace=DiagTrace(DiagStage.LIVE_RELAY) // setup step of the Phone-owned provider work; the session request marks its own
                 providerJob=app.mainScope.launch(trace){
                     try{
@@ -256,7 +256,7 @@ internal class WatchLiveTransport(
                         t.observeActivity{input->app.mainScope.launch{if(current()){activity?.invoke(input);if(!input)command("dialogue","output")}}}
                         t.mute(inputMuted)
                         Log.i(PHONE_LIVE_TAG,"media session request path=relay")
-                        t.connect(context, profile){raw->app.mainScope.launch{
+                        t.connect(context, startup){raw->app.mainScope.launch{
                             if(current()){events?.invoke(raw);if(current())command("event",raw)}
                             else if(!closed&&runCatching{JSONObject(raw).optString("type")}.getOrNull()=="session.closed")events?.invoke(raw)
                         }}
@@ -304,7 +304,7 @@ internal class WatchLiveTransport(
     override fun output(enabled:Boolean){privateChanged();outputEnabled=enabled;provider?.output(enabled);command("output",enabled.toString())}
     override fun silence(){accepting=false;outputEnabled=false;heartbeat?.cancel();releasePhoneInput();input.close();provider?.silence();stopOutput("Live audio stopped");command("silence")}
     override fun close(){
-        startupProfile = null
+        startupContext = null
         if(closed)return
         command("close");closed=true;accepting=false;routeReady=false;heartbeat?.cancel();deadline?.cancel()
         releasePhoneInput();held.cancel();inputAdmission.cancel();input.close();providerJob?.cancel();provider?.close();provider=null

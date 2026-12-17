@@ -266,9 +266,15 @@ class LiveDialogue(private val callId: String, private val scope: String, privat
         }
         val delegated = pendingText
         val request = delegated?.let { LiveRoutingLine("user", it, CURRENT) }
-        val all = if (request == null) listOfNotNull(wake) + lines else
-            (listOfNotNull(wake) + lines).filter { it.phase != AFTER_NOTICE }.map { it.copy(phase = EARLIER) } +
+        val spoken = listOfNotNull(wake) + lines
+        val all = if (request == null) spoken else {
+            val earlier = spoken.filter { it.phase != AFTER_NOTICE }
+            val duplicate = earlier.lastOrNull()?.let {
+                it.role == request.role && LiveReplayOverlap.normalizedText(it.text) == LiveReplayOverlap.normalizedText(request.text)
+            } == true
+            (if (duplicate) earlier.dropLast(1) else earlier).map { it.copy(phase = EARLIER) } +
                 request + lines.filter { it.phase == AFTER_NOTICE }
+        }
         val kept = ArrayDeque<LiveRoutingLine>()
         var room = MAX_ROUTING_CHARS - (delegated?.length ?: 0)
         for (line in all.asReversed()) {

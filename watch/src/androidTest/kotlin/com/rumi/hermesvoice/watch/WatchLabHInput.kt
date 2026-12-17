@@ -27,7 +27,7 @@ internal enum class WatchLabReceiptTrial(val id: String, val optIn: String) {
     Q("v84-q", "watch84_public_cue_q_once");
 
     val pinnedSlots get() = this == M || this == P
-    val targetVersion get() = if (this == Q) 88L else 46L
+    val targetVersion get() = if (this == Q) 89L else 46L
 
     fun allows(slot: WatchLabMSlot) = this == M || (this == P && slot == WatchLabMSlot.RECALL)
 

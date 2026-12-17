@@ -550,6 +550,7 @@ class HermesVoiceCore(
         ): Pair<HermesVoiceCore, HermesGatewayConnector> {
             val selector = settings.profile
             val dashboard = HermesDashboardClient(endpoint, http, tokens, selector, liveProfileEnabled, livePostHistoryCounts)
+            if (recoveryClock != null) dashboard.profileCacheClock = recoveryClock
             val connector = HermesGatewayConnector(dashboard, http, onGatewayReplaced)
             val core = HermesVoiceCore(dashboard, dashboard, GatewayConversationPort(selector.trim().ifEmpty { null }, runtimeSetupLimits) { connector.connection() }, registry, settings,
                 voiceListener, clock, laterScope, laterWindowMs, laterWork, wakeListening, laterDeferMaxMs, laterEnabled, ownership, laterSpeaker, diag = diag, replyAlerts = replyAlerts, headset = headset, phoneSink = phoneSink,

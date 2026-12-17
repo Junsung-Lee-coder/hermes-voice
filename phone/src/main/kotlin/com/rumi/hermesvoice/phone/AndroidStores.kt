@@ -60,7 +60,7 @@ class KeystoreTokenStore(context: Context, private val onAuthorityChanged: () ->
 
     /** A local diagnostic can inspect the current scope without creating a key or repairing sign-in. */
     @Synchronized
-    internal fun loadReadOnly(): HermesBearerSession? = runCatching {
+    override fun loadReadOnly(): HermesBearerSession? = runCatching {
         val blob = prefs.getString(KEY_SESSION, null) ?: return@runCatching null
         val key = existingKey() ?: return@runCatching null
         decode(blob, key)

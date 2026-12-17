@@ -15,7 +15,7 @@ import com.google.android.gms.tasks.Task
 import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.tasks.await
-import com.rumi.hermesvoice.core.live.LiveStartupProfile
+import com.rumi.hermesvoice.core.live.LiveStartupContext
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -48,8 +48,7 @@ internal class WatchDirectLiveTransport(
     private val ready=CompletableDeferred<Unit>()
     /** The Watch opened its own audio route before its offer; the Watch checks that route again before it enables any output. */
     @Volatile override var routeReady=false;private set
-    private var startupProfile: LiveStartupProfile? = null
-    private var prepareStartup: (suspend () -> JSONArray?)? = null
+    private var prepareStartup: (suspend () -> Pair<JSONArray, LiveStartupContext?>?)? = null
     private var events:((String)->Unit)?=null
     val evidence = WatchDirectCallEvidence()
     private var activity:((Boolean)->Unit)?=null
@@ -113,14 +112,13 @@ internal class WatchDirectLiveTransport(
     @Volatile override var dialect = LiveDialect.PUBLIC
         private set
 
-    override suspend fun connect(history:JSONArray,event:(String)->Unit) = connectAtOffer({ history }, event)
-    suspend fun connectAtOffer(startup: suspend () -> JSONArray?, event: (String) -> Unit) =
-        connectAtOffer(startup, event, null)
+    override suspend fun connect(history: JSONArray, event: (String) -> Unit) = connect(history, null, event)
+    override suspend fun connect(history: JSONArray, startupContext: LiveStartupContext?, event: (String) -> Unit) =
+        connectAtOffer({ history to startupContext }, event)
 
     /** The admitted controller supplies this call's final startup input once, on Main for the consumed offer. */
-    suspend fun connectAtOffer(startup: suspend () -> JSONArray?, event: (String) -> Unit,
-                               profile: LiveStartupProfile?) {
-        check(current());startupProfile = profile;prepareStartup=startup;events=event;opened=true;lastWatch=app.live.clockNow()
+    suspend fun connectAtOffer(startup: suspend () -> Pair<JSONArray, LiveStartupContext?>?, event: (String) -> Unit) {
+        check(current());prepareStartup=startup;events=event;opened=true;lastWatch=app.live.clockNow()
         check(command("open", JSONObject().put(WatchDirectLive.OPEN, true)
             .put(WatchDirectLive.NORMALIZED_TRANSCRIPTS, true).put(WatchDirectLive.FRAMELESS_TURNS, true).put(WatchDirectLive.FRAMELESS_CONTROL, true).put("muted", inputMuted).put("private", false)
             .put("automatic", automatic).put("listen_only", listenOnly).toString()))
@@ -149,8 +147,6 @@ internal class WatchDirectLiveTransport(
                 offerConsumed=true
                 if(!WatchDirectLive.offer(p.body)){fail("Watch media version unavailable; update the paired apps, no Phone audio fallback",LiveFailureStage.WATCH_SETUP);return}
                 val startup=prepareStartup?:return fail("Watch media arrived outside admission",LiveFailureStage.WATCH_SETUP)
-                val profile = startupProfile
-                startupProfile = null
                 prepareStartup=null
                 val trace=DiagTrace(DiagStage.LIVE_MEDIA) // the session request marks its own step
                 session=app.mainScope.launch(trace){
@@ -158,13 +154,14 @@ internal class WatchDirectLiveTransport(
                         if(!current())return@launch
                         ensureActive()
                         setupProgress=SetupProgress.STARTUP
-                        val context=startup()?:return@launch
+                        val (history, context) = startup() ?: return@launch
                         ensureActive()
                         if(!current())return@launch
                         routeReady=true
                         setupProgress=SetupProgress.SESSION_REQUEST
                         Log.i(PHONE_LIVE_TAG,"media session request path=direct")
-                        val answer=dashboard.createLiveSession(p.body, context, profile, ::current) // ONCE with the Watch's own offer; never retried after uncertainty.
+                        val answer=dashboard.createLiveSession(p.body, history, startupCurrent = ::current,
+                            phoneOrigin = false, startupContext = context) // ONCE with the Watch's own offer; never retried after uncertainty.
                         dialect = answer.dialect
                         trace.stage=DiagStage.LIVE_ANSWER
                         if(!current())return@launch
@@ -210,7 +207,7 @@ internal class WatchDirectLiveTransport(
     override fun mute(muted:Boolean){if(micDropped&&!muted)return;inputMuted=muted;if(opened)command("mute",muted.toString())}
     override fun output(enabled:Boolean){outputEnabled=enabled;command("output",enabled.toString())}
     override fun silence(){
-        accepting=false;prepareStartup=null;startupProfile=null;outputEnabled=false;heartbeat?.cancel()
+        accepting=false;prepareStartup=null;outputEnabled=false;heartbeat?.cancel()
         if(!routeReady)session?.cancel() // cancel offer preparation before the dashboard request
         command("silence")
     }
@@ -218,7 +215,7 @@ internal class WatchDirectLiveTransport(
         if(closed)return
         command("close");closed=true;accepting=false;routeReady=false;heartbeat?.cancel();deadline?.cancel();session?.cancel()
         Log.i(PHONE_LIVE_DIAGNOSTICS_TAG, evidence.record())
-        queue.close();ready.cancel();prepareStartup=null;startupProfile=null;events=null;activity=null;microphone=null
+        queue.close();ready.cancel();prepareStartup=null;events=null;activity=null;microphone=null
         app.mainScope.launch{withTimeoutOrNull(3000){sender.join()};sender.cancel()}
     }
 }

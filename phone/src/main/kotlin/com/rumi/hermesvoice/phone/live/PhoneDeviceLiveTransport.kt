@@ -6,7 +6,7 @@ import com.rumi.hermesvoice.core.net.HermesDashboardClient
 import com.rumi.hermesvoice.core.live.LivePcmFrame
 import com.rumi.hermesvoice.phone.PhoneApp
 import kotlinx.coroutines.*
-import com.rumi.hermesvoice.core.live.LiveStartupProfile
+import com.rumi.hermesvoice.core.live.LiveStartupContext
 import org.json.JSONArray
 
 /** Phone-origin Live uses the same verified external capture as Watch-origin headset input.
@@ -55,12 +55,12 @@ internal class PhoneDeviceLiveTransport(private val app:PhoneApp,private val das
 
     override suspend fun connect(history: JSONArray, event: (String) -> Unit) = connect(history, null, event)
 
-    override suspend fun connect(history: JSONArray, profile: LiveStartupProfile?, event: (String) -> Unit) {
+    override suspend fun connect(history: JSONArray, startupContext: LiveStartupContext?, event: (String) -> Unit) {
         check(current())
         if(listenOnly){
             val t=nativeFactory(SilentLiveInput(),if(privateId!=null)::decoded else null);native=t
             t.observeActivity{activity?.invoke(it)};t.mute(true);t.output(output&&!interrupted)
-            t.connect(history, profile, event)
+            t.connect(history, startupContext, event)
             return
         }
         val personal=app.headset.output()
@@ -80,7 +80,7 @@ internal class PhoneDeviceLiveTransport(private val app:PhoneApp,private val das
         app.live.inputPending(inputName+if(muted)" selected · muted" else " · waiting for capture")
         val t=nativeFactory(source,if(privateId!=null)::decoded else null);native=t
         t.observeActivity{activity?.invoke(it)};t.mute(muted||interrupted);t.output(output&&!interrupted)
-        t.connect(history, profile, event)
+        t.connect(history, startupContext, event)
     }
     override fun send(json:String)=!closed&&native?.send(json)==true // End may still send the owned session.close, never new work
     override fun mute(muted:Boolean){if(micDropped&&!muted)return;this.muted=muted;capture?.mute(muted||interrupted);native?.mute(muted||interrupted)}

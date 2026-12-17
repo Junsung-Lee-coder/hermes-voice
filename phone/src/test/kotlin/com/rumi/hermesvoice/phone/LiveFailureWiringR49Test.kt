@@ -37,7 +37,7 @@ class LiveFailureWiringR49Test {
         val connect = controller.substringAfter("private fun connectMedia(").substringBefore("private fun catalogueUnavailable(")
         assertTrue("record serialized startup metadata before media can deliver events",
             connect.indexOf("observeStartup(if (origin == VoiceOrigin.WATCH) LiveMediaPath.WATCH_RELAY else LiveMediaPath.PHONE, known != null, startup)") in
-                0 until connect.indexOf("t.connect(history, profile)"))
+                0 until connect.indexOf("t.connect(history,"))
         assertTrue(connect.contains("liveDiagnostic(it + offerStats)"))
         val transcript = controller.substringAfter("is LiveEvent.Transcript ->").substringBefore("is LiveEvent.Confirmation")
         assertTrue("sample output admission at the accepted nonblank delta", transcript.contains("callDiagnostics.firstOutput("))

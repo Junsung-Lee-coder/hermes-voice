@@ -10,7 +10,7 @@ import com.rumi.hermesvoice.core.diag.diagMark
 import com.rumi.hermesvoice.core.net.HermesDashboardClient
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.withTimeout
-import com.rumi.hermesvoice.core.live.LiveStartupProfile
+import com.rumi.hermesvoice.core.live.LiveStartupContext
 import org.json.JSONArray
 import org.webrtc.*
 import org.webrtc.audio.JavaAudioDeviceModule
@@ -21,7 +21,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 interface LiveTransport : AutoCloseable {
     val dialect: LiveDialect get() = LiveDialect.PUBLIC
     suspend fun connect(history: JSONArray, event: (String) -> Unit)
-    suspend fun connect(history: JSONArray, profile: LiveStartupProfile?, event: (String) -> Unit) = connect(history, event)
+    suspend fun connect(history: JSONArray, startupContext: LiveStartupContext?, event: (String) -> Unit) = connect(history, event)
     fun send(json: String): Boolean
     fun mute(muted: Boolean)
     fun silence()
@@ -109,7 +109,7 @@ class WebRtcLiveTransport(private val context: Context, private val dashboard: H
 
     override suspend fun connect(history: JSONArray, event: (String) -> Unit) = connect(history, null, event)
 
-    override suspend fun connect(history: JSONArray, profile: LiveStartupProfile?, event: (String) -> Unit) = withTimeout(LiveLifetime.CONNECT_MS) {
+    override suspend fun connect(history: JSONArray, startupContext: LiveStartupContext?, event: (String) -> Unit) = withTimeout(LiveLifetime.CONNECT_MS) {
         diagMark(DiagStage.LIVE_MEDIA) // setup stage for a type-only failure observation; the session request marks its own
         check(!closed.get()); deliver = event
         PeerConnectionFactory.initialize(PeerConnectionFactory.InitializationOptions.builder(context.applicationContext)
@@ -189,7 +189,8 @@ class WebRtcLiveTransport(private val context: Context, private val dashboard: H
         withTimeout(LiveLifetime.ICE_MS) { ice.await() }
         check(!closed.get())
         val local = peer!!.localDescription.description
-        val answer = dashboard.createLiveSession(local, history, profile, startupCurrent, phoneOrigin) // ONCE; never retry creation after uncertainty.
+        val answer = dashboard.createLiveSession(local, history, startupCurrent = startupCurrent,
+            phoneOrigin = phoneOrigin, startupContext = startupContext) // ONCE; never retry creation after uncertainty.
         dialect = answer.dialect
         diagMark(DiagStage.LIVE_ANSWER)
         check(!closed.get())

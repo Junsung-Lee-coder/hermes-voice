@@ -11,7 +11,8 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.rumi.hermesvoice.core.VoiceOrigin
 import com.rumi.hermesvoice.core.live.LiveDialect
-import com.rumi.hermesvoice.core.live.LiveStartupProfile
+import com.rumi.hermesvoice.core.live.LiveStartupContext
+import com.rumi.hermesvoice.core.live.StartupContextReason
 import com.rumi.hermesvoice.core.live.LiveWire
 import com.rumi.hermesvoice.core.sessions.AppSessionRepository
 import com.rumi.hermesvoice.core.sessions.OwnedRole
@@ -362,8 +363,8 @@ private class LabTransport(app: PhoneApp, wiring: PhoneApp.Wiring, cue: J84CueIn
 
     override val dialect get() = native.dialect
     override suspend fun connect(history: JSONArray, event: (String) -> Unit) = connect(history, null, event)
-    override suspend fun connect(history: JSONArray, profile: LiveStartupProfile?, event: (String) -> Unit) {
-        native.connect(history, profile) { raw ->
+    override suspend fun connect(history: JSONArray, startupContext: LiveStartupContext?, event: (String) -> Unit) {
+        native.connect(history, startupContext) { raw ->
             report.inbound(raw, native.dialect)
             event(raw)
         }
@@ -477,6 +478,30 @@ private class LiveLabReport(variant: String, private val isolated: IsolatedCase?
     @Synchronized fun diagnostic(record: String, matches: Boolean?) {
         // Observer emits only the controller's fixed-label diagnostics and metadata.
         diagnostics.put(record)
+        if (record.startsWith("startup_context ")) {
+            val fields = record.split(' ').drop(1).associate { it.substringBefore('=') to it.substringAfter('=') }
+            val startup = JSONObject()
+            fun code(key: String, allowed: Set<String>) {
+                fields[key]?.takeIf { it in allowed }?.let { startup.put(key, it) }
+            }
+            code("origin", setOf("PHONE", "WATCH"))
+            code("scheme", setOf("http", "https"))
+            fields["wake"]?.toBooleanStrictOrNull()?.let { startup.put("wake", it) }
+            val presence = setOf("INJECTED", "NONE")
+            for (key in listOf("profile", "chat")) code(key, presence)
+            val reasons = StartupContextReason.entries.map { it.code }.toSet()
+            for (key in listOf("reason", "chat_reason")) code(key, reasons)
+            for (key in listOf("history", "dev", "user_msgs", "assistant", "chat_rows"))
+                fields[key]?.toIntOrNull()?.takeIf { it >= 0 }?.let { startup.put(key, it) }
+            for (key in listOf("soul", "user", "memory")) {
+                val entry = fields[key] ?: continue
+                val bytes = entry.substringBefore('/').toIntOrNull()?.takeIf { it >= 0 } ?: continue
+                val truncated = entry.substringAfter('/')
+                if (truncated == "0" || truncated == "1")
+                    startup.put(key, JSONObject().put("bytes", bytes).put("truncated", truncated == "1"))
+            }
+            result.put("startup_context", startup)
+        }
         if (timeline != null && record.startsWith("stage=")) {
             val stage = record.substringAfter("stage=").substringBefore(' ')
             if (DIAGNOSTIC_STAGE.matches(stage)) timeline.record("diag:$stage")

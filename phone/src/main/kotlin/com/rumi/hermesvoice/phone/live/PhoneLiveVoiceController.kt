@@ -97,10 +97,11 @@ class PhoneLiveVoiceController(private val app: PhoneApp) {
     private var watchNode: String? = null
     private var callScope: String? = null
     private var wiring: PhoneApp.Wiring? = null
+    private var usedRememberedProfile = false
     private var dialogue: LiveDialogue? = null
     private var textLease: LiveTextHistory.Lease? = null
     private var callSelection: String? = null
-    private var selectionRevision = 0L
+    @Volatile private var selectionRevision = 0L
     private var directSelection: LiveSelectedChat? = null
     private fun selectedNow(selection: LiveSelectedChat) =
         selection.matches(app.selectedConversationId, selectionRevision)
@@ -620,9 +621,17 @@ class PhoneLiveVoiceController(private val app: PhoneApp) {
             audioLease = audioOwned; if (!quietCall) mic = owned
         }
         listenOnly = quietCall; automaticCall = autoStarting
+        usedRememberedProfile = false
         wiring = w; callScope = scope; origin = device; watchNode = node
         textLease = null; callSelection = app.selectedConversationId; routedSelection = null; transcriptCall = null
         directSelection = callSelection?.takeUnless { autoStarting }?.let { LiveSelectedChat(it, selectionRevision) }
+        if (BuildConfig.LIVE_PROFILE_DEV) {
+            // An inconclusive cache check leaves any in-flight read available for the call to join.
+            val cancelRefresh = automaticCall || runCatching {
+                w.dashboard.hasRememberedLiveStartupProfile(defaultOnly = directSelection == null)
+            }.getOrDefault(false)
+            if (cancelRefresh) app.cancelStartupProfileRefresh()
+        }
         callId = UUID.randomUUID().toString(); wakeSeed = recognizedText?.takeIf { it.isNotBlank() }; dialogue = LiveDialogue(callId, scope, wakeSeed); waitingSince = null; processed.clear(); routingPasses = 0; orders = HashMap()
         unavailableAnswered.clear(); unavailableDeferred.clear(); watchDeliveryPaused = false
         wakeStart = if (isWake) WakeStart(w.core.wakeAdmission, device, node.orEmpty(), wakeClaimId, revision) else null
@@ -728,15 +737,21 @@ class PhoneLiveVoiceController(private val app: PhoneApp) {
                     // Unselected calls scan alongside media. A selected call briefly waits for exact verification to admit replay.
                     // Automatic reply playback still acquires nothing before its follow catalogue arrives.
                     val catalogueRead = readCatalogue(token, w).also { catalogueJob = it }
-                    val profileRead = async {
-                        if (!BuildConfig.LIVE_PROFILE_DEV || automaticCall || wakeStart != null || !current(token))
-                            return@async null
-                        withTimeoutOrNull(16_000) {
-                            try { w.dashboard.liveStartupProfile(defaultOnly = directSelection == null) }
-                            catch (cancelled: CancellationException) { throw cancelled }
-                            catch (_: Exception) { null }
+                    val wakeCall = wakeStart != null
+                    val startupEnabled = BuildConfig.LIVE_PROFILE_DEV && !automaticCall
+                    var timedOutProfile: () -> LiveStartupContext = { LiveStartupContext(profileReason = StartupContextReason.TIMEOUT) }
+                    val profileRead = if (startupEnabled) async {
+                        try {
+                            if (!current(token)) return@async LiveStartupContext(profileReason = StartupContextReason.LOGIN_CHANGED)
+                            withTimeoutOrNull(PROFILE_STARTUP_MS) {
+                                w.dashboard.readLiveStartupProfileForCall(defaultOnly = directSelection == null,
+                                    onRemembered = { usedRememberedProfile = true }) { timedOutProfile = it }
+                            } ?: timedOutProfile()
+                        } catch (cancelled: CancellationException) { throw cancelled }
+                        catch (error: Throwable) {
+                            LiveStartupContext(profileReason = StartupContextReason.ERROR, profileError = error.javaClass)
                         }
-                    }
+                    } else null
                     trace.stage = DiagStage.LIVE_CATALOG
                     if (resumeFence != null) { catalogueRead.join(); if (catalogue == null || !fenced(token)) return@launch }
                     // The selected conversation's own earlier Live text is replayed only when the complete catalogue lists it or an exact fresh
@@ -754,26 +769,42 @@ class PhoneLiveVoiceController(private val app: PhoneApp) {
                             catch (_: SessionNotOwnedException) { false }
                             catch (_: Exception) { null }
                     }
-                    val fetchedProfile = profileRead.await()
+                    // Use media setup time for the read. Only the first POST waits for any remainder.
+                    val fetchedProfile = if (profileRead != null) LiveStartupContext(awaitProfile = {
+                        val waitMs = if (wakeCall) WAKE_PROFILE_WAIT_MS else MANUAL_PROFILE_WAIT_MS
+                        withTimeoutOrNull(waitMs) { profileRead.await() } ?: timedOutProfile()
+                    }) else LiveStartupContext(profileReason =
+                        if (automaticCall) StartupContextReason.AUTOMATIC else StartupContextReason.DISABLED)
                     if (!current(token)) { if (isCurrent(token)) end("Connection changed", kind = "scope"); return@launch }
                     if (!fenced(token)) return@launch
                     fun selectionCurrent() = direct?.let(::selectedNow)
                         ?: (selection == app.selectedConversationId || routedThere(app.selectedConversationId))
                     val wake = wakeSeed
-                    val profile = if (fetchedProfile != null && direct != null && deliverable == true && selectionCurrent()) {
-                        val bodies = app.recentBodies
-                        val storeEpoch = bodies.storeEpoch()
-                        val chat = try {
-                            withContext(Dispatchers.IO) { bodies.load(direct.sessionId, promote = false)?.page }
+                    val startupContext = fetchedProfile.copy(wake = wakeCall, diagnostic = { record ->
+                        diagnosticObserver?.invoke(record)
+                        Log.i(PHONE_LIVE_DIAGNOSTICS_TAG, record)
+                    })
+                    val context = if (startupEnabled && direct != null && deliverable == true && selectionCurrent()) {
+                        val selectedContext = try {
+                            val bodies = app.recentBodies
+                            val storeEpoch = bodies.storeEpoch()
+                            val chat = withContext(Dispatchers.IO) { bodies.load(direct.sessionId, promote = false)?.page }
+                            startupContext.withSelectedChat(chat, direct.sessionId, wake) {
+                                current(token) && selectedNow(direct) && bodies.storeEpoch() == storeEpoch &&
+                                    w.core.sessions.stillOwnsLiveSelection(direct.sessionId)
+                            }
                         } catch (cancelled: CancellationException) { throw cancelled }
-                        catch (_: Exception) { null }
+                        catch (error: Throwable) {
+                            startupContext.copy(chatReason = StartupContextReason.ERROR, chatError = error.javaClass)
+                        }
                         if (!current(token)) { if (isCurrent(token)) end("Connection changed", kind = "scope"); return@launch }
                         if (!fenced(token)) return@launch
-                        fetchedProfile.withSelectedChat(chat, direct.sessionId, wake) {
-                            current(token) && selectedNow(direct) && bodies.storeEpoch() == storeEpoch &&
-                                w.core.sessions.stillOwnsLiveSelection(direct.sessionId)
-                        }
-                    } else fetchedProfile
+                        selectedContext
+                    } else startupContext.copy(chatReason = when {
+                        !startupEnabled -> startupContext.profileReason
+                        direct == null -> StartupContextReason.NO_SELECTION
+                        else -> StartupContextReason.NOT_DELIVERABLE
+                    })
                     val selectionAdmitted = selectionCurrent()
                     textLease = if (automaticCall) null else if (deliverable == true && selectionAdmitted) runCatching {
                         app.liveTextHistory.begin(callScope ?: error("scope"), selection.orEmpty())
@@ -792,9 +823,10 @@ class PhoneLiveVoiceController(private val app: PhoneApp) {
                         val credentials = login?.let { listOf(it.accessToken, it.refreshToken) }.orEmpty()
                         return replay.filter { row -> credentials.none { it.isNotBlank() && row.text.contains(it) } }
                     }
-                    val startup = LiveStartupInput.prepare(known, selection, startupReplay(), wake,
-                        greeting = startupGreeting, selectedDirect = direct != null, profileContext = profile != null,
-                        priorVoiceBlock = watchWake)
+                    val initialReplay = startupReplay()
+                    fun prepareInitial(reserve: Boolean) = LiveStartupInput.prepare(known, selection, initialReplay, wake,
+                        greeting = startupGreeting, selectedDirect = direct != null, profileContext = reserve, priorVoiceBlock = watchWake)
+                    val startup = prepareInitial(false)
                     val history = startup.history
                     val includeGreeting = LiveStartupInput.greets(history) // Preserve the initial budget decision on rebuild.
                     catalogueGiven = known != null
@@ -826,6 +858,14 @@ class PhoneLiveVoiceController(private val app: PhoneApp) {
                         callDiagnostics.setup(path, verified, dispatched.wakeSeed, dispatched.wakeCue)
                             ?.let { liveDiagnostic(it + offerStats) }
                     }
+                    fun reserveContext(base: LivePreparedStartup, prepare: () -> LivePreparedStartup): LiveStartupContext {
+                        if (watchWake || (context.profile == null && context.awaitProfile == null)) return context
+                        return try { context.copy(reservedHistory = prepare().takeIf { it.wakeCue == base.wakeCue }?.history) }
+                        catch (cancelled: CancellationException) { throw cancelled }
+                        catch (error: Throwable) {
+                            context.copy(profileReason = StartupContextReason.ERROR, awaitProfile = null, profileError = error.javaClass)
+                        }
+                    }
                     val receive: (String) -> Unit = { raw ->
                         app.mainScope.launch {
                             if (closing.containsKey(token)) {
@@ -854,40 +894,40 @@ class PhoneLiveVoiceController(private val app: PhoneApp) {
                                 textLease === startupLease && (direct?.let(::selectedNow) ?: (selection == app.selectedConversationId || routedThere(app.selectedConversationId))) &&
                                     (selection == null || verifiedCatalogue == null || verifiedCatalogue.any { it.owned.storedSessionId == selection })
                             }.orEmpty()
-                            val dispatched = when {
-                                watchWake && direct == null && verifiedCatalogue == null -> {
-                                    // A Direct wake can keep talking after a pending dispatch. Its backend
-                                    // authority stays closed because the catalogue is startup-only on this path.
-                                    val pending = LiveStartupInput.withoutWatchWakeCatalogue(previous, wake,
-                                        deduplicateWake = false, profileContext = profile != null)
-                                    catalogueRead.cancel()
-                                    catalogueJob = null
-                                    deferredWatchWakeCatalogue = wake != null
-                                    mutable.update { it.copy(catalogueUnavailable = true) }
-                                    pending
+                            val pending = watchWake && direct == null && verifiedCatalogue == null
+                            fun dispatch(reserve: Boolean): LivePreparedStartup {
+                                val dispatched = when {
+                                    pending -> LiveStartupInput.withoutWatchWakeCatalogue(previous, wake,
+                                        deduplicateWake = false, profileContext = reserve)
+                                    watchWake || complete != null ->
+                                        LiveStartupInput.prepare(verifiedCatalogue, selection, previous, wake,
+                                            greeting = includeGreeting, selectedDirect = direct != null, deduplicateWake = false,
+                                            profileContext = reserve, priorVoiceBlock = watchWake)
+                                    previous != startup.replayCandidates ->
+                                        LiveStartupInput.prepare(known, selection, previous, wake, greeting = includeGreeting,
+                                            selectedDirect = direct != null, deduplicateWake = false, profileContext = reserve)
+                                    else -> if (reserve) prepareInitial(true) else startup
                                 }
-                                watchWake || complete != null -> {
-                                    LiveStartupInput.prepare(verifiedCatalogue, selection, previous, wake,
-                                        greeting = includeGreeting, selectedDirect = direct != null, deduplicateWake = false,
-                                        profileContext = profile != null, priorVoiceBlock = watchWake).also {
-                                        catalogueGiven = verifiedCatalogue != null
-                                    }
-                                }
-                                previous != startup.replayCandidates ->
-                                    LiveStartupInput.prepare(known, selection, previous, wake, greeting = includeGreeting,
-                                        selectedDirect = direct != null, deduplicateWake = false, profileContext = profile != null)
-                                else -> startup
+                                return if (watchWake) LiveStartupInput.withKoreanWakeCue(dispatched) else dispatched
                             }
-                            val prepared = if (watchWake) LiveStartupInput.withKoreanWakeCue(dispatched) else dispatched
+                            val prepared = dispatch(false)
+                            if (pending) {
+                                // A Direct wake can keep talking after a pending dispatch. Its backend
+                                // authority stays closed because the catalogue is startup-only on this path.
+                                catalogueRead.cancel()
+                                catalogueJob = null
+                                deferredWatchWakeCatalogue = wake != null
+                                mutable.update { it.copy(catalogueUnavailable = true) }
+                            } else if (watchWake || complete != null) catalogueGiven = verifiedCatalogue != null
                             t.evidence.koreanWakeCue = prepared.koreanWakeCue
                             observeStartup(LiveMediaPath.WATCH_DIRECT, known != null || complete != null, prepared, offerStats)
                             historyGreets = LiveStartupInput.greets(prepared.history)
-                            prepared.history
-                        }, event = receive, profile = profile)
+                            prepared.history to reserveContext(prepared) { dispatch(true) }
+                        }, event = receive)
                     } else {
                         observeStartup(if (origin == VoiceOrigin.WATCH) LiveMediaPath.WATCH_RELAY else LiveMediaPath.PHONE, known != null, startup)
                         historyGreets = includeGreeting
-                        t.connect(history, profile) { receive(it) }
+                        t.connect(history, reserveContext(startup) { prepareInitial(true) }) { receive(it) }
                     }
                     trace.stage = DiagStage.LIVE_START
                     if (!current(token)) { t.close(); return@launch }
@@ -2205,6 +2245,10 @@ class PhoneLiveVoiceController(private val app: PhoneApp) {
             return
         }
         val oldEpoch = epoch
+        val refreshWiring = wiring?.takeIf {
+            usedRememberedProfile && kind != "scope" && kind != "signout"
+        }
+        usedRememberedProfile = false
         if (origin == VoiceOrigin.WATCH) Log.i(PHONE_LIVE_TAG, "media ended kind=$meant started=${mutable.value.started}")
         watchDeliveryPaused = false; unavailableDeferred.clear()
         val finalVoice = dialogue?.takeIf {
@@ -2249,6 +2293,7 @@ class PhoneLiveVoiceController(private val app: PhoneApp) {
         }
         wiring = null; callScope = null; watchNode = null; wakeSeed = null; catalogue = null; startupGreeting = false
         wakeHandoff = null; deferredWatchWakeCatalogue = false
+        refreshWiring?.let(app::refreshStartupProfileAfterCall)
     }
     private fun diagOrigin() = if (origin == VoiceOrigin.WATCH) DiagOrigin.WATCH else DiagOrigin.PHONE
     /** The call's one end observation (see [DiagCode.LIVE_ENDED]) and, once it had started, its provider transcript delta counts. */
@@ -2275,6 +2320,9 @@ class PhoneLiveVoiceController(private val app: PhoneApp) {
     }
     private companion object {
         const val WATCH_WAKE_CATALOGUE_WAIT_MS = 60_000L
+        const val PROFILE_STARTUP_MS = 16_000L
+        const val WAKE_PROFILE_WAIT_MS = 250L
+        const val MANUAL_PROFILE_WAIT_MS = 1_000L
         private const val SELECTED_UNAVAILABLE = "Nothing was submitted because the selected chat could not be verified. Open the intended chat and start a new Live call."
         const val CATALOGUE_UNAVAILABLE = "Live catalogue unavailable; conversation continues. Nothing was submitted; use chat for backend work."
         /** R146 F3: the one fixed answer bound to each delegation made while the catalogue is unavailable. */

@@ -11,19 +11,31 @@ import com.rumi.hermesvoice.core.live.LiveProfileSelection
 import com.rumi.hermesvoice.core.live.LiveReplayOverlap
 import com.rumi.hermesvoice.core.live.LivePriorVoice
 import com.rumi.hermesvoice.core.live.LiveStartupBudget
+import com.rumi.hermesvoice.core.live.LiveStartupContext
 import com.rumi.hermesvoice.core.live.LiveTextMessage
 import com.rumi.hermesvoice.core.live.LiveStartupProfile
+import com.rumi.hermesvoice.core.live.StartupContextReason
 import com.rumi.hermesvoice.core.sessions.HermesSessionsApi
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
+import java.nio.charset.CharacterCodingException
 import java.util.Base64
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
@@ -216,18 +228,24 @@ class HermesDashboardClient(
     suspend fun exchangeNativeCode(code: String, codeVerifier: String, persist: Boolean = true): HermesBearerSession = withContext(Dispatchers.IO) {
         val body = JSONObject().put("code", code).put("code_verifier", codeVerifier)
         val url = endpoint.route("auth/native/token")
-        val binding = liveProfileLoginBinding()
+        val binding = liveProfileLoginBinding()?.takeIf { url.isHttps }
         val session = execute(request(url, "POST", body, bearer = null), if (binding != null) privateHttp else http).use {
             if (it.code != 200) throw HermesHttpException(it.code, "native token exchange failed (${it.code})")
             if (binding != null && !isDirectTlsResponse(it, url))
                 throw HermesProtocolException("native token exchange did not use the configured HTTPS endpoint")
             HermesBearerSession.fromJson(it.body?.string().orEmpty()).copy(liveProfileLogin = binding)
         }
-        if (persist) tokens.save(session)
+        if (persist) {
+            forgetLiveStartupProfile()
+            tokens.save(session)
+        }
         session
     }
 
-    fun signOutLocally() = tokens.clear()
+    fun signOutLocally() {
+        forgetLiveStartupProfile()
+        tokens.clear()
+    }
 
     fun isSignedIn(): Boolean = tokens.load() != null
 
@@ -237,7 +255,7 @@ class HermesDashboardClient(
     }
 
     private fun liveProfileLoginBinding(): String? {
-        if (!liveProfileEnabled || !endpoint.baseUrl.isHttps) return null
+        if (!liveProfileEnabled) return null
         val selection = LiveProfileSelection.fromSetting(profile) ?: return null
         return "$endpoint\n${selection.setting}"
     }
@@ -254,10 +272,19 @@ class HermesDashboardClient(
         url.isHttps && response.request.url == url && response.handshake != null &&
             response.cacheResponse == null && response.priorResponse == null
 
-    private fun currentProfileLogin(session: HermesBearerSession): Boolean =
-        session.liveProfileLogin != null && session.liveProfileLogin == liveProfileLoginBinding() &&
-            session.provider.isNotBlank() && session.userId.isNotBlank() &&
-            (session.expiresAt ?: 0) > System.currentTimeMillis() / 1_000 && tokens.load() == session
+    private fun isDirectProfileResponse(response: Response, url: HttpUrl): Boolean =
+        response.request.url == url && (!url.isHttps || response.handshake != null) &&
+            response.cacheResponse == null && response.priorResponse == null &&
+            response.header("Age") == null && response.header("Location") == null && !response.cacheControl.isPublic
+
+    private fun profileLoginMatches(session: HermesBearerSession): Boolean {
+        val binding = liveProfileLoginBinding() ?: return false
+        // A legacy login belongs to the same store and connection epoch as every other dashboard call.
+        return session.liveProfileLogin == null || session.liveProfileLogin == binding
+    }
+
+    private fun currentProfileLogin(session: HermesBearerSession, load: () -> HermesBearerSession? = tokens::load): Boolean =
+        profileLoginMatches(session) && load() == session
 
     private suspend fun <T> withPrivateCall(client: OkHttpClient, request: Request, block: suspend (Call) -> T): T =
         withContext(Dispatchers.IO) {
@@ -270,79 +297,456 @@ class HermesDashboardClient(
             }
         }
 
-    private class StockRead(val json: JSONObject? = null, val status: Int = 0)
+    private class StockRead(val json: JSONObject? = null, val status: Int = 0,
+                            val transportError: Class<out IOException>? = null)
 
-    /** Keep completed documents if a sibling stalls. The phone still owns the outer 5,000 ms deadline. */
-    suspend fun liveStartupProfile(defaultOnly: Boolean = false): LiveStartupProfile? {
-        val requested = LiveProfileSelection.fromSetting(profile) ?: return null
-        if (defaultOnly && requested.setting.isNotEmpty()) return null
-        if (liveProfileLoginBinding() == null) return null
-        val session = tokens.load()?.takeIf(::currentProfileLogin) ?: return null
-        val name = requested.profile
-        val docs = java.util.concurrent.ConcurrentHashMap<String, String>()
-        val unauthorized = java.util.concurrent.atomic.AtomicBoolean()
-
-        suspend fun get(url: HttpUrl, checkScope: Boolean = false): StockRead {
-            val read = request(url, "GET", null, session.accessToken).newBuilder()
-                .header("Cache-Control", "no-store").build()
-            return try {
-                withPrivateCall(profileHttp, read) { call ->
-                    if (unauthorized.get() || !currentProfileLogin(session)) return@withPrivateCall StockRead()
-                    call.await().use { response ->
-                        if (response.code == 401) unauthorized.set(true)
-                        if (!isDirectTlsResponse(response, url) || response.header("Age") != null ||
-                            response.header("Location") != null || response.cacheControl.isPublic ||
-                            !currentProfileLogin(session)) return@use StockRead()
-                        if (response.code != 200) return@use StockRead(status = response.code)
-                        val media = response.body?.contentType()
-                        if (media?.type != "application" || media.subtype != "json") return@use StockRead()
-                        val body = boundedText(response, LiveStartupProfile.MAX_RESPONSE_BYTES, strictUtf8 = true)
-                        if (checkScope && !StockLiveProfile.scopeShape(body)) return@use StockRead()
-                        StockRead(StockLiveProfile.decode(body, name), 200)
-                    }
-                }
-            } catch (_: IOException) { currentCoroutineContext().ensureActive(); StockRead() }
-            catch (_: JSONException) { StockRead() }
-            catch (_: StoredFileTooLargeException) { StockRead() }
-        }
-
-        suspend fun memory(home: String, file: String) {
-            val path = "$home/memories/$file"
-            fun url(route: String) = endpoint.route(route).newBuilder()
-                .addQueryParameter("profile", name).addQueryParameter("path", path).build()
-            val stat = url("api/fs/stat")
-            val before = get(stat).json?.let { StockLiveProfile.local(it, path) } ?: return
-            val row = get(url("api/fs/read-text")).json ?: return
-            val text = StockLiveProfile.memory(row, path, before) ?: return
-            if (get(stat).json?.let { StockLiveProfile.local(it, path) } == before) docs[file] = text
-        }
-
-        val extension = withTimeoutOrNull(PROFILE_READ_MS) {
-            // An unscoped POST targets the running dashboard. "active" only controls future CLI launches.
-            if (requested.setting.isEmpty()) {
-                val scope = get(endpoint.route("api/profiles/active"), checkScope = true)
-                if (scope.json?.opt("current") != "default") return@withTimeoutOrNull null
-            }
-            val soul = get(endpoint.route("api/profiles/$name/soul"))
-            soul.json?.let(StockLiveProfile::soul)?.let { docs["SOUL.md"] = it }
-            if (unauthorized.get()) return@withTimeoutOrNull null
-            val roster = get(endpoint.route("api/profiles"))
-            // Only absent stock routes permit the legacy extension. Never fill a denied or invalid file.
-            if (soul.status in setOf(404, 405) && roster.status in setOf(404, 405))
-                return@withTimeoutOrNull pluginProfile(requested, session)
-            val home = roster.json?.let { StockLiveProfile.directory(it, name) } ?: return@withTimeoutOrNull null
-            coroutineScope {
-                launch { memory(home, "USER.md") }
-                launch { memory(home, "MEMORY.md") }
-            }
-            null
-        }
-        currentCoroutineContext().ensureActive()
-        if (unauthorized.get() || !currentProfileLogin(session)) return null
-        return extension ?: LiveStartupProfile.native(docs, session)
+    // The client fixes endpoint and selector. Phone wiring also fixes the local sign-in epoch.
+    private data class ProfileLogin(val provider: String, val userId: String, val binding: String?) {
+        constructor(session: HermesBearerSession) : this(session.provider, session.userId, session.liveProfileLogin)
     }
 
-    private suspend fun pluginProfile(requested: LiveProfileSelection, session: HermesBearerSession): LiveStartupProfile? {
+    private class ProfileMemory(val login: ProfileLogin) {
+        @Volatile var home: String? = null
+        val documents = AtomicReference(DocumentCache(0, null))
+
+        fun saveDocuments(sequence: Long, profile: RememberedProfile?) {
+            documents.updateAndGet { if (sequence >= it.sequence) DocumentCache(sequence, profile) else it }
+        }
+    }
+
+    // Keep the sequence even after clearing so an older read cannot restore the cache.
+    private class DocumentCache(val sequence: Long, val profile: RememberedProfile?)
+    private class RememberedProfile(val profile: LiveStartupProfile, val savedAt: Long)
+    private class WarmProfileRejected : RuntimeException()
+
+    private class FullProfileRead(val memory: ProfileMemory, @Volatile var session: HermesBearerSession) {
+        lateinit var result: Deferred<LiveStartupContext>
+        var readers = 0
+        @Volatile var refreshReaders = 0
+        @Volatile var snapshot: () -> LiveStartupContext = { LiveStartupContext(profileReason = StartupContextReason.TIMEOUT) }
+    }
+
+    private val profileMemory = AtomicReference<ProfileMemory?>()
+    private val profileReadSequence = AtomicLong()
+    private val profileReadLock = Any()
+    private var profileEpoch = 0L
+    private var fullProfileRead: FullProfileRead? = null
+    internal var profileCacheClock: () -> Long = { TimeUnit.NANOSECONDS.toMillis(System.nanoTime()) }
+
+    fun forgetLiveStartupProfile() {
+        synchronized(profileReadLock) {
+            profileEpoch++
+            profileMemory.set(null)
+            fullProfileRead?.result?.cancel()
+        }
+    }
+
+    suspend fun liveStartupProfile(defaultOnly: Boolean = false): LiveStartupProfile? =
+        readLiveStartupProfile(defaultOnly).profile
+
+    /** Allow the POST deadline to snapshot fresh and remembered documents without ending this read. */
+    suspend fun readLiveStartupProfile(
+        defaultOnly: Boolean = false, trackCompleted: ((() -> LiveStartupContext) -> Unit)? = null,
+    ): LiveStartupContext = acquireLiveStartupProfile(defaultOnly, allowRefresh = true, trackCompleted)
+
+    suspend fun readLiveStartupProfileForCall(
+        defaultOnly: Boolean, onRemembered: () -> Unit, trackCompleted: (() -> LiveStartupContext) -> Unit,
+    ): LiveStartupContext = acquireLiveStartupProfile(defaultOnly, allowRefresh = true, trackCompleted, onRemembered)
+
+    /** Check fast-path eligibility at admission using the current login and remembered documents. */
+    fun hasRememberedLiveStartupProfile(defaultOnly: Boolean): Boolean {
+        val memory = profileMemory.get() ?: return false
+        if (!liveProfileEnabled || startupProfileSelection(defaultOnly) == null || rememberedDocuments(memory) == null) return false
+        val session = tokens.loadReadOnly() ?: return false
+        return profileLoginMatches(session) && ProfileLogin(session) == memory.login && profileMemory.get() === memory
+    }
+
+    suspend fun warmLiveStartupProfile() {
+        acquireLiveStartupProfile(defaultOnly = false, allowRefresh = false)
+    }
+
+    private fun startupProfileSelection(defaultOnly: Boolean): LiveProfileSelection? =
+        LiveProfileSelection.fromSetting(profile)?.takeUnless { defaultOnly && it.setting.isNotEmpty() }
+
+    private suspend fun acquireLiveStartupProfile(
+        defaultOnly: Boolean, allowRefresh: Boolean, trackCompleted: ((() -> LiveStartupContext) -> Unit)? = null,
+        onRemembered: (() -> Unit)? = null,
+    ): LiveStartupContext {
+        if (!liveProfileEnabled) return LiveStartupContext(profileReason = StartupContextReason.DISABLED)
+        val requested = startupProfileSelection(defaultOnly)
+            ?: return LiveStartupContext(profileReason = StartupContextReason.NOT_DELIVERABLE)
+        val epoch = synchronized(profileReadLock) { profileEpoch }
+        val load = if (allowRefresh) tokens::load else tokens::loadReadOnly
+        val initialSession = withContext(Dispatchers.IO) { load() }
+        if (initialSession == null || !profileLoginMatches(initialSession)) {
+            synchronized(profileReadLock) {
+                if (epoch != profileEpoch) return LiveStartupContext(profileReason = StartupContextReason.LOGIN_CHANGED)
+                forgetLiveStartupProfile()
+            }
+            return LiveStartupContext(profileReason = if (initialSession == null) StartupContextReason.NO_LOGIN else StartupContextReason.LOGIN_CHANGED)
+        }
+        val memory = synchronized(profileReadLock) {
+            if (epoch != profileEpoch) return LiveStartupContext(profileReason = StartupContextReason.LOGIN_CHANGED)
+            val login = ProfileLogin(initialSession)
+            val previous = profileMemory.get()
+            previous?.takeIf { it.login == login } ?: ProfileMemory(login).also {
+                if (previous != null) profileEpoch++
+                profileMemory.set(it)
+                fullProfileRead?.result?.cancel()
+            }
+        }
+        // A reader's cancellation releases its interest. The remaining readers still own the work.
+        var session: HermesBearerSession = initialSession
+        var retried = false
+        while (true) {
+            val (read, joined) = synchronized(profileReadLock) {
+                if (profileMemory.get() !== memory) return LiveStartupContext(profileReason = StartupContextReason.LOGIN_CHANGED)
+                val existing = fullProfileRead?.takeUnless { it.result.isCompleted }
+                if (!retried && onRemembered != null && rememberedDocuments(memory) != null) return@synchronized null to false
+                if (existing != null) {
+                    if (existing.result.isCancelled || (retried && existing.session != session)) existing to false
+                    else {
+                        existing.readers++
+                        if (allowRefresh) existing.refreshReaders++
+                        existing to true
+                    }
+                } else FullProfileRead(memory, session).also {
+                    it.readers = 1
+                    if (allowRefresh) it.refreshReaders = 1
+                    val sequence = profileReadSequence.incrementAndGet()
+                    it.result = CoroutineScope(Dispatchers.IO).async(start = CoroutineStart.LAZY) {
+                        performFullProfileRead(requested, it, sequence, load)
+                    }
+                    fullProfileRead = it
+                    it.result.invokeOnCompletion { _ ->
+                        synchronized(profileReadLock) {
+                            if (fullProfileRead === it) fullProfileRead = null
+                        }
+                    }
+                    it.result.start()
+                } to true
+            }
+            if (read == null) {
+                val sequence = profileReadSequence.incrementAndGet()
+                checkNotNull(onRemembered).invoke()
+                if (requested.setting.isNotEmpty()) return rememberedProfileContext(memory, session)
+                val proof = AtomicReference(LiveStartupContext(profileReason = StartupContextReason.TIMEOUT))
+                trackCompleted?.invoke(proof::get)
+                return withContext(Dispatchers.IO) {
+                    proveRememberedProfile(requested, session, memory, sequence, allowRefresh).also(proof::set)
+                }
+            }
+            // Drain cancelled work or a read using another pair before starting new work.
+            if (!joined) {
+                read.result.join()
+                if (retried) {
+                    val current = withContext(Dispatchers.IO) { load() }
+                    if (current == null || ProfileLogin(current) != memory.login)
+                        return LiveStartupContext(profileReason = StartupContextReason.LOGIN_CHANGED)
+                    session = current
+                }
+                continue
+            }
+            val result = try {
+                trackCompleted?.invoke { read.snapshot() }
+                read.result.await()
+            } catch (cancelled: CancellationException) {
+                currentCoroutineContext().ensureActive()
+                if (profileMemory.get() !== memory) return LiveStartupContext(profileReason = StartupContextReason.LOGIN_CHANGED)
+                throw cancelled
+            } finally {
+                val draining = synchronized(profileReadLock) {
+                    if (allowRefresh) read.refreshReaders--
+                    if (--read.readers == 0) read.result.cancel()
+                    read.result.isCancelled
+                }
+                // Keep the application's warm-up lock until cancelled requests have shut down.
+                if (!allowRefresh && draining) withContext(NonCancellable) { read.result.join() }
+            }
+            if (retried || result.profileReason != StartupContextReason.LOGIN_CHANGED || profileMemory.get() !== memory) return result
+            trackCompleted?.invoke { result }
+            val current = withContext(Dispatchers.IO) { load() } ?: return result
+            if (ProfileLogin(current) != memory.login ||
+                (current.accessToken == read.session.accessToken && current.refreshToken == read.session.refreshToken)) return result
+            // This reader can rejoin with the rotated pair, using the same deadline and cache owner.
+            session = current
+            retried = true
+        }
+    }
+
+    private fun rememberedDocuments(memory: ProfileMemory): RememberedProfile? {
+        val cache = memory.documents.get()
+        val cached = cache.profile ?: return null
+        if (profileCacheClock() - cached.savedAt in 0 until PROFILE_CACHE_MS) return cached
+        memory.documents.compareAndSet(cache, DocumentCache(cache.sequence, null))
+        return null
+    }
+
+    private suspend fun proveRememberedProfile(
+        requested: LiveProfileSelection, session: HermesBearerSession, memory: ProfileMemory, sequence: Long, allowRefresh: Boolean,
+    ): LiveStartupContext {
+        fun loginCurrent(candidate: HermesBearerSession) =
+            profileMemory.get() === memory && ProfileLogin(candidate) == memory.login && currentProfileLogin(candidate)
+        // A concurrent refresh can replace the pair before the rejected proof response is consumed.
+        var rejected = false
+        var retriedTransport = false
+        suspend fun prove(candidate: HermesBearerSession): StockRead {
+            suspend fun requestProof() = readStockProfile(
+                endpoint.route("api/profiles/active"), requested.profile, candidate, checkScope = true,
+                onUnauthorized = { rejected = true }, loginCurrent = { loginCurrent(candidate) },
+            )
+            val first = requestProof()
+            if (first.transportError == null || rejected || retriedTransport || !loginCurrent(candidate)) return first
+            // A dropped connection can leave a usable cache without proof. Retry this GET once within the same startup deadline.
+            retriedTransport = true
+            return requestProof()
+        }
+
+        var proofSession = session
+        var scope = prove(session)
+        if (rejected && allowRefresh && profileMemory.get() === memory) {
+            proofSession = refreshForProfile(session, memory)
+                ?: return LiveStartupContext(profileReason = StartupContextReason.REFRESH_FAILED)
+            rejected = false
+            scope = prove(proofSession)
+        }
+        if (!loginCurrent(proofSession))
+            return LiveStartupContext(profileReason = StartupContextReason.LOGIN_CHANGED)
+        if (scope.status == 401) return LiveStartupContext(profileReason = StartupContextReason.UNAUTHORIZED)
+        if (scope.transportError != null)
+            return LiveStartupContext(profileReason = StartupContextReason.ERROR, profileError = scope.transportError)
+        if (scope.json?.opt("current") != "default") {
+            memory.saveDocuments(sequence, null)
+            return LiveStartupContext()
+        }
+        return rememberedProfileContext(memory, proofSession)
+    }
+
+    private fun rememberedProfileContext(memory: ProfileMemory, session: HermesBearerSession): LiveStartupContext {
+        if (profileMemory.get() !== memory) return LiveStartupContext(profileReason = StartupContextReason.LOGIN_CHANGED)
+        val cached = rememberedDocuments(memory)?.profile?.fillMissing(null, session, emptySet())
+        return LiveStartupContext(cached, if (cached == null) StartupContextReason.EMPTY else StartupContextReason.CACHED)
+    }
+
+    private suspend fun performFullProfileRead(
+        requested: LiveProfileSelection, read: FullProfileRead, sequence: Long, load: () -> HermesBearerSession?,
+    ): LiveStartupContext {
+        val session = read.session
+        val memory = read.memory
+        val result = try {
+            readStartupProfile(requested, session, memory, sequence, { read.snapshot = it },
+                stopOnUnauthorized = { read.refreshReaders == 0 }) { currentProfileLogin(session, load) }
+        } catch (_: WarmProfileRejected) {
+            LiveStartupContext(profileReason = StartupContextReason.UNAUTHORIZED)
+        }
+        if (read.refreshReaders == 0 || result.profileReason != StartupContextReason.UNAUTHORIZED) return result
+        val refreshed = refreshForProfile(session, memory) ?: return LiveStartupContext(profileReason = StartupContextReason.REFRESH_FAILED)
+        read.session = refreshed
+        if (!currentProfileLogin(refreshed) || ProfileLogin(refreshed) != memory.login || profileMemory.get() !== memory)
+            return LiveStartupContext(profileReason = StartupContextReason.LOGIN_CHANGED)
+        return readStartupProfile(requested, refreshed, memory, sequence, { read.snapshot = it }) { currentProfileLogin(refreshed) }
+    }
+
+    private suspend fun refreshForProfile(session: HermesBearerSession, memory: ProfileMemory): HermesBearerSession? = withContext(Dispatchers.IO) {
+        try { refreshAfterRejection(session, profileOwner = memory).also { currentCoroutineContext().ensureActive() } }
+        catch (cancelled: CancellationException) { throw cancelled }
+        catch (_: Exception) { currentCoroutineContext().ensureActive(); null }
+    }
+
+    /** Keep completed documents if a sibling stalls. The caller owns the outer startup deadline. */
+    private suspend fun readStartupProfile(
+        requested: LiveProfileSelection, session: HermesBearerSession, remembered: ProfileMemory, sequence: Long,
+        trackCompleted: ((() -> LiveStartupContext) -> Unit), stopOnUnauthorized: () -> Boolean = { false },
+        loginCurrent: () -> Boolean,
+    ): LiveStartupContext {
+        val name = requested.profile
+        val scopeAllowed = AtomicReference<Boolean?>(true.takeIf { requested.setting.isNotEmpty() })
+        val unauthorized = AtomicBoolean()
+        // An empty string records confirmed absence. Missing entries can still use remembered text.
+        val soulText = AtomicReference<String?>()
+        val memoryDocs = AtomicReference<Map<String, String>>(emptyMap())
+        val rosterHome = AtomicReference<String?>()
+        val previousHome = remembered.home
+
+        fun rejected() {
+            unauthorized.set(true)
+            if (stopOnUnauthorized()) throw WarmProfileRejected()
+        }
+
+        fun rememberHome() {
+            if (scopeAllowed.get() == true && !unauthorized.get()) rosterHome.get()?.let { remembered.home = it }
+        }
+
+        fun freshDocuments(): Map<String, String> {
+            val docs = memoryDocs.get().toMutableMap()
+            soulText.get()?.let { docs["SOUL.md"] = it }
+            return docs
+        }
+
+        fun timedOutProfile(): LiveStartupContext {
+            if (profileMemory.get() !== remembered) return LiveStartupContext(profileReason = StartupContextReason.LOGIN_CHANGED)
+            if (scopeAllowed.get() != true || unauthorized.get()) return LiveStartupContext(profileReason = StartupContextReason.TIMEOUT)
+            val cache = remembered.documents.get()
+            val docs = freshDocuments()
+            val fresh = LiveStartupProfile.native(docs, session)
+            val cached = cache.profile
+            val profile = when {
+                cached == null -> fresh
+                profileCacheClock() - cached.savedAt in 0 until PROFILE_CACHE_MS ->
+                    cached.profile.fillMissing(fresh, session, docs.filterValues(String::isBlank).keys)
+                else -> {
+                    if (sequence >= cache.sequence) remembered.documents.compareAndSet(cache, DocumentCache(sequence, null))
+                    fresh
+                }
+            }
+            return LiveStartupContext(profile, when {
+                !profile?.cachedDocuments.isNullOrEmpty() -> StartupContextReason.CACHED
+                profile?.hasAllDocuments() == true -> StartupContextReason.OK
+                else -> StartupContextReason.TIMEOUT
+            })
+        }
+        trackCompleted(::timedOutProfile)
+
+        suspend fun get(url: HttpUrl, checkScope: Boolean = false): StockRead =
+            readStockProfile(url, name, session, checkScope, ::rejected, loginCurrent)
+
+        suspend fun memory(home: String, file: String, docs: MutableMap<String, String>): Boolean {
+            val path = "$home/memories/$file"
+            suspend fun fileGet(route: String): StockRead {
+                if (unauthorized.get() || scopeAllowed.get() == false) return StockRead()
+                val url = endpoint.route(route).newBuilder()
+                    .addQueryParameter("profile", name).addQueryParameter("path", path).build()
+                return get(url)
+            }
+            val first = fileGet("api/fs/stat")
+            val before = first.json?.let { StockLiveProfile.local(it, path) }
+            if (first.status == 404 || before?.size == 0L) {
+                docs[file] = ""
+                return true
+            }
+            if (before == null) return false
+            val row = fileGet("api/fs/read-text").json ?: return false
+            val text = StockLiveProfile.memory(row, path, before) ?: return false
+            val last = fileGet("api/fs/stat")
+            val after = last.json?.let { StockLiveProfile.local(it, path) }
+            docs[file] = when {
+                last.status == 404 || after?.size == 0L -> ""
+                after == before -> text
+                else -> return false
+            }
+            return true
+        }
+
+        fun CoroutineScope.readMemory(home: String): Deferred<Boolean> {
+            val docs = ConcurrentHashMap<String, String>()
+            memoryDocs.set(docs)
+            return async {
+                val user = async { memory(home, "USER.md", docs) }
+                val memory = async { memory(home, "MEMORY.md", docs) }
+                val userComplete = user.await()
+                memory.await() && userComplete
+            }
+        }
+
+        var extension: LiveStartupProfile? = null
+        var successful = false
+        suspend fun read() = coroutineScope {
+            // An unscoped POST targets the running dashboard. Proof gates even results read speculatively.
+            val scope = if (requested.setting.isEmpty()) async {
+                val scope = get(endpoint.route("api/profiles/active"), checkScope = true)
+                if (scope.json?.opt("current") != "default") {
+                    if (scope.status != 401) {
+                        scopeAllowed.set(false)
+                        if (scope.transportError == null && loginCurrent()) remembered.saveDocuments(sequence, null)
+                    }
+                    false
+                } else {
+                    scopeAllowed.set(true)
+                    rememberHome()
+                    true
+                }
+            } else null
+            val soul = async {
+                get(endpoint.route("api/profiles/$name/soul")).also {
+                    val row = it.json
+                    soulText.set(if (it.status == 404 || row?.let(StockLiveProfile::soulAbsent) == true) ""
+                        else row?.let(StockLiveProfile::soul))
+                }
+            }
+            val earlyFiles = previousHome?.let { readMemory(it) }
+            val roster = async {
+                val response = get(endpoint.route("api/profiles"))
+                val home = response.json?.let { StockLiveProfile.directory(it, name) }
+                rosterHome.set(home)
+                rememberHome()
+                val files = if (home == previousHome) earlyFiles else {
+                    earlyFiles?.cancel()
+                    memoryDocs.set(emptyMap())
+                    home?.let { readMemory(it) }
+                }
+                response.status to (files?.await() == true)
+            }
+            if (scope?.await() == false) {
+                soul.cancel()
+                roster.cancel()
+                earlyFiles?.cancel()
+                return@coroutineScope
+            }
+            val soulRead = soul.await()
+            val (rosterStatus, filesComplete) = roster.await()
+            if (unauthorized.get()) return@coroutineScope
+            // Only absent stock routes permit the legacy extension. Never fill a denied or invalid file.
+            if (soulRead.status in setOf(404, 405) && rosterStatus in setOf(404, 405)) {
+                extension = pluginProfile(requested, session, loginCurrent, ::rejected)
+                successful = extension != null
+            } else {
+                successful = filesComplete && soulText.get() != null
+            }
+        }
+        val complete = withTimeoutOrNull(PROFILE_READ_MS) { read(); true } == true
+        currentCoroutineContext().ensureActive()
+        if (!loginCurrent() || profileMemory.get() !== remembered)
+            return LiveStartupContext(profileReason = StartupContextReason.LOGIN_CHANGED)
+        if (scopeAllowed.get() != false && unauthorized.get()) return LiveStartupContext(profileReason = StartupContextReason.UNAUTHORIZED)
+        if (!complete) return timedOutProfile()
+        val profile = extension?.takeIf { it.hasDocuments() } ?: if (scopeAllowed.get() == true && !unauthorized.get())
+            LiveStartupProfile.native(freshDocuments(), session) else null
+        if (successful) remembered.saveDocuments(sequence, profile?.let { RememberedProfile(it.forCache(), profileCacheClock()) })
+        return LiveStartupContext(profile, if (profile == null) StartupContextReason.EMPTY else StartupContextReason.OK)
+    }
+
+    private suspend fun readStockProfile(
+        url: HttpUrl, name: String, session: HermesBearerSession, checkScope: Boolean,
+        onUnauthorized: () -> Unit = {}, loginCurrent: () -> Boolean,
+    ): StockRead {
+        val read = request(url, "GET", null, session.accessToken).newBuilder()
+            .header("Cache-Control", "no-store").build()
+        return try {
+            withPrivateCall(profileHttp, read) { call ->
+                if (!loginCurrent()) return@withPrivateCall StockRead()
+                call.await().use { response ->
+                    if (!isDirectProfileResponse(response, url)) return@use StockRead()
+                    if (response.code == 401) onUnauthorized()
+                    if (!loginCurrent()) return@use StockRead()
+                    if (response.code != 200) return@use StockRead(status = response.code)
+                    val media = response.body?.contentType()
+                    if (media?.type != "application" || media.subtype != "json") return@use StockRead()
+                    val body = boundedText(response, LiveStartupProfile.MAX_RESPONSE_BYTES, strictUtf8 = true)
+                    if (checkScope && !StockLiveProfile.scopeShape(body)) return@use StockRead()
+                    StockRead(StockLiveProfile.decode(body, name), 200)
+                }
+            }
+        } catch (_: CharacterCodingException) { StockRead() }
+        catch (error: IOException) {
+            currentCoroutineContext().ensureActive()
+            StockRead(transportError = error.javaClass)
+        }
+        catch (_: JSONException) { StockRead() }
+        catch (_: StoredFileTooLargeException) { StockRead() }
+    }
+
+    private suspend fun pluginProfile(requested: LiveProfileSelection, session: HermesBearerSession, loginCurrent: () -> Boolean,
+                                      onUnauthorized: () -> Unit): LiveStartupProfile? {
         val url = endpoint.route(LiveStartupProfile.ROUTE)
         val nonce = UUID.randomUUID().toString().replace("-", "")
         val request = request(url, "GET", null, session.accessToken).newBuilder()
@@ -353,17 +757,18 @@ class HermesDashboardClient(
             .build()
         return try {
             withPrivateCall(profileHttp, request) { call ->
-                if (!currentProfileLogin(session)) return@withPrivateCall null
+                if (!loginCurrent()) return@withPrivateCall null
                 call.await().use { response ->
+                    if (!isDirectProfileResponse(response, url)) return@use null
+                    if (response.code == 401) onUnauthorized()
+                    if (!loginCurrent()) return@use null
                     val media = response.body?.contentType()
                     val cache = response.cacheControl
-                    if (response.code != 200 || !isDirectTlsResponse(response, url) ||
-                        !cache.noStore || !cache.isPrivate || cache.isPublic ||
-                        response.header("Age") != null || response.header("Location") != null ||
-                        media?.type != "application" || media.subtype != "json" || !currentProfileLogin(session)) null
+                    if (response.code != 200 || !cache.noStore || !cache.isPrivate ||
+                        media?.type != "application" || media.subtype != "json") null
                     else LiveStartupProfile.parse(
                         boundedText(response, LiveStartupProfile.MAX_RESPONSE_BYTES, strictUtf8 = true),
-                        requested, endpoint.toString(), nonce, session)?.takeIf { currentProfileLogin(session) }
+                        requested, endpoint.toString(), nonce, session)?.takeIf { loginCurrent() }
                 }
             }
         } catch (_: IOException) { currentCoroutineContext().ensureActive(); null }
@@ -379,39 +784,43 @@ class HermesDashboardClient(
         createLiveSession(sdp, history, startupProfile, startupCurrent, phoneOrigin = false)
 
     suspend fun createLiveSession(
-        sdp: String, history: JSONArray, startupProfile: LiveStartupProfile?,
-        startupCurrent: (() -> Boolean)?, phoneOrigin: Boolean,
+        sdp: String, history: JSONArray, startupProfile: LiveStartupProfile? = null,
+        startupCurrent: (() -> Boolean)? = null, phoneOrigin: Boolean, startupContext: LiveStartupContext? = null,
     ): LiveSessionAnswer {
         com.rumi.hermesvoice.core.diag.diagMark(com.rumi.hermesvoice.core.diag.DiagStage.LIVE_SESSION)
         require(sdp.isNotBlank() && sdp.length <= 262144)
         val url = endpoint.route("api/audio/voice-live/session")
-        val admitted = startupProfile?.takeIf { currentProfileLogin(it.login) }
-        val input = admitted?.appendTo(history) ?: history
-        val body = JSONObject().put("sdp", sdp).put("history", input)
-        val json = if (admitted != null && input !== history) {
-            // Use the same Live route scope as a normal call. The empty selector has no profile query.
-            val target = scopedUrl(url, scoped = true)
-            val request = oneShotLiveRequest(target, body, admitted.login.accessToken)
-            // Keep the private prompt on the verified connection. A rejection cannot refresh and
-            // resubmit its body, or surface an error body that might have echoed the prompt.
-            withPrivateCall(privateHttp, request) { call ->
-                if (startupCurrent?.invoke() == false || !currentProfileLogin(admitted.login))
-                    throw HermesAuthRequiredException("Live sign-in changed")
-                call.await().use { response ->
-                    if (response.code !in 200..299 || !isDirectTlsResponse(response, target) ||
-                        response.header("Location") != null || !currentProfileLogin(admitted.login)) {
-                        throw HermesHttpException(response.code, "Private Live startup was refused")
+        val context = if (liveProfileEnabled) startupContext?.resolveProfile()
+            ?: startupProfile?.let { LiveStartupContext(it, chatReason = StartupContextReason.EMPTY) }
+        else startupContext?.let {
+            val reason = it.profileReason.takeIf { reason -> reason == StartupContextReason.AUTOMATIC }
+                ?: StartupContextReason.DISABLED
+            LiveStartupContext(profileReason = reason, chatReason = reason,
+                wake = it.wake, diagnostic = it.diagnostic)
+        }
+        var diagnosticFailed = false
+        var lastDiagnostic: String? = null
+        fun body(login: HermesBearerSession): JSONObject {
+            if (context == null || diagnosticFailed) return JSONObject().put("sdp", sdp).put("history", history)
+            val input = context.input(history) { it == login && currentProfileLogin(it) }
+            val dispatched = context.diagnostic?.let { report ->
+                input.report(history, phoneOrigin, context.wake, url.isHttps) { record ->
+                    if (record != lastDiagnostic) {
+                        report(record)
+                        lastDiagnostic = record
                     }
-                    parseObject(response, maxBytes = 1024 * 1024)
                 }
-            }
-        } else if (phoneOrigin) withContext(Dispatchers.IO) {
+            } ?: input
+            diagnosticFailed = dispatched !== input
+            return JSONObject().put("sdp", sdp).put("history", dispatched.history)
+        }
+        val json = if (phoneOrigin) withContext(Dispatchers.IO) {
             // A Live creation POST cannot be replayed by the normal 401 refresh path.
             val login = synchronized(tokens) {
                 if (startupCurrent?.invoke() == false) throw HermesAuthRequiredException("Live sign-in changed")
                 tokens.load() ?: throw HermesAuthRequiredException("Hermes dashboard sign-in required")
             }
-            val request = oneShotLiveRequest(scopedUrl(url, scoped = true), body, login.accessToken)
+            val request = oneShotLiveRequest(scopedUrl(url, scoped = true), body(login), login.accessToken)
             withPrivateCall(privateHttp, request) { call ->
                 if (startupCurrent?.invoke() == false) throw HermesAuthRequiredException("Live sign-in changed")
                 call.await().use { response ->
@@ -420,7 +829,7 @@ class HermesDashboardClient(
                     parseObject(response, maxBytes = 1024 * 1024)
                 }
             }
-        } else authorized(url, "POST", body, maxBytes = 1024 * 1024, startupCurrent = startupCurrent)
+        } else authorized(url, "POST", null, maxBytes = 1024 * 1024, startupCurrent = startupCurrent, liveBody = ::body)
         val id = json.optJSONObject("session")?.optString("id").orEmpty()
         val transport = json.optJSONObject("transport")
         val answer = transport?.optString("sdp").orEmpty()
@@ -576,9 +985,10 @@ class HermesDashboardClient(
      */
     private suspend fun authorized(url: HttpUrl, method: String, body: JSONObject?, scoped: Boolean = true, synthesis: Boolean = false,
                                    maxBytes: Long = Long.MAX_VALUE, sttBoundary: Boolean = false, cancelBody: Boolean = false,
-                                   startupCurrent: (() -> Boolean)? = null): JSONObject =
+                                   startupCurrent: (() -> Boolean)? = null,
+                                   liveBody: ((HermesBearerSession) -> JSONObject)? = null): JSONObject =
         withContext(Dispatchers.IO) {
-            if (!synthesis && !sttBoundary && !cancelBody && maxBytes == Long.MAX_VALUE && startupCurrent == null) return@withContext authorizedOnIo(url, method, body, scoped, http, null, maxBytes, false)
+            if (!synthesis && !sttBoundary && !cancelBody && maxBytes == Long.MAX_VALUE && startupCurrent == null && liveBody == null) return@withContext authorizedOnIo(url, method, body, scoped, http, null, maxBytes, false)
             // The synthesis request has no elapsed limit, a transcription is bounded by its caller's remaining budget or a
             // Stop, and a stored-file read (the only caller of [maxBytes]) can be stopped while its body is still
             // arriving, so their live call (a refresh round trip included) is cancelled with the coroutine: this also ends a
@@ -593,7 +1003,7 @@ class HermesDashboardClient(
                 try {
                     if (synthesis) authorizedOnIo(url, method, body, scoped, synthesisHttp, current)
                     else authorizedOnIo(url, method, body, scoped, http,
-                        current, maxBytes, sttBoundary, cancelBody, startupCurrent)
+                        current, maxBytes, sttBoundary, cancelBody, startupCurrent, liveBody)
                 } finally {
                     watcher.cancel()
                 }
@@ -618,7 +1028,8 @@ class HermesDashboardClient(
     private suspend fun authorizedOnIo(url: HttpUrl, method: String, body: JSONObject?, scoped: Boolean,
                                        client: OkHttpClient, current: java.util.concurrent.atomic.AtomicReference<Call?>?,
                                        maxBytes: Long = Long.MAX_VALUE, sttBoundary: Boolean = false, cancelBody: Boolean = false,
-                                       startupCurrent: (() -> Boolean)? = null): JSONObject {
+                                       startupCurrent: (() -> Boolean)? = null,
+                                       liveBody: ((HermesBearerSession) -> JSONObject)? = null): JSONObject {
         val target = scopedUrl(url, scoped)
         fun requireCurrentStartup() {
             if (startupCurrent?.invoke() == false) throw HermesAuthRequiredException("Live sign-in changed")
@@ -638,7 +1049,8 @@ class HermesDashboardClient(
         repeat(2) { attempt ->
             requireCurrentStartup()
             val response = try {
-                execute(request(target, method, body, session.accessToken), client, callRef)
+                val payload = liveBody?.invoke(session) ?: body
+                execute(request(target, method, payload, session.accessToken), client, callRef)
             } catch (error: IOException) {
                 // An exceptionally resumed await can win dispatch over Stop. At the STT boundary and for a stored file,
                 // an inactive caller still owns cancellation, not a failed attempt.
@@ -670,19 +1082,25 @@ class HermesDashboardClient(
 
     /** Coalesced: callers that saw the same rejected access token share one refresh round trip. */
     private suspend fun refreshAfterRejection(rejected: HermesBearerSession,
-                                              call: java.util.concurrent.atomic.AtomicReference<Call?>? = null): HermesBearerSession = refreshLock.withLock {
+                                              call: java.util.concurrent.atomic.AtomicReference<Call?>? = null,
+                                              profileOwner: ProfileMemory? = null): HermesBearerSession = refreshLock.withLock {
+        val profileRead = profileOwner != null
         val cancellation = if (call != null) currentCoroutineContext() else null
         val current = tokens.load() ?: throw HermesAuthRequiredException("Hermes dashboard sign-in required")
         if (current.provider != rejected.provider || current.userId != rejected.userId) {
             throw HermesAuthRequiredException("Hermes dashboard sign-in changed")
         }
+        if (profileOwner != null && (profileMemory.get() !== profileOwner || ProfileLogin(current) != profileOwner.login ||
+                !currentProfileLogin(current))) throw HermesAuthRequiredException("Live profile login changed")
         if (current.accessToken != rejected.accessToken) return current
         // The refresh mutex coalesces this client, not a browser sign-in/sign-out. Compare and
         // commit under the token store's own monitor; never retain it over network/body reads.
         fun commitIfCurrent(refreshed: HermesBearerSession?) = synchronized(tokens) {
             cancellation?.ensureActive()
             if (tokens.load() != current) throw HermesAuthRequiredException("Hermes dashboard sign-in changed during refresh")
-            if (refreshed == null) tokens.clear() else tokens.save(refreshed)
+            // Optional profile acquisition must leave a failed refresh for the normal request path to handle.
+            if (refreshed != null) tokens.save(refreshed)
+            else if (!profileRead) tokens.clear()
         }
         if (current.refreshToken.isBlank()) {
             commitIfCurrent(null)
@@ -690,15 +1108,30 @@ class HermesDashboardClient(
         }
         val body = JSONObject().put("refresh_token", current.refreshToken).put("provider", current.provider)
         val url = endpoint.route("auth/native/refresh")
-        val binding = liveProfileLoginBinding()?.takeIf { it == current.liveProfileLogin }
-        execute(request(url, "POST", body, bearer = null), if (binding != null) privateHttp else http, call).use { response ->
+        val verifyTls = url.isHttps && current.liveProfileLogin != null && current.liveProfileLogin == liveProfileLoginBinding()
+        suspend fun refresh(): HermesBearerSession = execute(
+            request(url, "POST", body, bearer = null), if (verifyTls) privateHttp else http, call,
+        ).use { response ->
             when (response.code) {
                 200 -> {
-                    if (binding != null && !isDirectTlsResponse(response, url))
+                    if (verifyTls && !isDirectTlsResponse(response, url))
                         throw HermesProtocolException("native refresh did not use the configured HTTPS endpoint")
-                    val refreshed = HermesBearerSession.fromJson(refreshBody(response, call))
+                    val raw = refreshBody(response, call)
+                    val refreshed = HermesBearerSession.fromJson(raw)
                     val sameIdentity = current.provider == refreshed.provider && current.userId == refreshed.userId
-                    refreshed.copy(liveProfileLogin = binding.takeIf { sameIdentity }).also(::commitIfCurrent)
+                    // The server has rotated the refresh token. Save it before checking profile eligibility.
+                    val committed = refreshed.copy(liveProfileLogin = current.liveProfileLogin.takeIf { sameIdentity })
+                    commitIfCurrent(committed)
+                    if (profileRead) {
+                        if (!sameIdentity)
+                            throw HermesAuthRequiredException("Live profile refresh returned an unusable login")
+                        val json = uniqueJsonObject(raw)
+                        // optString can convert JSON null and non-strings into text.
+                        if (json == null || (json.opt("access_token") as? String).isNullOrBlank() ||
+                            (json.opt("refresh_token") as? String).isNullOrBlank())
+                            throw HermesProtocolException("Live profile refresh returned an unusable token pair")
+                    }
+                    committed
                 }
                 400, 401 -> {
                     commitIfCurrent(null)
@@ -707,6 +1140,10 @@ class HermesDashboardClient(
                 else -> throw HermesHttpException(response.code, "session refresh failed (${response.code})")
             }
         }
+        if (!profileRead) return refresh()
+        // Once sent, a refresh can rotate the token even if startup no longer needs the documents.
+        currentCoroutineContext().ensureActive()
+        withContext(NonCancellable) { refresh() }
     }
 
     /** A cut-off refresh body (its call cancelled with the caller) is a cancellation, never a half-read session. */
@@ -926,6 +1363,7 @@ class HermesDashboardClient(
 
     companion object {
         internal const val PROFILE_READ_MS = 15_000L
+        private const val PROFILE_CACHE_MS = 24 * 60 * 60 * 1_000L
         const val MAX_TRANSCRIBE_BYTES = 25 * 1024 * 1024
         private const val MIB = 1024 * 1024
         private const val DOWNLOAD_BUFFER = 64 * 1024

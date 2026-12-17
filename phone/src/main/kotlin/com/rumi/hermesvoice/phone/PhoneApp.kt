@@ -4,6 +4,7 @@ import android.app.Application
 import android.content.Context
 import com.rumi.hermesvoice.core.HermesVoiceCore
 import com.rumi.hermesvoice.core.auth.HermesDashboardEndpoint
+import com.rumi.hermesvoice.core.auth.HermesBearerSession
 import com.rumi.hermesvoice.core.net.HermesDashboardClient
 import com.rumi.hermesvoice.core.net.HermesGatewayConnector
 import com.rumi.hermesvoice.core.sessions.OwnedSessionRegistry
@@ -119,13 +120,12 @@ class PhoneApp : Application() {
         sessionTitlesRequests.get(if (archived) 1 else 0) == request
 
     /** Existing native-auth identity and endpoint/profile, not bearer bytes or an invented account id. */
-    fun sessionListScope(): String? {
-        return runCatching {
-            val auth = tokens.load() ?: return@runCatching null
-            if (auth.provider.isBlank() || auth.userId.isBlank()) return@runCatching null
-            val raw = "${HermesDashboardEndpoint.parse(settings.dashboardUrl)}|${settings.profile}|${auth.provider}|${auth.userId}"
-            MessageDigest.getInstance("SHA-256").digest(raw.toByteArray()).joinToString("") { "%02x".format(it) }
-        }.getOrNull()
+    fun sessionListScope(): String? = runCatching { sessionListScope(tokens.load()) }.getOrNull()
+
+    private fun sessionListScope(auth: HermesBearerSession?): String? {
+        if (auth == null || auth.provider.isBlank() || auth.userId.isBlank()) return null
+        val raw = "${HermesDashboardEndpoint.parse(settings.dashboardUrl)}|${settings.profile}|${auth.provider}|${auth.userId}"
+        return MessageDigest.getInstance("SHA-256").digest(raw.toByteArray()).joinToString("") { "%02x".format(it) }
     }
 
     /** Synchronous private metadata read BEFORE first state publication; never awaits network or a writer. */
@@ -201,9 +201,10 @@ class PhoneApp : Application() {
 
     /** Private recent canonical transcript pages; display-only and excluded with localStore from backup. */
     /** Login-generation fencing is private to body/receive authority; preserve the title/list protocol scope. */
-    fun bodyScope(): String? = sessionListScope()?.let { stable ->
+    fun bodyScope(): String? = sessionListScope()?.let(::bodyScope)
+
+    private fun bodyScope(stable: String): String =
         MessageDigest.getInstance("SHA-256").digest("$stable|${tokens.displayGeneration()}".toByteArray()).joinToString("") { "%02x".format(it) }
-    }
     /** R33: [bodyScope] for real-time Live audio guards (the pinned ADM callback, the uplink's only pacer, asks it every 10 ms). Exact
      *  given the Keystore key: bodyScope is a function of the sealed session, its display generation and the dashboard URL and profile
      *  (and of that session decrypting), so while none of those (in-memory preference reads) changed the last exact value is returned,
@@ -736,6 +737,7 @@ class PhoneApp : Application() {
         asyncConnection.incrementAndGet()
         deliveryGeneration.incrementAndGet()
         val current = wiring
+        discardStartupProfile(current)
         current?.core?.orchestrator?.stopFollowing()
         val orchestratorCleared = current?.core?.orchestrator?.revokeUnplayed() ?: true
         current?.connector?.close()
@@ -845,6 +847,7 @@ class PhoneApp : Application() {
     /** The stored sign-in changed or can no longer be read: Live text is fenced as before, and (C138, review137 F5) the attachment bytes
      *  received under it leave memory. */
     private fun authorityChanged() {
+        discardStartupProfile(wiring)
         purgeLiveText()
         viewedAttachments.clear()
     }
@@ -896,6 +899,35 @@ class PhoneApp : Application() {
     }
 
     @Volatile private var wiring: Wiring? = null
+    private val profileWarmupLock = Mutex()
+    @Volatile private var profileWarmup: Job? = null
+    private val profileRefreshLock = Any()
+    private var profileRefresh: Job? = null
+
+    private fun discardStartupProfile(wiring: Wiring?) {
+        profileWarmup?.cancel()
+        synchronized(profileRefreshLock) {
+            profileRefresh?.cancel()
+            wiring?.dashboard?.forgetLiveStartupProfile()
+        }
+    }
+
+    internal fun cancelStartupProfileRefresh() {
+        synchronized(profileRefreshLock) { profileRefresh?.cancel() }
+    }
+
+    internal fun refreshStartupProfileAfterCall(ended: Wiring) {
+        if (!BuildConfig.LIVE_PROFILE_DEV) return
+        synchronized(profileRefreshLock) {
+            if (wiring !== ended || live.active || profileRefresh?.isActive == true) return
+            profileRefresh = appScope.launch(Dispatchers.IO) {
+                if (wiring !== ended || live.active) return@launch
+                try { ended.dashboard.warmLiveStartupProfile() }
+                catch (cancelled: CancellationException) { throw cancelled }
+                catch (_: Exception) {}
+            }
+        }
+    }
 
     /** Refresh may rotate a token in this construction's epoch. Retired work cannot load,
      * save or clear a replacement login's credentials, even when the user id is unchanged. */
@@ -903,6 +935,12 @@ class PhoneApp : Application() {
         private fun current() = deliveryGeneration.get() == generation && bodyScope() == namespace
         override fun load(): com.rumi.hermesvoice.core.auth.HermesBearerSession? = synchronized(this@PhoneApp.tokens) {
             if(namespace == null || !current()) null else this@PhoneApp.tokens.load()
+        }
+        override fun loadReadOnly(): HermesBearerSession? = synchronized(this@PhoneApp.tokens) {
+            if (namespace == null || deliveryGeneration.get() != generation) null
+            else runCatching {
+                this@PhoneApp.tokens.loadReadOnly()?.takeIf { sessionListScope(it)?.let(::bodyScope) == namespace }
+            }.getOrNull()
         }
         override fun save(session: com.rumi.hermesvoice.core.auth.HermesBearerSession) = synchronized(this@PhoneApp.tokens) {
             if(!current()) throw com.rumi.hermesvoice.core.HermesAuthRequiredException("Sign-in connection changed")
@@ -921,6 +959,7 @@ class PhoneApp : Application() {
         val namespaceForReplies = bodyScope()
         wiring?.takeIf { it.key == key && it.namespace == namespaceForReplies }?.let { return it }
         // The old core's follows end with its connection (their replies are reported as not played).
+        discardStartupProfile(wiring)
         wiring?.core?.orchestrator?.stopFollowing()
         wiring?.connector?.close()
         // Owned session ids are only meaningful on the dashboard/profile that minted them.
@@ -978,7 +1017,17 @@ class PhoneApp : Application() {
             publishWakeEpoch(WakeEpochItem(episode.epoch, episode.claimId))
         }
         publishWakeEpoch(WakeEpochItem(core.wakeAdmission.epoch))
-        return Wiring(key, endpoint, core, dashboard, connector, namespaceForReplies).also { wiring = it }
+        return Wiring(key, endpoint, core, dashboard, connector, namespaceForReplies).also { fresh ->
+            wiring = fresh
+            if (BuildConfig.LIVE_PROFILE_DEV && namespaceForReplies != null) profileWarmup = appScope.launch(Dispatchers.IO) {
+                profileWarmupLock.withLock {
+                    if (wiring !== fresh) return@withLock
+                    try { dashboard.warmLiveStartupProfile() }
+                    catch (cancelled: CancellationException) { throw cancelled }
+                    catch (_: Exception) {}
+                }
+            }
+        }
     }
 
     /**

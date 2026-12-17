@@ -46,7 +46,7 @@ data class HermesBearerSession(
             return decode(json).copy(liveProfileLogin = json.opt("live_profile_login") as? String)
         }
 
-        private fun decode(json: JSONObject): HermesBearerSession {
+        internal fun decode(json: JSONObject): HermesBearerSession {
             val access = json.optString("access_token")
             val refresh = json.optString("refresh_token")
             if (access.isBlank()) throw HermesProtocolException("token response is missing access_token")
@@ -64,6 +64,7 @@ data class HermesBearerSession(
 
 interface HermesTokenStore {
     fun load(): HermesBearerSession?
+    fun loadReadOnly(): HermesBearerSession? = load()
     fun save(session: HermesBearerSession)
     fun clear()
 }

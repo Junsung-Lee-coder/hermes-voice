@@ -90,9 +90,9 @@ class FixedReaderR43Test {
     }
 
     @Test fun routerDecisionsShowTheirWordsAndOtherAssistantTextStaysVerbatim() {
-        assertEquals("알파로 보낼게요", RoutingContract.displayText("assistant", "{\"action\":\"route\",\"destination\":\"alpha\",\"ack\":\"알파로 보낼게요\"}"))
-        assertEquals("알파", RoutingContract.displayText("assistant", "```json\n{\"destination\":\"알파\",\"ack\":\"\"}\n```"))
-        assertEquals("새 대화", RoutingContract.displayText("assistant", "{\"action\":\"create\",\"title\":\"새 대화\",\"alias\":\"new\",\"description\":\"d\"}"))
+        assertEquals("Route → alpha: 알파로 보낼게요", RoutingContract.displayText("assistant", "{\"action\":\"route\",\"destination\":\"alpha\",\"ack\":\"알파로 보낼게요\"}"))
+        assertEquals("Route → 알파", RoutingContract.displayText("assistant", "```json\n{\"destination\":\"알파\",\"ack\":\"\"}\n```"))
+        assertEquals("New conversation: 새 대화", RoutingContract.displayText("assistant", "{\"action\":\"create\",\"title\":\"새 대화\",\"alias\":\"new\",\"description\":\"d\"}"))
         assertEquals("보통 답변", RoutingContract.displayText("assistant", "보통 답변"))
         assertEquals("{\"other\":1}", RoutingContract.displayText("assistant", "{\"other\":1}"))
     }
