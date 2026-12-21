@@ -234,6 +234,9 @@ class PhoneConversationsCompactRoboTest : PhoneRoboBase() {
         val model = showWith(alpha, beta)
         row(alpha).performTouchInput { swipeLeft() }
         assertTrue("the archive request reached the dashboard", await { patches(alpha) == 1 })
+        val archiveWire = fake.restLog.toList().filter { it.startsWith("PATCH /api/sessions/$alpha?") ||
+            it.startsWith("GET /api/sessions/$alpha/mutation-snapshot?") }
+        assertEquals(listOf("GET", "PATCH"), archiveWire.map { it.substringBefore(' ') })
         assertTrue("alpha is archived on the dashboard", await { fake.rows.getValue(alpha).archived })
         assertTrue("alpha left the active list", await(20_000) { alpha !in shown(model) && !rowPresent(alpha) })
         assertTrue("beta is untouched", rowPresent(beta) && !fake.rows.getValue(beta).archived && patches(beta) == 0)

@@ -1011,12 +1011,14 @@ class PhoneViewModel(application: Application) : AndroidViewModel(application), 
         viewModelScope.launch {
             try {
                 wiring.core.sessions.setArchived(id, archived)
-                if (connectionEpoch.get() != epoch) return@launch
+                if (connectionEpoch.get() != epoch || !actionCurrent(origin)) return@launch
+                app.invalidateSessionTitleCache()
                 if (archived && _state.value.selected?.storedSessionId == id) {
                     selection.incrementAndGet()
-                    app.selectedConversationId = null
-                    _state.update { it.copy(selected = null, history = emptyList()) }
+                    cancelOlder()
+                    _state.update { it.copy(selected = null, history = emptyList(), opening = false) }
                 }
+                if (archived && app.selectedConversationId == id) app.selectedConversationId = null
                 _state.update { state ->
                     if (state.showArchived == archived) state
                     else state.copy(conversations = state.conversations.filterNot { it.owned.storedSessionId == id })

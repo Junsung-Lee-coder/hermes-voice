@@ -162,13 +162,17 @@ class NonFileRefusalCompatibilityTest {
 
     @Test
     fun `a write refusal whose body fails keeps its status and Retry-After and is not marked a read`() {
-        val s = server { _, socket -> truncated(socket, "429 Too Many Requests", "Retry-After: 3") }
+        val s = server { request, socket ->
+            if (request.method == "GET") complete(socket, "200 OK",
+                """{"session_id":"sess-1","exists":true,"runtime_revision":0,"runtime_generation":0}""")
+            else truncated(socket, "429 Too Many Requests", "Retry-After: 3")
+        }
         val error = refusal { runBlocking { client(s).setArchived("sess-1", true) } }
         assertEquals(429, error.status)
         assertEquals("/api/sessions/sess-1 failed (429)", error.message)
         assertEquals(3_000L, error.retryAfterMs)
         assertFalse(error.readResponse)
-        assertEquals("PATCH", s.requests.single().method)
+        assertEquals(listOf("GET", "PATCH"), s.requests.map { it.method })
     }
 
     @Test

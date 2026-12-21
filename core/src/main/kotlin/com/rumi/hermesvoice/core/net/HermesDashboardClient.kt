@@ -1008,13 +1008,33 @@ class HermesDashboardClient(
         return StoredFile(ref.name, mime.substringBefore(';').trim().lowercase().ifEmpty { "application/octet-stream" }, bytes)
     }
 
-    /** `PATCH /api/sessions/{id}` with `{archived}`; the profile rides in the body as the route expects. */
+    /** Prepare the revision-fenced sidebar mutation through the authenticated Dashboard API. */
     override suspend fun setArchived(sessionId: String, archived: Boolean) {
+        val url = endpoint.route("api/sessions").newBuilder().addPathSegment(sessionId).build()
+        val snapshot = authorized(url.newBuilder().addPathSegment("mutation-snapshot").build(), "GET", null)
+        fun counter(json: JSONObject, key: String): Long? {
+            val value = json.opt(key) as? Number ?: return null
+            val integer = value.toLong()
+            return integer.takeIf { it in 0L..9_007_199_254_740_991L && value.toDouble() == it.toDouble() }
+        }
+        val revision = counter(snapshot, "runtime_revision")
+        val generation = counter(snapshot, "runtime_generation")
+        if (snapshot.opt("exists") != true || snapshot.opt("session_id") != sessionId ||
+            revision == null || generation == null) {
+            throw HermesProtocolException("archive mutation snapshot unavailable")
+        }
         val body = JSONObject().put("archived", archived)
+            .put("request_id", UUID.randomUUID().toString())
+            .put("expected_revision", revision)
+            .put("expected_generation", generation)
         wireProfile?.let { body.put("profile", it) }
-        val json = authorized(endpoint.route("api/sessions").newBuilder().addPathSegment(sessionId).build(),
-            "PATCH", body, scoped = false)
-        if (!json.optBoolean("ok", false)) throw HermesProtocolException("archive update was not acknowledged")
+        val receipt = authorized(url, "PATCH", body, scoped = false)
+        if (receipt.opt("ok") != true || receipt.opt("session_id") != sessionId ||
+            receipt.opt("operation") != "sidebar" || receipt.opt("archived") != archived ||
+            counter(receipt, "revision") != revision + 1 ||
+            counter(receipt, "execution_generation") != generation) {
+            throw HermesProtocolException("archive update was not acknowledged")
+        }
     }
 
     /**

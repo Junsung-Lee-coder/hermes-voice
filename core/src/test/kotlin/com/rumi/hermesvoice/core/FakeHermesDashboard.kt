@@ -253,6 +253,7 @@ class FakeHermesDashboard : AutoCloseable {
 
     /** Stored sessions (the dashboard's state.db rows): id → row fields, plus their transcript. */
     class Row(val id: String, var source: String, var title: String, var archived: Boolean, val hidden: Boolean) {
+        var revision = 0L
         val messages: MutableList<JSONObject> = Collections.synchronizedList(mutableListOf())
 
         /** sessions.created_source: stamped with the source when the row is created and kept when `source` changes; null is an unstamped row. */
@@ -649,9 +650,17 @@ class FakeHermesDashboard : AutoCloseable {
                 if (sessionDetailDelayMs > 0) Thread.sleep(sessionDetailDelayMs)
                 json(200, rowJson(row))
             }
+            segments.size == 2 && segments[1] == "mutation-snapshot" && request.method == "GET" ->
+                json(200, JSONObject().put("session_id", row.id).put("exists", true)
+                    .put("runtime_revision", row.revision).put("runtime_generation", 0))
             segments.size == 1 && request.method == "PATCH" -> {
+                if (body.optString("request_id").isBlank() || body.optLong("expected_revision", -1) != row.revision ||
+                    body.optLong("expected_generation", -1) != 0L)
+                    return json(409, JSONObject().put("detail", "revision_conflict"))
                 if (body.has("archived")) row.archived = body.getBoolean("archived")
-                json(200, JSONObject().put("ok", true).put("title", row.title).put("archived", row.archived))
+                row.revision++
+                json(200, JSONObject().put("ok", true).put("session_id", row.id).put("operation", "sidebar")
+                    .put("revision", row.revision).put("execution_generation", 0).put("archived", row.archived))
             }
             segments.size == 2 && segments[1] == "messages" -> {
                 val limit = url.queryParameter("limit")?.toInt() ?: 500

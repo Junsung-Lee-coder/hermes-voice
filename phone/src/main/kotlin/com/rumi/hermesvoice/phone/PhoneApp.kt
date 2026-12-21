@@ -200,7 +200,7 @@ class PhoneApp : Application() {
                 if (sessionListScope() != scope || sessionTitlesEpoch.get() != version || !current()) return@withLock null
                 try {
                     val old = runCatching { JSONObject(localStore.getString(SESSION_TITLES_KEY) ?: "{}") }.getOrDefault(JSONObject())
-                    val saved = if (old.optInt("v") == 1 && old.optString("scope") == scope) old else
+                    val saved = if (!sessionTitlesBlocked && old.optInt("v") == 1 && old.optString("scope") == scope) old else
                         JSONObject().put("v", 1).put("scope", scope).put("active", JSONArray()).put("archived", JSONArray())
                     saved.put(if (archived) "archived" else "active", JSONArray(metadata))
                     localStore.commitString(SESSION_TITLES_KEY, saved.toString()).also { ok ->
@@ -373,6 +373,11 @@ class PhoneApp : Application() {
         viewedAttachments.clear()
         finalRecovery.invalidate()
         recentBodies.invalidate()
+        invalidateSessionTitleCache()
+    }
+
+    /** A confirmed archive changes both list views and retires their in-flight title scans. */
+    internal fun invalidateSessionTitleCache() {
         val version = synchronized(sessionTitlesHintsLock) {
             sessionTitlesBlocked = true
             sessionTitlesHints = emptyMap()
@@ -380,7 +385,7 @@ class PhoneApp : Application() {
         }
         appScope.launch(Dispatchers.IO) {
             sessionTitlesWrites.withLock {
-                if (sessionTitlesEpoch.get() != version) return@withLock
+                if (sessionTitlesEpoch.get() != version || !sessionTitlesBlocked) return@withLock
                 val ok = try { localStore.commitString(SESSION_TITLES_KEY, "{}") }
                     catch (cancelled: CancellationException) { throw cancelled }
                     catch (_: Exception) { false }
