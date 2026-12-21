@@ -49,8 +49,7 @@ import org.junit.Test
 
 /**
  * The two Phone routing preferences, through the real orchestrator (and the real Watch intake):
- * routing on keeps the model-assisted path; routing off delivers to the sending device's selected
- * conversation without the router; auto-navigation fires once, after delivery, for the latest turn.
+ * Selected turns are direct on both devices. Unselected turns use the routing preference.
  */
 class RoutingPreferencesTest {
     private val timeline: MutableList<String> = Collections.synchronizedList(mutableListOf())
@@ -91,7 +90,7 @@ class RoutingPreferencesTest {
         override suspend fun submit(storedSessionId: String, text: String, attachments: List<OutgoingAttachment>): SubmittedTurn {
             if (storedSessionId == "router_session") {
                 timeline += "route"
-                return Turn(listOf(RecipientEvent.Complete(routingReply, "complete")))
+                return Turn(listOf(RecipientEvent.Complete(SyntheticRouter.routedReply(routingReply, text), "complete")))
             }
             timeline += "submit:$storedSessionId:${voiceWords(text)}" // the leading voice marker is not part of what these assertions compare
             return Turn(listOf(RecipientEvent.Complete("final", "complete")))
@@ -117,14 +116,15 @@ class RoutingPreferencesTest {
     private fun orchestrator(listener: VoiceTurnListener = trace) = VoiceTurnOrchestrator(speech, conversations,
         config = { config(it) }, listener = listener, inputGate = { _, _ -> verdict })
 
-    private fun request(id: String, routing: TurnRouting, origin: VoiceOrigin = VoiceOrigin.PHONE) =
-        VoiceTurnRequest(id, origin, byteArrayOf(1, 2, 3), "audio/wav", sink, routing = routing)
+    private fun request(id: String, routing: TurnRouting, origin: VoiceOrigin = VoiceOrigin.PHONE,
+                        deliveryCurrent: suspend () -> Boolean = { true }) =
+        VoiceTurnRequest(id, origin, byteArrayOf(1, 2, 3), "audio/wav", sink, routing = routing, deliveryCurrent = deliveryCurrent)
 
     // ── routing on / off through the orchestrator ────────────────────────────────────────────
 
     @Test
     fun `routing on keeps the router, its spoken ack and the original transcript`() = runBlocking {
-        val outcome = orchestrator().run(request("on-1", TurnRouting.Model))
+        val outcome = orchestrator().run(request("on-1", TurnRouting.of(true, null)))
         assertEquals(listOf("transcribe", "route", "speak:Sending to work.", "play:PHONE:ACK:Sending to work.",
             "submit:work_session:move my meeting", "speak:final", "play:PHONE:FINAL:final"), timeline.toList())
         outcome as VoiceTurnOutcome.Completed
@@ -149,7 +149,7 @@ class RoutingPreferencesTest {
     @Test
     fun `routing off with nothing selected is refused before acceptance and moves nothing`() = runBlocking {
         val orchestrator = orchestrator()
-        val outcome = orchestrator.run(request("off-none", TurnRouting.Direct(null)))
+        val outcome = orchestrator.run(request("off-none", TurnRouting.of(false, null)))
         assertEquals(VoiceTurnOutcome.NotAdmitted(TurnRouting.NO_TARGET), outcome)
         assertTrue("not transcribed, routed or played", timeline.isEmpty())
         assertNull("the playback target is unchanged", orchestrator.playbackRoute.current())
@@ -211,8 +211,13 @@ class RoutingPreferencesTest {
     @Test
     fun `the watch's selected conversation travels with its upload and old frames still parse`() {
         val path = WatchLinkPaths.turnPath("watch-turn-1")
-        val withTarget = WatchTurnUpload.fromFrame(path, LinkFrame.decode(upload("watch-turn-1", "home_session").toFrame().encode()))
+        val account = "a".repeat(64)
+        val frame = WatchTurnUpload("watch-turn-1", TurnTrigger.PUSH_TO_TALK, WatchTurnUpload.MIME_WAV,
+            ByteArray(200) { 1 }, target = "home_session", captureAccount = account).toFrame()
+        assertEquals(2, frame.header.getInt("v"))
+        val withTarget = WatchTurnUpload.fromFrame(path, LinkFrame.decode(frame.encode()))
         assertEquals("home_session", withTarget.target)
+        assertEquals(account, withTarget.captureAccount)
         val legacy = LinkFrame(JSONObject().put("v", 1).put("turn_id", "watch-turn-1").put("trigger", "PUSH_TO_TALK")
             .put("mime", WatchTurnUpload.MIME_WAV).put("bytes", 200), ByteArray(200) { 1 })
         assertNull(WatchTurnUpload.fromFrame(path, legacy).target)
@@ -269,13 +274,76 @@ class RoutingPreferencesTest {
         // And the other way round: frozen as routed, turned off mid-turn.
         timeline.clear()
         val gate2 = CompletableDeferred<Unit>().also { transcriptGate = it }
-        val routed = async { orchestrator.run(request("phone-frozen-2", TurnRouting.of(routingEnabled, "home_session"))) }
+        val routed = async { orchestrator.run(request("phone-frozen-2", TurnRouting.of(routingEnabled, null))) }
         withTimeout(5_000) { while (!events.contains("accepted:phone-frozen-2")) delay(5) }
         routingEnabled = false
         gate2.complete(Unit)
         val second = routed.await() as VoiceTurnOutcome.Completed
         assertFalse(second.route.direct)
         assertTrue(timeline.contains("route") && timeline.contains("submit:work_session:move my meeting"))
+    }
+
+    @Test
+    fun `selected phone and watch turns submit only to their own destinations with either switch value`() = runBlocking {
+        for (enabled in listOf(true, false)) {
+            timeline.clear()
+            val engine = orchestrator()
+            val intake = WatchTurnIntake(engine, acks) { TurnRouting.of(enabled, it.target) }
+            val phone = engine.run(request("phone-selected-$enabled", TurnRouting.of(enabled, "work_session")))
+                as VoiceTurnOutcome.Completed
+            val id = "watch-selected-$enabled"
+            val watch = intake.onTurnChannel(WatchLinkPaths.turnPath(id), upload(id, "home_session").toFrame().encode(),
+                RecordingTransport()) as VoiceTurnOutcome.Completed
+            assertTrue(phone.route.direct && watch.route.direct)
+            assertFalse(timeline.contains("route"))
+            assertEquals(listOf("submit:work_session:move my meeting", "submit:home_session:move my meeting"),
+                timeline.filter { it.startsWith("submit:") })
+        }
+    }
+
+    @Test
+    fun `unselected watch turn uses automatic routing when enabled`() = runBlocking {
+        val intake = WatchTurnIntake(orchestrator(), acks) { TurnRouting.of(true, it.target) }
+        val id = "watch-unselected"
+        val outcome = intake.onTurnChannel(WatchLinkPaths.turnPath(id), upload(id, null).toFrame().encode(),
+            RecordingTransport()) as VoiceTurnOutcome.Completed
+        assertFalse(outcome.route.direct)
+        assertEquals(1, timeline.count { it == "route" })
+        assertEquals(listOf("submit:work_session:move my meeting"), timeline.filter { it.startsWith("submit:") })
+    }
+
+    @Test
+    fun `stale and changed selections on either device never reach the router or destination`() = runBlocking {
+        for (enabled in listOf(true, false)) {
+            for (target in listOf("missing_session", "home_session")) {
+                timeline.clear()
+                val engine = orchestrator()
+                val phone = engine.run(request("phone-stale-$enabled-$target", TurnRouting.of(enabled, target),
+                    deliveryCurrent = { false })) as VoiceTurnOutcome.NotDelivered
+                val intake = WatchTurnIntake(engine, acks) { TurnRouting.of(enabled, it.target) }
+                val id = "watch-stale-$enabled-${target.replace('_', '-')}"
+                val watch = intake.onTurnChannel(WatchLinkPaths.turnPath(id), upload(id, target).toFrame().encode(),
+                    RecordingTransport(), deliveryCurrent = { false }) as VoiceTurnOutcome.NotDelivered
+                val expected = if (target == "missing_session") TurnRouting.TARGET_UNAVAILABLE else TurnRouting.SELECTION_EXPIRED
+                assertEquals(expected, phone.reason)
+                assertEquals(expected, watch.reason)
+                assertFalse(timeline.any { it == "route" || it.startsWith("submit:") })
+            }
+        }
+    }
+
+    @Test
+    fun `watch upload from a replaced sign-in fails before transcription and delivery`() = runBlocking {
+        val intake = WatchTurnIntake(orchestrator(), acks) { TurnRouting.of(true, it.target) }
+        val id = "watch-old-account"
+        val originalAccount = "a".repeat(64)
+        val currentAccount = "b".repeat(64)
+        val upload = WatchTurnUpload(id, TurnTrigger.PUSH_TO_TALK, WatchTurnUpload.MIME_WAV, ByteArray(200) { 1 },
+            target = "home_session", captureAccount = originalAccount)
+        val outcome = intake.onTurnChannel(WatchLinkPaths.turnPath(id), upload.toFrame().encode(), RecordingTransport(),
+            captureCurrent = { it.captureAccount == currentAccount })
+        assertEquals(VoiceTurnOutcome.NotAdmitted(TurnRouting.SELECTION_EXPIRED), outcome)
+        assertTrue(timeline.isEmpty())
     }
 
     // ── auto-navigation ──────────────────────────────────────────────────────────────────────
@@ -369,10 +437,11 @@ class RoutingPreferencesTest {
     }
 
     @Test
-    fun `turn routing is built from the frozen preference and only a well-formed selection`() {
-        assertEquals(TurnRouting.Model, TurnRouting.of(true, "home_session"))
+    fun `turn routing gives a supplied selection priority even when it must be rejected later`() {
+        assertEquals(TurnRouting.Model, TurnRouting.of(true, null))
+        assertEquals(TurnRouting.Direct("home_session"), TurnRouting.of(true, "home_session"))
         assertEquals(TurnRouting.Direct("home_session"), TurnRouting.of(false, "home_session"))
         assertEquals(TurnRouting.Direct(null), TurnRouting.of(false, null))
-        assertEquals(TurnRouting.Direct(null), TurnRouting.of(false, "bad id/../x"))
+        assertEquals(TurnRouting.Direct("bad id/../x"), TurnRouting.of(true, "bad id/../x"))
     }
 }

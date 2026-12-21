@@ -39,6 +39,13 @@ interface WatchTransport {
     val nodeId: String
     suspend fun sendMessage(path: String, bytes: ByteArray)
     suspend fun sendChannel(path: String, bytes: ByteArray)
+    suspend fun sendChannelAuthorized(path: String, bytes: ByteArray, authorize: () -> Boolean) {
+        if (!authorize()) throw HermesPlaybackException("audio offer revoked")
+        sendChannel(path, bytes)
+    }
+    /** Scoped transfers may be abandoned at the deadline even during blocking I/O. */
+    suspend fun sendScopedChannel(path: String, bytes: ByteArray, authorize: () -> Boolean, noEffect: () -> Unit) =
+        sendChannelAuthorized(path, bytes, authorize)
 }
 
 /**
@@ -48,26 +55,35 @@ interface WatchTransport {
  * advancing position is the only thing that tells the waiting sink the playback is alive.
  */
 class WatchAckRegistry {
-    private class Waiter(val nodeId: String, val wait: WatchPlaybackWait, val played: (() -> Unit)?) {
+    private class Waiter(val nodeId: String, val wait: WatchPlaybackWait, val played: (() -> Unit)?, val noEffect: (() -> Unit)?) {
+        @Volatile var retired = false
         var position = -1L
         var duration = 0L
     }
 
     private val waiting = ConcurrentHashMap<String, Waiter>()
+    private val retired = LinkedHashSet<String>()
 
     /** [played] runs for the accepted successful ack only, before the waiting caller is resumed. */
     fun expect(turnId: String, sequence: Int, nodeId: String, played: (() -> Unit)? = null): CompletableDeferred<PlayedAck> =
         expectPlayback(turnId, sequence, nodeId, played).ack
 
     /** As [expect], also exposing the accepted-progress signal of this exact clip. */
-    fun expectPlayback(turnId: String, sequence: Int, nodeId: String, played: (() -> Unit)? = null): WatchPlaybackWait {
+    fun expectPlayback(turnId: String, sequence: Int, nodeId: String, played: (() -> Unit)? = null, noEffect: (() -> Unit)? = null): WatchPlaybackWait {
         val wait = WatchPlaybackWait(CompletableDeferred(), Channel(Channel.CONFLATED))
-        waiting[key(turnId, sequence)] = Waiter(nodeId, wait, played)
+        waiting[key(turnId, sequence)] = Waiter(nodeId, wait, played, noEffect)
         return wait
     }
 
-    fun forget(turnId: String, sequence: Int) {
-        waiting.remove(key(turnId, sequence))
+    @Synchronized fun forget(turnId: String, sequence: Int) {
+        val id = key(turnId, sequence)
+        val waiter = waiting[id] ?: return
+        if (waiter.noEffect == null) waiting.remove(id)
+        else {
+            waiter.retired = true
+            retired += id
+            while (retired.size > 128) waiting.remove(retired.first().also { retired.remove(it) })
+        }
     }
 
     /**
@@ -80,6 +96,9 @@ class WatchAckRegistry {
         val waiter = waiting[key]?.takeIf { it.nodeId == sourceNodeId } ?: return false
         if (!waiting.remove(key, waiter)) return false
         // The Watch played it to the end: recorded here, on the delivering thread, before the waiter resumes.
+        synchronized(this) { retired.remove(key) }
+        if (!ack.ok && ack.noEffect) runCatching { waiter.noEffect?.invoke() }
+        if (waiter.retired) return !ack.ok && ack.noEffect
         if (ack.ok) runCatching { waiter.played?.invoke() }
         return waiter.wait.ack.complete(ack)
     }
@@ -94,7 +113,7 @@ class WatchAckRegistry {
         val waiter = waiting[key(progress.turnId, progress.sequence)]?.takeIf { it.nodeId == sourceNodeId } ?: return false
         val accepted = synchronized(waiter) {
             when {
-                waiter.wait.ack.isCompleted -> false
+                waiter.retired || waiter.wait.ack.isCompleted -> false
                 waiter.duration != 0L && waiter.duration != progress.durationMs -> false
                 progress.positionMs <= waiter.position -> false
                 else -> {
@@ -136,6 +155,7 @@ class WatchPlaybackSink(
     private val diag: DiagLog? = null,
     /** How long the player's position may stand still, after it advanced at least once, before playback is taken as dead. */
     private val progressStallMs: Long = PROGRESS_STALL_MS,
+    private val onSent: (() -> Unit)? = null,
 ) : PlaybackSink {
     /** Actual paired destination of this existing route, never inferred from discovery order. */
     val nodeId: String get() = transport.nodeId
@@ -154,25 +174,38 @@ class WatchPlaybackSink(
     override suspend fun playConfirmed(audio: SpokenAudio, cue: PlaybackCue, finished: () -> Unit) {
         // The chunks of one long reply get distinct wire sequence numbers, so each chunk has its own exact ACK.
         val wireSequence = if (cue.part > 0) cue.sequence + cue.part * CHUNK_SEQUENCE_STRIDE else cue.sequence
-        val waiter = acks.expectPlayback(cue.turnId, wireSequence, transport.nodeId, played = finished)
+        val waiter = acks.expectPlayback(cue.turnId, wireSequence, transport.nodeId, played = finished, noEffect = cue.noEffect)
         try {
             try {
                 // An own reply that may arrive while another request is recorded is refused by a recording Watch like a later one.
-                transport.sendChannel(WatchLinkPaths.playPath(cue.turnId, wireSequence),
-                    PlayRequest(cue.turnId, wireSequence, cue.role.name, audio.mimeType, audio.bytes, later = cue.later, deferrable = cue.deferrable).toFrame().encode())
+                val path = WatchLinkPaths.playPath(cue.turnId, wireSequence, cue.proactiveBodyScope, cue.proactiveGeneration)
+                val frame = PlayRequest(cue.turnId, wireSequence, cue.role.name, audio.mimeType, audio.bytes,
+                    later = cue.later, deferrable = cue.deferrable,
+                    proactiveBodyScope = cue.proactiveBodyScope, proactiveGeneration = cue.proactiveGeneration).toFrame().encode()
+                val authorize = cue.beforeOffer
+                if (cue.proactiveBodyScope != null) {
+                    if (withTimeoutOrNull(10_000) {
+                        transport.sendScopedChannel(path, frame, authorize ?: { true }, cue.noEffect ?: {})
+                        true
+                    } != true) throw HermesPlaybackException("watch channel offer timed out")
+                } else if (authorize == null) transport.sendChannel(path, frame)
+                else transport.sendChannelAuthorized(path, frame, authorize)
+                onSent?.invoke()
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Exception) {
+                if (cue.proactiveBodyScope != null) stopScoped(cue, waiter)
                 // Data Layer failures (e.g. ApiException) must surface as a playback failure, not escape the turn.
                 diag?.recordFailure(DiagCode.PLAYBACK_FAILED, error, DiagOrigin.WATCH, cue.turnId, stage = DiagStage.TRANSFER, modality = DiagModality.VOICE)
                 throw HermesPlaybackException("watch unreachable: ${error.javaClass.simpleName}")
             }
             val ack = awaitAck(waiter, ackTimeoutMs(audio)) ?: run {
+                if (cue.proactiveBodyScope != null) stopScoped(cue, waiter)
                 diag?.record(DiagCode.ACK_TIMEOUT, DiagOrigin.WATCH, cue.turnId, fail = DiagFail.TIMEOUT,
                     stage = DiagStage.PLAYBACK, cause = DiagCause.TIMEOUT, modality = DiagModality.VOICE)
                 throw HermesPlaybackException("watch did not confirm playback of ${cue.role.name.lowercase()}")
             }
-            if (!ack.ok && ack.error == PlayedAck.BUSY_RECORDING) {
+            if (!ack.ok && ack.error == PlayedAck.BUSY_RECORDING && cue.proactiveBodyScope == null) {
                 diag?.record(DiagCode.ACK_REFUSED, DiagOrigin.WATCH, cue.turnId, fail = DiagFail.BUSY,
                     stage = DiagStage.PLAYBACK, cause = DiagCause.LOCAL, modality = DiagModality.VOICE)
                 throw HermesPlaybackBusyException("watch is recording")
@@ -182,11 +215,27 @@ class WatchPlaybackSink(
             if (!ack.ok) throw HermesPlaybackException("watch playback failed: ${ack.error.ifBlank { "unknown" }}")
         } catch (cancelled: CancellationException) {
             withContext(NonCancellable) {
-                runCatching { transport.sendMessage(WatchLinkPaths.STOP, TurnStateMessage(cue.turnId, "stopped", "", false).encode()) }
+                runCatching {
+                    val stop = TurnStateMessage(cue.turnId, "stopped", "", false,
+                        proactiveBodyScope = cue.proactiveBodyScope, proactiveGeneration = cue.proactiveGeneration).encode()
+                    if (cue.proactiveBodyScope == null) transport.sendMessage(WatchLinkPaths.STOP, stop)
+                    else stopScoped(cue, waiter)
+                }
             }
             throw cancelled
         } finally {
             acks.forget(cue.turnId, wireSequence)
+        }
+    }
+
+    private suspend fun stopScoped(cue: PlaybackCue, waiter: WatchPlaybackWait) {
+        withTimeoutOrNull(3_000) {
+            runCatching {
+                val stop = TurnStateMessage(cue.turnId, "stopped", "", false,
+                    proactiveBodyScope = cue.proactiveBodyScope, proactiveGeneration = cue.proactiveGeneration).encode()
+                transport.sendMessage(WatchLinkPaths.STOP, stop)
+                waiter.ack.await()
+            }
         }
     }
 
@@ -235,7 +284,7 @@ class WatchTurnIntake(
     private val diag: DiagLog? = null,
     /** Where a final "not sent" state is kept until the originating Watch acknowledges it; null: it is only sent once. */
     private val failures: WatchFailureOutbox? = null,
-    /** The Phone's routing switch for an upload, read when it arrives (routing off uses the Watch's selection). Last, so it is the trailing lambda. */
+    /** The Phone's routing switch for an upload, read when it arrives and the Watch has no selection. Last, so it is the trailing lambda. */
     private val routing: (WatchTurnUpload) -> TurnRouting = { TurnRouting.Model },
 ) {
     /**
@@ -292,7 +341,9 @@ class WatchTurnIntake(
         return TurnStateMessage(turnId, "done", text, true, replay = !heard).encode()
     }
 
-    suspend fun onTurnChannel(path: String, bytes: ByteArray?, transport: WatchTransport): VoiceTurnOutcome? {
+    suspend fun onTurnChannel(path: String, bytes: ByteArray?, transport: WatchTransport,
+                              captureCurrent: (WatchTurnUpload) -> Boolean = { true },
+                              deliveryCurrent: suspend (WatchTurnUpload) -> Boolean = { true }): VoiceTurnOutcome? {
         val upload = try {
             if (bytes == null) throw LinkProtocolException("recording transfer failed or too large")
             WatchTurnUpload.fromFrame(path, LinkFrame.decode(bytes))
@@ -305,6 +356,11 @@ class WatchTurnIntake(
                 runCatching { transport.sendMessage(WatchLinkPaths.STATE, TurnStateMessage(turnId, "rejected", detail, true).encode()) }
             }
             return null
+        }
+        if (!captureCurrent(upload)) {
+            val outcome = VoiceTurnOutcome.NotAdmitted(TurnRouting.SELECTION_EXPIRED)
+            retainFailure(upload.turnId, transport, VoiceOutcomeText.describe(outcome))
+            return outcome
         }
         val states = Channel<TurnStateMessage>(Channel.UNLIMITED)
         val navigations = Channel<WatchNavigation>(Channel.UNLIMITED)
@@ -328,7 +384,7 @@ class WatchTurnIntake(
             }
 
             // Only the destination's acceptance of the transcript moves the Watch (not the router's decision, the acknowledgement
-            // or a failure), only for a routed request (routing off already used the Watch's own selection), and only while the
+            // or a failure), only for a routed request (direct delivery already used the Watch's own selection), and only while the
             // choice held when the request was accepted and still holds now. An upload without a generation (an older Watch) is not told.
             override fun onDelivered(route: AssembledRoute) {
                 submitting = true
@@ -341,7 +397,7 @@ class WatchTurnIntake(
         }
         origins[upload.turnId] = transport.nodeId
         return try {
-            relay(upload, transport, states, navigations, listener)
+            relay(upload, transport, states, navigations, listener, deliveryCurrent)
         } catch (cancelled: CancellationException) {
             // The turn was stopped on the Phone (its background relay was stopped): the Watch is told, so it does not wait on.
             withContext(NonCancellable) {
@@ -362,7 +418,8 @@ class WatchTurnIntake(
     }
 
     private suspend fun relay(upload: WatchTurnUpload, transport: WatchTransport, states: Channel<TurnStateMessage>,
-                              navigations: Channel<WatchNavigation>, listener: VoiceTurnListener): VoiceTurnOutcome =
+                              navigations: Channel<WatchNavigation>, listener: VoiceTurnListener,
+                              deliveryCurrent: suspend (WatchTurnUpload) -> Boolean): VoiceTurnOutcome =
         coroutineScope {
             val forwarder = launch {
                 for (state in states) runCatching { transport.sendMessage(WatchLinkPaths.STATE, state.encode()) }
@@ -375,7 +432,7 @@ class WatchTurnIntake(
                 orchestrator.run(VoiceTurnRequest(upload.turnId, VoiceOrigin.WATCH, upload.audio, upload.mimeType,
                     WatchPlaybackSink(transport, acks, diag = diag), listener, recognizedText = upload.recognizedText,
                     wakeTurn = upload.trigger == TurnTrigger.WAKE_PHRASE, wakeClaimId = upload.wakeClaimId,
-                    originNodeId = transport.nodeId, routing = routing(upload)))
+                    originNodeId = transport.nodeId, routing = routing(upload), deliveryCurrent = { deliveryCurrent(upload) }))
             } finally {
                 states.close()
                 navigations.close()
@@ -406,6 +463,8 @@ class WatchTurnIntake(
 object VoiceOutcomeText {
     /** The start of every status that says the request never left the Phone. */
     const val NOT_SENT = "Not sent"
+    private const val SELECTION_EXPIRED_TEXT =
+        "Not sent: the conversation selection or sign-in changed or couldn't be verified. Try again"
 
     fun describe(outcome: VoiceTurnOutcome): String = when (outcome) {
         is VoiceTurnOutcome.Completed ->
@@ -425,7 +484,8 @@ object VoiceOutcomeText {
                 outcome.possiblySent -> "Acceptance uncertain: check the conversation. Do not retry this request"
                 outcome.authRequired -> "$head: sign in on the phone"
                 outcome.reason == TurnRouting.TARGET_UNAVAILABLE ->
-                    "Not sent: routing is off and the selected conversation isn't available. Select another"
+                    "Not sent: the selected conversation isn't available. Select another"
+                outcome.reason == TurnRouting.SELECTION_EXPIRED -> SELECTION_EXPIRED_TEXT
                 outcome.diagCause == com.rumi.hermesvoice.core.diag.DiagCause.STT_UNAVAILABLE ->
                     "$head: the speech server stayed unavailable; the recording was discarded. Say it again"
                 else -> com.rumi.hermesvoice.core.diag.DiagLabels.detail(outcome.diagStage, outcome.diagCause)
@@ -436,6 +496,7 @@ object VoiceOutcomeText {
         is VoiceTurnOutcome.Duplicate -> "Duplicate turn ignored"
         is VoiceTurnOutcome.NotAdmitted ->
             if (outcome.reason == TurnRouting.NO_TARGET) "Not sent: routing is off. Open a conversation first"
+            else if (outcome.reason == TurnRouting.SELECTION_EXPIRED) SELECTION_EXPIRED_TEXT
             else if (outcome.reason == "wake_claim_missing") "Not sent: the wake settings changed while you spoke. Say it again"
             else if (outcome.reason.startsWith("wake_claim")) "Not sent: the wake phrase was answered elsewhere or timed out. Say it again"
             else "Not sent: ${outcome.reason.take(120)}"

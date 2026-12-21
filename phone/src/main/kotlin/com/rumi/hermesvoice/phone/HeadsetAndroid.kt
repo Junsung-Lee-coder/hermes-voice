@@ -1,6 +1,9 @@
 package com.rumi.hermesvoice.phone
 
+import android.Manifest
 import android.annotation.SuppressLint
+import android.bluetooth.BluetoothClass
+import android.bluetooth.BluetoothManager
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
@@ -19,19 +22,117 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
+import android.os.SystemClock
+import android.util.Log
 import androidx.core.content.ContextCompat
+import com.google.android.gms.wearable.Wearable
 import com.rumi.hermesvoice.core.headset.AudioEndpoint
 import com.rumi.hermesvoice.core.headset.CommsLink
 import com.rumi.hermesvoice.core.headset.HeadsetDevices
 import com.rumi.hermesvoice.core.headset.LinkResult
+import com.rumi.hermesvoice.core.headset.WristWatchEndpoint
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.Executors
+
+internal fun AudioDeviceInfo.headsetEndpoint() = AudioEndpoint(id, type, address.orEmpty(), productName?.toString().orEmpty())
 
 /** The live audio endpoints of this phone (`AudioManager.getDevices`) and their changes (an `AudioDeviceCallback`, main thread). */
 class AndroidHeadsetDevices(context: Context) : HeadsetDevices {
-    private val audio = context.applicationContext.getSystemService(AudioManager::class.java)
+    private val app = context.applicationContext
+    private val audio = app.getSystemService(AudioManager::class.java)
+    private val main = Handler(Looper.getMainLooper())
+    private val watchers = CopyOnWriteArrayList<() -> Unit>()
+    private val nodeRefreshLock = Any()
+    @Volatile private var nodeNames = emptySet<String>()
+    private var nodeRefreshAt: Long? = null
+    private var nodeRefreshPending = false
+    private data class CachedClass(val wristWatch: Boolean, val readAt: Long)
+    private val classes = ConcurrentHashMap<String, CachedClass>()
+    private val exclusionLock = Any()
+    private var lastExcluded = emptySet<AudioEndpoint>()
 
-    override fun outputs(): List<AudioEndpoint> = audio.getDevices(AudioManager.GET_DEVICES_OUTPUTS).map(::endpoint)
+    init { refreshNodes(force = true) }
 
-    override fun inputs(): List<AudioEndpoint> = audio.getDevices(AudioManager.GET_DEVICES_INPUTS).map(::endpoint)
+    override fun outputs(): List<AudioEndpoint> = audio.getDevices(AudioManager.GET_DEVICES_OUTPUTS).map { it.headsetEndpoint() }
+
+    override fun inputs(): List<AudioEndpoint> = audio.getDevices(AudioManager.GET_DEVICES_INPUTS).map { it.headsetEndpoint() }
+
+    override fun headsetExclusions(endpoints: List<AudioEndpoint>): Set<AudioEndpoint> {
+        refreshNodes()
+        val names = nodeNames
+        val excluded = endpoints.mapNotNull { endpoint ->
+            WristWatchEndpoint.basis(endpoint, names, ::hasWatchClass)?.let { endpoint to it }
+        }.toMap()
+        val identities = excluded.keys.map { it.copy(name = "") }.toSet()
+        synchronized(exclusionLock) {
+            if (lastExcluded != identities) {
+                lastExcluded = identities
+                val byClass = excluded.values.any { it != WristWatchEndpoint.Basis.NODE }
+                val byNode = excluded.values.any { it != WristWatchEndpoint.Basis.CLASS }
+                val basis = when {
+                    byClass && byNode -> "both"
+                    byClass -> "class"
+                    byNode -> "node"
+                    else -> "none"
+                }
+                Log.i(ROUTE_TAG, "headset_peer_excluded count=${identities.size} basis=$basis")
+            }
+        }
+        return excluded.keys
+    }
+
+    /** Only API 31+ with BLUETOOTH_CONNECT can use class evidence. API 29–30 use Wear node names. */
+    @SuppressLint("MissingPermission") // Checked on each decision, including after a permission change.
+    private fun hasWatchClass(address: String): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return false
+        val permitted = runCatching {
+            ContextCompat.checkSelfPermission(app, Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED
+        }.getOrDefault(false)
+        if (!permitted) {
+            classes.clear()
+            return false
+        }
+        val now = SystemClock.elapsedRealtime()
+        classes[address]?.takeIf { now - it.readAt < CACHE_MS }?.let { return it.wristWatch }
+        val deviceClass = runCatching {
+            app.getSystemService(BluetoothManager::class.java)?.adapter?.getRemoteDevice(address)?.bluetoothClass?.deviceClass
+        }.getOrNull() ?: return false
+        val wristWatch = deviceClass == BluetoothClass.Device.WEARABLE_WRIST_WATCH
+        classes[address] = CachedClass(wristWatch, now)
+        return wristWatch
+    }
+
+    private fun refreshNodes(force: Boolean = false) {
+        synchronized(nodeRefreshLock) {
+            val now = SystemClock.elapsedRealtime()
+            if (nodeRefreshPending || (!force && nodeRefreshAt?.let { now - it < CACHE_MS } == true)) return
+            nodeRefreshPending = true
+        }
+        nodeExecutor.execute {
+            try {
+                Wearable.getNodeClient(app).connectedNodes.addOnCompleteListener(nodeExecutor) { task ->
+                    val names = runCatching {
+                        if (task.isSuccessful) task.result.map { it.displayName.trim() }.filter { it.isNotEmpty() }.toSet() else null
+                    }.getOrNull()
+                    finishNodeRefresh(names)
+                }
+            } catch (_: Exception) {
+                finishNodeRefresh(null)
+            }
+        }
+    }
+
+    private fun finishNodeRefresh(names: Set<String>?) {
+        val changed = synchronized(nodeRefreshLock) {
+            val changed = names != null && names != nodeNames
+            if (names != null) nodeNames = names
+            nodeRefreshAt = SystemClock.elapsedRealtime()
+            nodeRefreshPending = false
+            changed
+        }
+        if (changed) main.post { watchers.forEach { it() } }
+    }
 
     /** Registered only for the length of one playback or capture; nothing polls and no service keeps it. */
     override fun watch(onChange: () -> Unit): AutoCloseable {
@@ -39,13 +140,22 @@ class AndroidHeadsetDevices(context: Context) : HeadsetDevices {
             override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>?) = onChange()
             override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>?) = onChange()
         }
-        audio.registerAudioDeviceCallback(callback, Handler(Looper.getMainLooper()))
-        return AutoCloseable { audio.unregisterAudioDeviceCallback(callback) }
+        audio.registerAudioDeviceCallback(callback, main)
+        watchers += onChange
+        refreshNodes(force = true)
+        return AutoCloseable {
+            watchers -= onChange
+            audio.unregisterAudioDeviceCallback(callback)
+        }
     }
 
     override fun mediaSilent(): Boolean = runCatching { !audio.isVolumeFixed && audio.getStreamVolume(AudioManager.STREAM_MUSIC) == 0 }.getOrDefault(false)
 
-    private fun endpoint(info: AudioDeviceInfo) = AudioEndpoint(info.id, info.type, info.address.orEmpty(), info.productName?.toString().orEmpty())
+    private companion object {
+        const val CACHE_MS = 30_000L
+        const val ROUTE_TAG = "HermesVoiceRoute"
+        val nodeExecutor = Executors.newSingleThreadExecutor { runnable -> Thread(runnable, "HermesWearNodes").apply { isDaemon = true } }
+    }
 }
 
 /** What the speaker sink needs of a player: a `MediaPlayer` on the phone, a fake in tests. All calls on the main thread. */
@@ -68,6 +178,12 @@ interface PlayerPort {
 
     /** Plays [path]; the callbacks end it: exactly one of completed / error. Throws when the source can't be set. */
     fun play(path: String, onStarted: () -> Unit, onCompleted: () -> Unit, onError: (what: Int, extra: Int) -> Unit)
+
+    /** Real players override this to authorize after asynchronous preparation. */
+    fun playAuthorized(path: String, authorize: () -> Boolean, onDenied: () -> Unit,
+                       onStarted: () -> Unit, onCompleted: () -> Unit, onError: (Int, Int) -> Unit) {
+        if (authorize()) play(path, onStarted, onCompleted, onError) else onDenied()
+    }
 
     fun stop()
 
@@ -119,11 +235,17 @@ class AndroidPlayer(private val context: Context, attributes: AudioAttributes) :
         }
     }
 
-    override fun play(path: String, onStarted: () -> Unit, onCompleted: () -> Unit, onError: (what: Int, extra: Int) -> Unit) {
+    override fun play(path: String, onStarted: () -> Unit, onCompleted: () -> Unit, onError: (what: Int, extra: Int) -> Unit) =
+        playAuthorized(path, { true }, {}, onStarted, onCompleted, onError)
+
+    override fun playAuthorized(path: String, authorize: () -> Boolean, onDenied: () -> Unit,
+                                onStarted: () -> Unit, onCompleted: () -> Unit, onError: (Int, Int) -> Unit) {
         player.setOnCompletionListener { onCompleted() }
         player.setOnErrorListener { _, what, extra -> onError(what, extra); true }
         player.setDataSource(path)
-        player.setOnPreparedListener { it.start(); onStarted() }
+        player.setOnPreparedListener {
+            if (authorize()) { it.start(); onStarted() } else onDenied()
+        }
         player.prepareAsync()
     }
 

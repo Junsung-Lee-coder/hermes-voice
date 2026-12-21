@@ -86,18 +86,22 @@ enum class ReplyAlertResult { SUPPRESSED_HEARD, SUPPRESSED_CANCELLED, DUPLICATE,
  * A bounded durable set of the alert identities already handled, newest last. An identity is handled only after its alert was shown
  * (or knowingly suppressed): [begin] reserves it for one attempt, [commit] spends it, [release] gives it back when the attempt failed.
  */
-class ReplyAlertLedger(private val store: KeyValueStore, private val max: Int = MAX_ENTRIES) {
+class ReplyAlertLedger(private val store: KeyValueStore, private val max: Int = MAX_ENTRIES, private val key: String = KEY) {
     init {
         require(max > 0)
     }
 
     private val seen = LinkedHashSet<String>().also { set ->
-        store.getString(KEY)?.split(' ')?.filter { it.isNotEmpty() }?.takeLast(max)?.let(set::addAll)
+        store.getString(key)?.split(' ')?.filter { it.isNotEmpty() }?.takeLast(max)?.let(set::addAll)
     }
 
     /** True once [identity] was shown or knowingly suppressed (in this process or an earlier one). */
     @Synchronized
     fun isHandled(identity: String): Boolean = identity in seen
+
+    /** A receiver ACK is proof of durable custody, including retries of a failed commit. */
+    @Synchronized fun durablyHandled(identity: String): Boolean =
+        identity in seen && (!unsaved || save())
 
     private val attempting = HashSet<String>()
     private var unsaved = false
@@ -135,7 +139,7 @@ class ReplyAlertLedger(private val store: KeyValueStore, private val max: Int = 
     }
 
     private fun save(): Boolean {
-        unsaved = !store.commitString(KEY, seen.joinToString(" "))
+        unsaved = !runCatching { store.commitString(key, seen.joinToString(" ")) }.getOrDefault(false)
         return !unsaved
     }
 

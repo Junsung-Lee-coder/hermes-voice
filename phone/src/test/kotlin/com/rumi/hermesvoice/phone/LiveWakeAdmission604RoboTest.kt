@@ -2,6 +2,7 @@ package com.rumi.hermesvoice.phone
 
 import android.Manifest
 import android.content.Context
+import android.os.SystemClock
 import com.google.android.gms.tasks.Tasks
 import com.google.android.gms.wearable.*
 import com.rumi.hermesvoice.core.VoiceOrigin
@@ -20,6 +21,11 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
+import org.robolectric.shadows.ShadowLog
+import java.util.concurrent.Callable
+import java.util.concurrent.FutureTask
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
 
 /** Real Phone wake -> Live controller -> shared coordinator -> delayed legacy Watch intake.
  * Media/provider boundaries are deterministic adapters; wake admission and legacy intake are real.
@@ -147,14 +153,66 @@ class LiveWakeAdmission604RoboTest:PhoneRoboBase(){
         WakeAdmission::class.java.getDeclaredField("clock").apply{isAccessible=true}.set(admission,clock)
         val e=epoch;val id=claim();app.live.admission={token=it}
         PhoneViewModel(app).sendRecognizedRequest("pending",id)
-        now.addAndGet(WakeContract.CLAIM_TTL_MS+1)
+        now.addAndGet(WakeContract.LIVE_START_HOLD_MS+1)
         if(admission.holder()!=null)throw Setup("clock adapter did not expire actual coordinator lease")
         app.live.admitted(token);settle()
         assertFalse(app.live.active);assertEquals(e,epoch);assertEquals(0,opens);assertEquals(0,connects)
     }
+    private fun slowTokenStart(device:VoiceOrigin) {
+        app.settings.saveWatchSettings(app.settings.watchSettings().copy(phoneLiveEnabled=true,watchLiveEnabled=true))
+        val coordinator=admission
+        val now=java.util.concurrent.atomic.AtomicLong(1000)
+        val clock:()->Long={now.get()}
+        WakeAdmission::class.java.getDeclaredField("clock").apply{isAccessible=true}.set(coordinator,clock)
+        val e=coordinator.epoch
+        val node=if(device==VoiceOrigin.WATCH) "watch-604" else ""
+        val id=claim("slow-start-604",device,node)
+        var stalled=false
+        // Rotate the encrypted blob under the same login. Keep background profile work
+        // from taking its first cold read before the real start reaches wiring().
+        synchronized(app) {
+            synchronized(app.tokens) {
+                app.tokens.save(requireNotNull(app.tokens.load()))
+                FakeAndroidKeyStore.onKeyRead.set {
+                    if(!stalled){
+                        stalled=true
+                        now.addAndGet(WakeContract.CLAIM_TTL_MS+1)
+                        val peer=if(device==VoiceOrigin.PHONE) VoiceOrigin.WATCH else VoiceOrigin.PHONE
+                        val peerNode=if(peer==VoiceOrigin.WATCH) "watch-604" else ""
+                        assertEquals(ClaimVerdict.HELD_BY_OTHER,coordinator.claim(WakeClaim("peer-slow-start",peer,peerNode,
+                            app.settings.watchSettings().revision,1,e)))
+                    }
+                }
+                try {
+                    assertTrue(app.live.start(device,node.takeIf{it.isNotEmpty()},recognizedText="slow wake",wakeTurn=true,wakeClaimId=id))
+                } finally {
+                    FakeAndroidKeyStore.onKeyRead.remove()
+                }
+            }
+        }
+        assertTrue("actual start must read the newly sealed token",stalled)
+        assertEquals(e+1,coordinator.epoch)
+        assertEquals(ClaimVerdict.USED,coordinator.renew(id,device,node))
+        assertTrue(await{app.live.state.value.ready})
+        assertEquals(1,connects)
+    }
+    @Test fun slowPhoneTokenLoadDuringSynchronousStartStillAdmits()=slowTokenStart(VoiceOrigin.PHONE)
+    @Test fun slowWatchOriginTokenLoadDuringSynchronousPhoneStartStillAdmits()=slowTokenStart(VoiceOrigin.WATCH)
+    @Test fun synchronousAdmissionExceptionReleasesHeldClaim(){
+        val e=epoch;val id=claim()
+        app.live.admission={throw IllegalStateException("synthetic Android refusal")}
+        assertFalse(app.live.start(wakeTurn=true,wakeClaimId=id))
+        assertEquals(e,epoch)
+        assertNull(admission.holder())
+        assertEquals(ClaimVerdict.GRANTED,admission.claim(WakeClaim("peer-after-error",VoiceOrigin.WATCH,"watch-604",app.settings.watchSettings().revision,1,e)))
+    }
     @Test fun duplicatePendingWakeDoesNotReleaseTheOriginalClaim(){
+        val now=java.util.concurrent.atomic.AtomicLong(1000)
+        val clock:()->Long={now.get()}
+        WakeAdmission::class.java.getDeclaredField("clock").apply{isAccessible=true}.set(admission,clock)
         val e=epoch;val id=claim();app.live.admission={token=it}
         PhoneViewModel(app).sendRecognizedRequest("pending",id)
+        now.addAndGet(WakeContract.CLAIM_TTL_MS+1)
         PhoneViewModel(app).sendRecognizedRequest("duplicate",id)
         assertEquals(VoiceOrigin.PHONE,admission.holder())
         app.live.admitted(token);assertTrue(await{app.live.state.value.ready});assertEquals(e+1,epoch);assertEquals(1,connects)
@@ -171,6 +229,139 @@ class LiveWakeAdmission604RoboTest:PhoneRoboBase(){
     private fun watchStart(id:String,claim:String,node:String="watch-604"){
         app.liveWatch.receive(node,JSONObject().put("v",1).put("id",id).put("op","start").put("wake",true).put("wake_claim_id",claim).put("recognized","watch wake words").toString().toByteArray())
     }
+    private fun watchEnd(node:String,id:String){
+        app.liveWatch.receive(node,JSONObject().put("v",1).put("id",id).put("op","end").put("hangup",true).toString().toByteArray())
+    }
+
+    private fun <T> onReceivingThread(block:()->T):T {
+        val task=FutureTask(Callable { block() })
+        Thread(task,"watch-end-receiver").apply { isDaemon=true }.start()
+        return task.get(5,TimeUnit.SECONDS)
+    }
+
+    @Test fun namedWatchEndDuringSynchronousPreparationRevokesBeforeQueuedMainEnd(){
+        app.settings.saveWatchSettings(app.settings.watchSettings().copy(watchLiveEnabled=true))
+        val coordinator=admission
+        val now=AtomicLong(1_000)
+        val clock:()->Long={now.get()}
+        WakeAdmission::class.java.getDeclaredField("clock").apply{isAccessible=true}.set(coordinator,clock)
+        val e=coordinator.epoch
+        val id=claim("watch-end-604",VoiceOrigin.WATCH,"watch-604")
+        val main=Thread.currentThread()
+        var stalled=false
+        var beforeActive=false
+        var holders:List<VoiceOrigin?>?=null
+        // Suspend Main inside a real synchronized scope/token read after hold acquisition,
+        // before WakeStart or active state is published. End needs no token or app monitor.
+        app.tokens.readObserver={
+            if(Thread.currentThread()===main && !stalled && ShadowLog.getLogsForTag(PHONE_LIVE_TAG).any{
+                    it.msg.startsWith("wake_admission op=start_hold ") && it.msg.contains("claim_tag=${wakeDiagnosticTag(id)} ")
+                }){
+                stalled=true
+                beforeActive=app.live.active
+                now.addAndGet(5_000)
+                holders=onReceivingThread {
+                    watchEnd("other-watch","pending-control")
+                    val afterWrongNode=coordinator.holder()
+                    watchEnd("watch-604","other-control")
+                    val afterWrongControl=coordinator.holder()
+                    watchEnd("watch-604","pending-control")
+                    listOf(afterWrongNode,afterWrongControl,coordinator.holder())
+                }
+                now.addAndGet(10_000)
+            }
+        }
+        try {
+            watchStart("pending-control",id)
+            assertTrue(await{token!=0L})
+        } finally {
+            app.tokens.readObserver=null
+        }
+        assertTrue("the start encountered a real token-monitor read",stalled)
+        assertFalse("the start was still preparing",beforeActive)
+        assertEquals(listOf(VoiceOrigin.WATCH,VoiceOrigin.WATCH,null),holders)
+        assertTrue(ShadowLog.getLogsForTag(PHONE_LIVE_TAG).any{
+            it.msg.startsWith("wake_admission op=admitTurn result=wake_claim_invalid ") && it.msg.contains("claim_tag=${wakeDiagnosticTag(id)} ")
+        })
+        settle()
+        assertFalse(app.live.active);assertEquals(e,epoch);assertEquals(0,opens);assertEquals(0,connects)
+        assertEquals(e,app.settings.wakeEpoch)
+        claim("peer-after-end",window=e)
+    }
+
+    @Test fun namedWatchEndAfterStartReturnsRevokesBeforeQueuedMainEnd(){
+        app.settings.saveWatchSettings(app.settings.watchSettings().copy(watchLiveEnabled=true))
+        val coordinator=admission;val e=epoch
+        val id=claim("watch-pending-end",VoiceOrigin.WATCH,"watch-604")
+        app.live.admission={token=it}
+        watchStart("pending-control",id);assertTrue(await{token!=0L})
+        assertEquals(VoiceOrigin.WATCH,coordinator.holder())
+        onReceivingThread { watchEnd("watch-604","pending-control") }
+        assertNull(coordinator.holder())
+        // The controller's Main callback runs before the End coroutine is pumped.
+        app.live.admitted(token)
+        assertEquals(e,epoch);assertEquals(0,opens);assertEquals(0,connects)
+        settle()
+        assertFalse(app.live.active)
+    }
+
+    @Test fun settingsRevisionRevokesPendingLiveExtensionBeforeNewRevisionPeerClaims(){
+        val coordinator=admission
+        val now=AtomicLong(1_000)
+        val clock:()->Long={now.get()}
+        WakeAdmission::class.java.getDeclaredField("clock").apply{isAccessible=true}.set(coordinator,clock)
+        val e=epoch;val id=claim();app.live.admission={token=it}
+        assertTrue(app.live.start(wakeTurn=true,wakeClaimId=id))
+        now.addAndGet(5_000)
+        val saved=app.settings.saveWatchSettings(app.settings.watchSettings().copy(liveIdleSeconds=11))
+        val peer=WakeClaim("peer-new-revision",VoiceOrigin.WATCH,"watch-604",saved.revision,1,e)
+        assertEquals(ClaimVerdict.HELD_BY_OTHER,coordinator.claim(peer))
+        now.addAndGet(7_000)
+        assertEquals(ClaimVerdict.GRANTED,coordinator.claim(peer))
+        app.live.admitted(token);settle()
+        assertFalse(app.live.active);assertEquals(e,epoch);assertEquals(0,opens);assertEquals(0,connects)
+        assertEquals(VoiceOrigin.WATCH,coordinator.holder())
+    }
+
+    @Test fun duplicateLegacyUploadCannotConsumeThePendingWatchLiveExtension(){
+        app.settings.saveWatchSettings(app.settings.watchSettings().copy(watchLiveEnabled=true))
+        val coordinator=admission
+        val now=AtomicLong(1_000)
+        val clock:()->Long={now.get()}
+        WakeAdmission::class.java.getDeclaredField("clock").apply{isAccessible=true}.set(coordinator,clock)
+        val e=epoch;val id=claim("watch-mixed-604",VoiceOrigin.WATCH,"watch-604")
+        app.live.admission={token=it}
+        watchStart("mixed-control",id);assertTrue(await{token!=0L})
+        now.addAndGet(12_000)
+        assertFalse(legacyWatchAccepted(id))
+        assertEquals(e,epoch);assertEquals(VoiceOrigin.WATCH,coordinator.holder())
+        app.live.admitted(token)
+        assertTrue(await{app.live.state.value.ready});assertEquals(e+1,epoch);assertEquals(1,connects)
+    }
+
+    @Test fun controllerWakeMonoUsesElapsedRealtimeLikeTheCoordinator(){
+        // Model an elapsed-realtime clock including sleep, with an offset from nanoTime.
+        val elapsed=System.nanoTime()/1_000_000+120_000L
+        val coordinator=admission
+        mockkStatic(SystemClock::class)
+        try {
+            every{SystemClock.elapsedRealtime()} returns elapsed
+            val id=claim("wake-clock-604")
+            assertTrue(app.live.start(wakeTurn=true,wakeClaimId=id))
+            val logs=ShadowLog.getLogsForTag(PHONE_LIVE_TAG).map{it.msg}.filter{
+                it.contains("claim_tag=${wakeDiagnosticTag(id)} ") && it.contains("coord=${System.identityHashCode(coordinator)} ")
+            }
+            val decisions=logs.filter{it.startsWith("wake_admission ")}
+            val timing=logs.filter{it.startsWith("wake timing ")}
+            assertTrue(decisions.any{it.startsWith("wake_admission op=admitTurn result=GRANTED ")})
+            assertTrue(timing.any{it.startsWith("wake timing before admitTurn ")})
+            assertTrue(decisions.all{it.contains("mono_ms=$elapsed")})
+            assertTrue(timing.all{it.contains("elapsed_ms=$elapsed ") && it.contains("mono_ms=$elapsed")})
+        } finally {
+            unmockkStatic(SystemClock::class)
+        }
+    }
+
     @Test fun repeatedForegroundAdmissionCallbackConsumesAndOpensMediaOnce(){
         val e=epoch;val id=claim();app.live.admission={token=it}
         PhoneViewModel(app).sendRecognizedRequest("pending",id)
@@ -195,6 +386,17 @@ class LiveWakeAdmission604RoboTest:PhoneRoboBase(){
         val e=epoch;val id=claim("watch-live-604",VoiceOrigin.WATCH,"watch-604");watchStart("watch-control",id)
         assertTrue(await{app.live.state.value.ready});assertEquals(e+1,epoch);assertEquals(VoiceOrigin.WATCH,app.live.state.value.origin)
         assertNotEquals(ClaimVerdict.GRANTED,admission.claim(WakeClaim("phone-late",VoiceOrigin.PHONE,"",app.settings.watchSettings().revision,1,e)))
+    }
+    @Test fun refusedWatchControlCannotReleaseThePendingOwnersClaim(){
+        app.settings.saveWatchSettings(app.settings.watchSettings().copy(watchLiveEnabled=true))
+        val e=epoch;val id=claim("watch-pending-604",VoiceOrigin.WATCH,"watch-604")
+        app.live.admission={token=it}
+        watchStart("watch-owner",id);assertTrue(await{token!=0L})
+        watchStart("watch-duplicate",id);settle()
+        assertEquals(VoiceOrigin.WATCH,admission.holder())
+        app.live.admitted(token)
+        assertTrue(await{app.live.state.value.ready})
+        assertEquals(e+1,epoch);assertEquals(1,connects)
     }
     @Test fun watchLiveWrongTransportClaimNeverOpensMedia(){
         app.settings.saveWatchSettings(app.settings.watchSettings().copy(watchLiveEnabled=true))

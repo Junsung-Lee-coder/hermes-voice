@@ -27,6 +27,57 @@ enum class ViewerPhase { LOADING, READY, FAILED }
 class AttachmentViewerState(val title: String, val phase: ViewerPhase, val file: ViewedAttachment? = null, val error: String? = null)
 
 /**
+ * C136 (owner126 N03, owner127): the bytes of attachments this phone already received for its viewer, in memory only and bounded
+ * ([MAX_ENTRIES], [MAX_BYTES]), so opening the same attachment again does not download it again. An entry is found only by its full
+ * identity: the sign-in it was received under, its conversation, the message row and uid that carry it and the reference itself. The
+ * caller still checks the conversation's read authority and the sign-in before using it. Only files read whole (within the preview limit)
+ * are kept; nothing is written to disk here, and "Delete chat messages" clears it.
+ *
+ * C138 (review137 F5): it is also emptied when the sign-in ends or changes (sign-out, another account or connection, a sign-in that can no
+ * longer be read, a lost authorization), and a removed or revoked conversation's entries leave it ([forget]). Live files are not here.
+ */
+internal class ViewedAttachmentCache {
+    class Entry(val name: String, val mimeType: String, val bytes: ByteArray)
+
+    private val entries = object : LinkedHashMap<String, Entry>(16, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Entry>?): Boolean = size > MAX_ENTRIES
+    }
+
+    @Synchronized fun get(key: String): Entry? = entries[key]
+
+    @Synchronized fun put(key: String, entry: Entry) {
+        if (entry.bytes.size.toLong() > MAX_BYTES) return
+        entries[key] = entry
+        var total = entries.values.sumOf { it.bytes.size.toLong() }
+        // Oldest first (a snapshot: reading an access-ordered map while iterating it would reorder it).
+        for (k in entries.keys.toList()) {
+            if (total <= MAX_BYTES) break
+            if (k == key) continue
+            total -= entries.remove(k)?.bytes?.size?.toLong() ?: 0L
+        }
+    }
+
+    @Synchronized fun clear() = entries.clear()
+
+    /** C138 (F5): every entry of the conversations [sessionIds] (of any sign-in) leaves. */
+    @Synchronized fun forget(sessionIds: Set<String>) {
+        if (sessionIds.isEmpty()) return
+        entries.keys.removeIf { key -> key.split(SEPARATOR).getOrNull(1) in sessionIds }
+    }
+
+    /** C138 (F5): how many entries are held (memory only; for the owner's checks). */
+    @Synchronized fun size(): Int = entries.size
+
+    companion object {
+        private const val SEPARATOR = "\u0000"
+        const val MAX_ENTRIES = 8
+        const val MAX_BYTES = 32L * 1024 * 1024
+        fun key(namespace: String, sessionId: String, rowId: Long, messageUid: String, kind: String, path: String, name: String): String =
+            listOf(namespace, sessionId, rowId.toString(), messageUid, kind, path, name).joinToString(SEPARATOR)
+    }
+}
+
+/**
  * The folder of files being viewed: inside the app's cache ("viewed/"), under names that cannot leave it, emptied when the
  * viewer closes and whenever the app starts. It is the only place the app's FileProvider shares besides the diagnostics.
  */

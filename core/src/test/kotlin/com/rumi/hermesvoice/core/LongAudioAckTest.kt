@@ -89,6 +89,45 @@ class LongAudioAckTest {
     }
 
     @Test
+    fun `transfer witness precedes the exact Watch playout acknowledgement`() = runTest {
+        val acks = WatchAckRegistry()
+        val transport = Transport()
+        val events = mutableListOf<String>()
+        val sink = WatchPlaybackSink(transport, acks, onSent = { events += "sent" })
+        launch {
+            sink.playConfirmed(clip(100), PlaybackCue("turn-0004", VoiceOrigin.WATCH, SpokenRole.FINAL, 1, "x")) {
+                events += "played"
+            }
+        }
+        runCurrent()
+        assertEquals(listOf("sent"), events)
+        assertFalse(acks.onPlayedMessage("watch-node-b", PlayedAck("turn-0004", 1, true).encode()))
+        assertEquals(listOf("sent"), events)
+        assertTrue(acks.onPlayedMessage("watch-node-a", PlayedAck("turn-0004", 1, true).encode()))
+        runCurrent()
+        assertEquals(listOf("sent", "played"), events)
+    }
+
+    @Test fun scopedNoEffectAfterCancellationReleasesExactlyTheFirstOffer() = runTest {
+        val acks = WatchAckRegistry()
+        val transport = Transport()
+        val sink = WatchPlaybackSink(transport, acks)
+        var released = 0
+        val cue = PlaybackCue("scoped-first", VoiceOrigin.WATCH, SpokenRole.FINAL, 1, "x", beforeOffer = { true },
+            proactiveBodyScope = "a".repeat(64), proactiveGeneration = 1, noEffect = { released++ })
+        val job = launch { sink.play(clip(100), cue) }
+        runCurrent()
+        job.cancel()
+        advanceTimeBy(3_001)
+        runCurrent()
+        assertTrue(job.isCompleted)
+        assertFalse(acks.onPlayedMessage("other", PlayedAck(cue.turnId, 1, false, "refused", noEffect = true).encode()))
+        assertTrue(acks.onPlayedMessage(transport.nodeId, PlayedAck(cue.turnId, 1, false, "refused", noEffect = true).encode()))
+        assertEquals(1, released)
+        assertFalse(acks.onPlayedMessage(transport.nodeId, PlayedAck(cue.turnId, 1, false, "refused", noEffect = true).encode()))
+    }
+
+    @Test
     fun `each chunk of a long reply has its own wire sequence and exact confirmation`() = runTest {
         val acks = WatchAckRegistry()
         val transport = Transport()

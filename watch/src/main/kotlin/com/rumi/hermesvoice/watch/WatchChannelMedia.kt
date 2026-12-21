@@ -4,14 +4,19 @@ import android.Manifest
 import android.content.pm.PackageManager
 import androidx.core.content.ContextCompat
 import android.media.AudioAttributes
+import android.media.AudioDeviceInfo
 import android.media.AudioFormat
+import android.media.AudioManager
 import android.media.AudioRecord
 import android.media.AudioTrack
 import android.media.MediaRecorder
 import android.media.audiofx.AcousticEchoCanceler
 import android.media.audiofx.NoiseSuppressor
+import android.os.Build
 import com.google.android.gms.wearable.ChannelClient
 import com.google.android.gms.wearable.Wearable
+import com.rumi.hermesvoice.core.headset.AudioEndpoint
+import com.rumi.hermesvoice.core.headset.HeadsetClassifier
 import com.rumi.hermesvoice.core.live.*
 import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.Channel
@@ -23,27 +28,59 @@ import java.io.DataInputStream
 import java.io.DataOutputStream
 import java.util.concurrent.atomic.AtomicBoolean
 
+private fun AudioDeviceInfo.endpoint() = AudioEndpoint(id, type, address.orEmpty())
+
+internal fun watchCaptureTarget(
+    inputs: List<AudioDeviceInfo>,
+    binding: AudioEndpoint?,
+    preferred: AudioEndpoint?,
+    useBuiltInMic: Boolean
+): AudioDeviceInfo? = when {
+    binding != null -> inputs.firstOrNull { binding.sameDevice(it.endpoint()) }
+        ?: inputs.singleOrNull { binding.samePhysicalDevice(it.endpoint()) }
+    preferred != null -> inputs.singleOrNull { it.id == preferred.id }
+    useBuiltInMic -> inputs.singleOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_MIC }
+    else -> null
+}
+
+internal fun watchCaptureMatches(expected: AudioEndpoint, routed: AudioDeviceInfo?, attached: Array<out AudioDeviceInfo>): Boolean {
+    if (routed == null || !routed.isSource) return false
+    val actual = routed.endpoint()
+    return expected.samePhysicalDevice(actual) && attached.any { it.isSource && actual.sameDevice(it.endpoint()) }
+}
+
 /** Default Watch peripheral: real local capture/playback and Wear bytes only. No provider peer, IP check, credentials or Phone mic. */
 internal class WatchChannelMedia(private val app:WatchApp,private val node:String,private val address:WatchRelayAudio.Address,
-    private val current:()->Boolean,private val outputCurrent:()->Boolean,private val failed:()->Unit):WatchLiveMedia {
+    private val current:()->Boolean,private val outputCurrent:()->Boolean,private val failed:()->Unit,listenOnly:Boolean=false):WatchLiveMedia {
+    /** Output only: no AudioRecord is made, and no uplink frame exists. */
+    @Volatile private var noCapture=listenOnly
     private val closed=AtomicBoolean()
     private val resourceGate=Any()
     private val jobs=CoroutineScope(SupervisorJob()+Dispatchers.IO)
-    private val queue=Channel<LivePcmFrame>(16) // R40: 16 packets of 20 ms, the same 320 ms bound as 32 frames of 10 ms before
+    /** A recorded packet with the capture job and mute epoch that read it (R146 F1). */
+    private class Captured(val version:Long,val epoch:Long,val frame:LivePcmFrame)
+    private val queue=Channel<Captured>(16) // R40: 16 packets of 20 ms, the same 320 ms bound as 32 frames of 10 ms before
     @Volatile private var channel:ChannelClient.Channel?=null
     @Volatile private var input:DataInputStream?=null
     @Volatile private var output:DataOutputStream?=null
     @Volatile private var connected=false
     @Volatile private var silenced=false
     @Volatile private var muted=false
+    @Volatile private var interrupted=false
     @Volatile private var inputHeld=false
     private var inputRoute:((String)->Unit)?=null
     @Volatile private var outputEnabled=false
     @Volatile private var privateOwned=false
     @Volatile private var recorder:AudioRecord?=null
     @Volatile private var captureVersion=0L
+    /** The paired mute epoch only: the Phone's WatchRelayInput moves its own epoch on exactly these edges (mute), never on a focus pause. */
     private var captureEpoch=0L
+    /** R146 F1: the wire counter of [captureEpoch], counted by the writer over packets actually written (contiguous across a focus
+     *  pause and its resumed capture job); reset only with the epoch. Guarded by [captureGate]. */
+    private var wireCounter=0L
     private var capture:Job?=null
+    /** Set after an explicit microphone target is verified, guarded by captureGate. */
+    private var captureBinding: AudioEndpoint? = null
     private var player:AudioTrack?=null
     private var microphone:((Boolean)->Unit)?=null
     private var activity:((Boolean)->Unit)?=null
@@ -56,7 +93,7 @@ internal class WatchChannelMedia(private val app:WatchApp,private val node:Strin
     @Volatile var lossStep:WatchLiveSetupStep?=null;private set
     @Volatile var lossError:Throwable?=null;private set
     private fun lose(step:WatchLiveSetupStep,error:Throwable?=null){if(allowed()){lossStep=step;lossError=error;silence();app.scope.launch{if(current()&&!closed.get())failed()}}}
-    override suspend fun connect(signal:suspend(String)->String,event:(String)->Unit)=withTimeout(60_000){
+    override suspend fun connect(signal:suspend(String)->String,event:(String)->Unit)=withTimeout(LiveLifetime.CONNECT_MS){
         try {
         connectStep=WatchLiveSetupStep.CHANNEL_OPEN
         check(allowed())
@@ -81,9 +118,13 @@ internal class WatchChannelMedia(private val app:WatchApp,private val node:Strin
             // R39: the codec writes a frame field by field; encode it into one reused buffer first so each frame reaches the Wear
             // stream as ONE write of the same bytes (fragmented writes cut the stream's frame rate by the per-write cost).
             val encoded=ByteArrayOutputStream(WatchRelayAudio.FRAME_BYTES+64);val encoder=DataOutputStream(encoded)
-            try{for(frame in queue){if(!allowed())break
-                val valid=synchronized(captureGate){!muted&&WatchRelayAudio.captureEpoch(frame.sequence)==captureEpoch}
-                if(valid&&allowed()){encoded.reset();WatchRelayAudio.write(encoder,WatchRelayAudio.UPLINK,frame);encoded.writeTo(outgoing);outgoing.flush()}
+            try{for(item in queue){if(!allowed())break
+                // R146 F1: only the current capture job's packets of the current mute epoch go out (a pre-pause packet is never spliced in
+                // after a resume), numbered here so the Phone sees one contiguous counter per epoch whatever this Watch dropped.
+                val sequence=synchronized(captureGate){
+                    if(!muted&&!interrupted&&item.version==captureVersion&&item.epoch==captureEpoch)WatchRelayAudio.sequence(captureEpoch,++wireCounter) else null
+                }
+                if(sequence!=null&&!interrupted&&allowed()){encoded.reset();WatchRelayAudio.write(encoder,WatchRelayAudio.UPLINK,item.frame.copy(sequence=sequence));encoded.writeTo(outgoing);outgoing.flush()}
             }}catch(c:CancellationException){throw c}catch(error:Exception){lose(WatchLiveSetupStep.RELAY_UPLINK,error)}
         }
         check(signal(WatchRelayAudio.OFFER)=="phone-relay-ready")
@@ -119,8 +160,9 @@ internal class WatchChannelMedia(private val app:WatchApp,private val node:Strin
         if(now-last>=250){if(input)lastInputActivity=now else lastOutputActivity=now;activity?.invoke(input)}
     }
     private fun startCapture()=synchronized(captureGate){
-        if(!connected||muted||inputHeld||!allowed()||capture?.isActive==true)return@synchronized
+        if(noCapture||!connected||muted||interrupted||inputHeld||!allowed()||capture?.isActive==true)return@synchronized
         val version=++captureVersion;val epoch=captureEpoch
+        val binding = captureBinding
         capture=jobs.launch{
             var local:AudioRecord?=null;var echo:AcousticEchoCanceler?=null;var noise:NoiseSuppressor?=null
             var step=WatchLiveSetupStep.CAPTURE_RECORDER
@@ -135,18 +177,19 @@ internal class WatchChannelMedia(private val app:WatchApp,private val node:Strin
                 val record=AudioRecord.Builder().setAudioSource(MediaRecorder.AudioSource.VOICE_COMMUNICATION).setAudioFormat(format).setBufferSizeInBytes(maxOf(minimum*2,WatchRelayAudio.FRAME_BYTES*2)).build();local=record // 40 ms, as before
                 if(!allowed()||muted||captureVersion!=version)return@launch
                 check(record.state==AudioRecord.STATE_INITIALIZED)
-                val audio=app.getSystemService(android.media.AudioManager::class.java)
-                fun endpoint(d:android.media.AudioDeviceInfo)=com.rumi.hermesvoice.core.headset.AudioEndpoint(d.id,d.type,d.address.orEmpty())
-                val outputs=audio.getDevices(android.media.AudioManager.GET_DEVICES_OUTPUTS).filter{it.isSink}.map(::endpoint)
-                val personal=outputs.firstOrNull{com.rumi.hermesvoice.core.headset.HeadsetClassifier.isPersonalOutput(it)}
-                val inputs=audio.getDevices(android.media.AudioManager.GET_DEVICES_INPUTS).filter{it.isSource}
-                val preferred=if(privateOwned) null else personal?.let{LiveInputPolicy.headset(it,inputs.map(::endpoint),outputs)}
-                var target=if(personal!=null||privateOwned)inputs.singleOrNull{if(preferred!=null)it.id==preferred.id else it.type==android.media.AudioDeviceInfo.TYPE_BUILTIN_MIC}else null
-                var headsetActive=preferred!=null
-                if(personal!=null||privateOwned){
+                val audio=app.getSystemService(AudioManager::class.java)
+                val outputs=audio.getDevices(AudioManager.GET_DEVICES_OUTPUTS).filter{it.isSink}.map{it.endpoint()}
+                val communication = if (Build.VERSION.SDK_INT >= 31 && !privateOwned) audio.communicationDevice?.endpoint() else null
+                val personal = if (communication != null) communication.takeIf(HeadsetClassifier::isPersonalOutput)
+                    else outputs.firstOrNull(HeadsetClassifier::isPersonalOutput)
+                val inputs=audio.getDevices(AudioManager.GET_DEVICES_INPUTS).filter{it.isSource}
+                val preferred=if(privateOwned) null else personal?.let{LiveInputPolicy.headset(it,inputs.map{source->source.endpoint()},outputs)}
+                var target=watchCaptureTarget(inputs,binding,preferred,useBuiltInMic=personal!=null||privateOwned)
+                var headsetActive=if(binding!=null) HeadsetClassifier.isPersonalInput(binding) else preferred!=null
+                if(binding!=null||personal!=null||privateOwned){
                     if(target?.let{record.setPreferredDevice(it)}!=true){
-                        check(headsetActive);headsetActive=false
-                        target=inputs.singleOrNull{it.type==android.media.AudioDeviceInfo.TYPE_BUILTIN_MIC}
+                        check(binding==null&&headsetActive);headsetActive=false
+                        target=inputs.singleOrNull{it.type==AudioDeviceInfo.TYPE_BUILTIN_MIC}
                         check(target?.let{record.setPreferredDevice(it)}==true){"Original Watch input unavailable"}
                     }
                 }
@@ -157,14 +200,13 @@ internal class WatchChannelMedia(private val app:WatchApp,private val node:Strin
                 step=WatchLiveSetupStep.CAPTURE_ROUTE
                 fun routed():Boolean {
                     val expected=target?:return true
-                    return record.routedDevice?.let{it.isSource&&it.id==expected.id&&it.type==expected.type&&it.address==expected.address}==true &&
-                        audio.getDevices(android.media.AudioManager.GET_DEVICES_INPUTS).any{it.id==expected.id&&it.isSource}
+                    return watchCaptureMatches(expected.endpoint(),record.routedDevice,audio.getDevices(AudioManager.GET_DEVICES_INPUTS))
                 }
                 suspend fun confirmed()=withTimeoutOrNull(600){while(allowed()&&captureVersion==version&&record.routedDevice==null)delay(20);routed()}==true
                 if(target!=null&&!confirmed()){
                     // Initial-only fallback, before any read/PCM forwarding. Never splice an active utterance.
-                    check(headsetActive&&allowed()&&!muted&&captureVersion==version)
-                    record.stop();target=inputs.singleOrNull{it.type==android.media.AudioDeviceInfo.TYPE_BUILTIN_MIC}
+                    check(binding==null&&headsetActive&&allowed()&&!muted&&captureVersion==version)
+                    record.stop();target=inputs.singleOrNull{it.type==AudioDeviceInfo.TYPE_BUILTIN_MIC}
                     check(target?.let{record.setPreferredDevice(it)}==true)
                     synchronized(captureGate){
                         if(!allowed()||muted||captureVersion!=version||recorder!==record)return@launch
@@ -173,7 +215,10 @@ internal class WatchChannelMedia(private val app:WatchApp,private val node:Strin
                     check(confirmed())
                     headsetActive=false
                 }
-                if(!allowed()||captureVersion!=version)return@launch
+                synchronized(captureGate){
+                    if(!allowed()||captureVersion!=version)return@launch
+                    if(captureBinding==null) captureBinding=target?.endpoint()
+                }
                 step=WatchLiveSetupStep.CAPTURE_READ
                 inputRoute?.invoke(if(headsetActive)"Watch headset microphone · OS capture route verified" else if(personal!=null)"Headset input unavailable or not confirmed; original Watch microphone" else "Watch microphone")
                 microphone?.invoke(true)
@@ -185,7 +230,7 @@ internal class WatchChannelMedia(private val app:WatchApp,private val node:Strin
                     step=WatchLiveSetupStep.CAPTURE_ROUTE;check(routed()) {"Watch capture route changed; no microphone splice"};step=WatchLiveSetupStep.CAPTURE_READ
                     dialogue(bytes,true)
                     val frame=LivePcmFrame(WatchRelayAudio.sequence(epoch,++sequence),WatchRelayAudio.UPLINK_RATE,1,bytes)
-                    if(!queue.trySend(frame).isSuccess){lose(WatchLiveSetupStep.CAPTURE_OVERFLOW);break}
+                    if(!queue.trySend(Captured(version,epoch,frame)).isSuccess){lose(WatchLiveSetupStep.CAPTURE_OVERFLOW);break}
                 }
             }catch(c:CancellationException){throw c}
             catch(error:SecurityException){if(captureVersion==version)lose(step,error)}
@@ -204,17 +249,17 @@ internal class WatchChannelMedia(private val app:WatchApp,private val node:Strin
         microphone?.invoke(false)
     }
     private fun play(frame:LivePcmFrame)=synchronized(outputGate){
-        if(!allowed()||privateOwned||!outputEnabled||!outputCurrent())return@synchronized
+        if(!allowed()||interrupted||privateOwned||!outputEnabled||!outputCurrent())return@synchronized
         var track=player
         if(track==null){
             val minimum=AudioTrack.getMinBufferSize(WatchRelayAudio.DOWNLINK_RATE,AudioFormat.CHANNEL_OUT_MONO,AudioFormat.ENCODING_PCM_16BIT);check(minimum>0)
             val prepared=AudioTrack.Builder().setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION).setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build())
                 .setAudioFormat(AudioFormat.Builder().setEncoding(AudioFormat.ENCODING_PCM_16BIT).setSampleRate(WatchRelayAudio.DOWNLINK_RATE).setChannelMask(AudioFormat.CHANNEL_OUT_MONO).build())
                 .setTransferMode(AudioTrack.MODE_STREAM).setBufferSizeInBytes(maxOf(minimum*2,WatchRelayAudio.DOWNLINK_FRAME_BYTES*4)).build()
-            if(!allowed()||privateOwned||!outputEnabled||!outputCurrent()){prepared.release();return@synchronized}
+            if(!allowed()||interrupted||privateOwned||!outputEnabled||!outputCurrent()){prepared.release();return@synchronized}
             player=prepared;check(prepared.state==AudioTrack.STATE_INITIALIZED);prepared.play();track=prepared
         }
-        if(!allowed()||privateOwned||!outputEnabled||!outputCurrent())return@synchronized
+        if(!allowed()||interrupted||privateOwned||!outputEnabled||!outputCurrent())return@synchronized
         val admitted=track?:return@synchronized
         check(admitted.write(frame.pcm,0,frame.pcm.size,AudioTrack.WRITE_NON_BLOCKING)==frame.pcm.size)
         dialogue(frame.pcm,false)
@@ -237,12 +282,18 @@ internal class WatchChannelMedia(private val app:WatchApp,private val node:Strin
         true
     }
     override fun mute(muted:Boolean){
-        synchronized(captureGate){if(this.muted==muted)return;this.muted=muted;captureEpoch++}
+        synchronized(captureGate){if(this.muted==muted)return;this.muted=muted;captureEpoch++;wireCounter=0}
         if(muted)stopCapture() else startCapture()
     }
+    override fun dropMicrophone(){noCapture=true;mute(true)}
     override fun phoneOutput(){privateOwned=true;check(stopOutput()){ "Watch native speaker stop/release unconfirmed" }}
     override fun privateOutput(listener:((LivePcmFrame)->Unit)?){if(listener!=null)phoneOutput()}
     override fun output(enabled:Boolean){outputEnabled=enabled;if(!enabled)stopOutput()}
+    override fun focusPaused(paused:Boolean){
+        // R146 F1: a Watch-local focus pause is not a mute edge; the Phone knows nothing of it, so the epoch stays and the counter goes on.
+        synchronized(captureGate){if(interrupted==paused||closed.get())return;interrupted=paused}
+        if(paused){stopCapture();stopOutput()}else if(allowed())startCapture()
+    }
     override fun silence(){silenced=true;outputEnabled=false;stopCapture();stopOutput()}
     override fun close(){
         val owned=synchronized(resourceGate){

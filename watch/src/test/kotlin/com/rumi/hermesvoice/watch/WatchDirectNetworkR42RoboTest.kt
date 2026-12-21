@@ -12,6 +12,7 @@ import com.google.android.gms.tasks.TaskCompletionSource
 import com.google.android.gms.tasks.Tasks
 import com.google.android.gms.wearable.*
 import com.rumi.hermesvoice.core.diag.DiagCode
+import com.rumi.hermesvoice.core.live.WatchDirectLive
 import com.rumi.hermesvoice.core.live.LiveDialogue
 import com.rumi.hermesvoice.core.live.LiveWire
 import com.rumi.hermesvoice.core.live.WatchLiveWire
@@ -27,6 +28,7 @@ import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.LooperMode
+import org.robolectric.shadows.ShadowLog
 import org.webrtc.*
 import org.webrtc.audio.JavaAudioDeviceModule
 import java.nio.ByteBuffer
@@ -154,16 +156,23 @@ class WatchDirectNetworkR42RoboTest {
         live.toggle();idle()
         val start=v1().last{it.optString("op")=="start"};id=start.getString("id");return start
     }
-    private fun openDirect(muted:Boolean=false){phone("open",JSONObject().put("direct",true).put("muted",muted).put("private",false).toString())}
+    private fun openDirect(muted: Boolean = false, framelessControl: Boolean = false) {
+        val options = JSONObject().put("direct", true).put("muted", muted).put("private", false)
+        if (framelessControl) options.put(WatchDirectLive.FRAMELESS_CONTROL, true)
+        phone("open", options.toString())
+    }
     /** Talk, the Phone's direct open, and the Watch's own offer handed to the Phone. */
-    private fun offered(muted:Boolean=false):Peer{
+    private fun offered(muted: Boolean = false, framelessControl: Boolean = false): Peer {
         val start=talk();assertEquals("an ordinary Watch Start tells the Phone direct media is possible",true,start.opt("direct"))
-        openDirect(muted)
+        openDirect(muted, framelessControl)
         assertTrue("the Watch made its own offer and handed it to the Phone",await{ops("offer").isNotEmpty()})
         return peers.single()
     }
-    private fun connected():Peer{
-        val peer=offered()
+    // The direct focus and gate tests look up this overload by name.
+    private fun connected(): Peer = connected(framelessControl = false)
+
+    private fun connected(framelessControl: Boolean): Peer {
+        val peer = offered(framelessControl = framelessControl)
         phone("answer",PROVIDER_ANSWER);assertTrue("the Watch reports its peer negotiated",await{ops("connected").isNotEmpty()})
         provider(peer,started());assertTrue(await{ops("event").any{JSONObject(it.body).optString("type")=="session.started"}})
         return peer
@@ -172,6 +181,69 @@ class WatchDirectNetworkR42RoboTest {
         verify(exactly=0){connectivity.requestNetwork(any<NetworkRequest>(),any<ConnectivityManager.NetworkCallback>())}
         verify(exactly=0){connectivity.registerNetworkCallback(any<NetworkRequest>(),any<ConnectivityManager.NetworkCallback>())}
         verify(exactly=0){connectivity.bindProcessToNetwork(any())}
+    }
+
+    private val framelessEvents = listOf(
+        """{"type":"delegation.created","item":{"id":"d","type":"delegation","target":"client"}}""",
+        """{"type":"session.context.appended","start_ms":3,"end_ms":4}""",
+        """{"type":"delegation.context.appended","extra":true}""",
+    )
+
+    @Test fun delayedExactReadExtendsTheWatchOwnIdleDeadline() {
+        var clock = 1_000L
+        live.now = { clock }
+        app.applySettings(WatchSettings(phoneLiveEnabled = false, watchLiveEnabled = true,
+            liveIdleSeconds = 1, revision = 101).toJson())
+        val peer = connected()
+        phone("output", "true")
+        repeat(48) {
+            clock += 250
+            phone("dialogue", "output")
+            live.checkLifetime()
+            assertTrue(live.state.value.active)
+        }
+        clock += 400
+        val instruction = LiveWire.append("instructions", null,
+            "Read the following exactly, without an introduction or explanation: <say>Report ready.</say>").single()
+        phone("send", instruction)
+        assertTrue(await { peer.toProvider.contains(instruction) })
+        clock += 1_600
+        live.checkLifetime()
+        assertTrue(live.state.value.active)
+        assertTrue(ops("suspend").isEmpty())
+        assertEquals(1, peers.size)
+        val transcript = """{"type":"session.output_transcript.delta","event_id":"read","start_ms":14000,"end_ms":14100,"delta":"Report ready."}"""
+        provider(peer, transcript)
+        assertTrue(await { ops("event").any { it.body == transcript } })
+        phone("dialogue", "output")
+        // This is a finite hold, independent of the one-second idle setting.
+        clock += 3_400
+        live.checkLifetime()
+        assertFalse(live.state.value.active)
+        assertTrue(await { ops("suspend").size == 1 })
+    }
+
+    @Test fun framelessControlUsesTheOptedInRelayAndTheSameOutboundDataChannel() {
+        val peer = connected(framelessControl = true)
+        val before = ops("event").size
+        framelessEvents.forEach { provider(peer, it) }
+        val error = """{"type":"error","error":{"type":"invalid_request_error"}}"""
+        provider(peer, error)
+        assertTrue(await { ops("event").size >= before + 4 })
+        assertEquals(framelessEvents + error, ops("event").drop(before).map { it.body })
+        val command = LiveWire.append("commentary", "d", "reply", com.rumi.hermesvoice.core.live.LiveDialect.FRAMELESS).single()
+        phone("send", command)
+        assertTrue(await { peer.toProvider.contains(command) })
+    }
+
+    @Test fun framelessControlIsOmittedWhenThePhoneDidNotOptIn() {
+        val peer = connected()
+        val before = ops("event").size
+        framelessEvents.forEach { provider(peer, it) }
+        val error = """{"type":"error","error":{"type":"invalid_request_error"}}"""
+        provider(peer, error)
+        assertTrue(await { ops("event").size > before })
+        assertEquals(listOf(error), ops("event").drop(before).map { it.body })
     }
 
     @Test fun W01_anOrdinaryWatchCallRunsItsOwnPeerOverTheBluetoothDefaultNetworkAndHandsOnlyTheOfferToThePhone(){
@@ -275,7 +347,7 @@ class WatchDirectNetworkR42RoboTest {
         assertTrue(first.remote.isEmpty())
     }
 
-    @Test fun W06_aPrivateOrPersonalWatchOutputNeverRunsDirectAndAMidCallPrivateSelectionStopsTheSpeaker(){
+    @Test fun existingEnd_W06_privateOrPersonalWatchOutputStillBlocksDirectAdmission(){
         // Private output selected before Talk: the Start does not offer direct; a direct open anyway is refused before any peer.
         app.applySettings(WatchSettings(phoneLiveEnabled=false,watchLiveEnabled=true,privateAudio=true,revision=101).toJson());idle()
         val start=talk();assertNotEquals("a private Watch never offers direct media",true,start.opt("direct"))
@@ -291,15 +363,19 @@ class WatchDirectNetworkR42RoboTest {
         every{audio.getDevices(AudioManager.GET_DEVICES_OUTPUTS)}returns arrayOf(headset)
         assertNotEquals("a Watch headset is not ordinary Watch audio",true,talk().opt("direct"))
         unmockkObject(audio)
-        // Mid-call: private output selected while a direct call runs. The Watch speaker stops and the call ends; no Phone output handoff.
-        sent.clear();media="media-mid";sequence=0L;live.end();idle()
+    }
+
+    @Test fun appearance_directWatchCallKeepsItsOwnOutputWhenPrivateAudioFlips(){
         val peer=connected();phone("output","true");settle()
-        app.applySettings(WatchSettings(phoneLiveEnabled=false,watchLiveEnabled=true,privateAudio=true,revision=103).toJson());live.settingsChanged();settle()
-        assertEquals("the Watch speaker was muted again","speaker:true",order.last{it.startsWith("speaker:")})
-        assertTrue("and the Watch peer was disposed",order.contains("peer-dispose"))
-        assertTrue("an explicit refusal, not a private handoff",ops("refused").isNotEmpty()&&ops("private_ready").isEmpty())
-        assertFalse(live.state.value.active);assertEquals(0,opens.get())
-        assertEquals("nothing went to the provider but the peer's one close request",listOf("session.close"),peer.toProvider.map{JSONObject(it).optString("type")})
+        assertEquals("speaker:false",order.last{it.startsWith("speaker:")})
+        app.applySettings(WatchSettings(phoneLiveEnabled=false,watchLiveEnabled=true,privateAudio=true,revision=101).toJson())
+        live.settingsChanged();live.settingsChanged();settle()
+        assertTrue(app.settings.value.privateAudio);assertTrue(live.state.value.active)
+        assertEquals("speaker:false",order.last{it.startsWith("speaker:")})
+        assertSame(peer,peers.single());assertFalse(order.contains("peer-dispose"))
+        assertTrue(ops("refused").isEmpty());assertTrue(ops("private_ready").isEmpty());assertEquals(0,opens.get())
+        assertTrue(peer.toProvider.none{JSONObject(it).optString("type")=="session.close"})
+        assertEquals(1,ShadowLog.getLogsForTag("HermesVoiceWatchLive").count{it.msg=="direct call kept its Watch output"})
     }
 
     @Test fun W07_aMuteBeforeMediaIsTheNativeCaptureStateAndPhoneMuteEdgesReachTheWatchAudioDeviceModule(){

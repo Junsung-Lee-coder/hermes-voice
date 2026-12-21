@@ -510,7 +510,7 @@ class LaterReplyTruthfulTextTest {
         assertFalse("never from the error, focus-loss or cancellation paths", phone.substringAfter("onError = {").contains("finished()") ||
             phone.substringBefore("onCompleted = {").substringAfter("override suspend fun playConfirmed").contains("finished()"))
         val watch = source("core/src/main/kotlin/com/rumi/hermesvoice/core/watchlink/PhoneWatchRelay.kt")
-        assertTrue(watch.contains("val waiter = acks.expectPlayback(cue.turnId, wireSequence, transport.nodeId, played = finished)"))
+        assertTrue(watch.contains("val waiter = acks.expectPlayback(cue.turnId, wireSequence, transport.nodeId, played = finished, noEffect = cue.noEffect)"))
         assertTrue(watch.contains("if (ack.ok) runCatching { waiter.played?.invoke() }\n        return waiter.wait.ack.complete(ack)"))
         assertTrue(source("core/src/main/kotlin/com/rumi/hermesvoice/core/voice/VoiceTurnOrchestrator.kt")
             .contains("if (last) markPlayed(slot, u, fullCue, returned = false) else chunked.played(index)"))

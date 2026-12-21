@@ -277,7 +277,7 @@ class ProgressiveDiscoveryTest {
         val entries = (1..100).map { DestinationEntry("d$it", "sess_$it", "Destination $it") }
         val allow = DestinationAllowlist.create(entries, "sess_router")
         assertEquals(100, allow.entries.size)
-        val parsed = RoutingContract.parse("""{"action":"route","destination":"d100","ack":"ok"}""", "complete", allow)
+        val parsed = SyntheticRouter.parse("""{"action":"route","destination":"d100","ack":"ok"}""", "complete", allow)
         assertTrue(parsed.toString(), parsed is RoutingParseResult.Accepted)
         assertThrows<IllegalArgumentException> { DestinationAllowlist.create(entries + DestinationEntry("d101", "sess_101", "Destination 101"), "sess_router") }
         assertEquals(100, DestinationAllowlist.MAX_ENTRIES)

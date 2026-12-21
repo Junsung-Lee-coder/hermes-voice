@@ -55,7 +55,7 @@ class SttRecoveryTest {
         override suspend fun submit(storedSessionId: String, text: String, attachments: List<OutgoingAttachment>): SubmittedTurn {
             if (storedSessionId == "router_session") {
                 return Scripted(Channel<RecipientEvent>(Channel.UNLIMITED).apply {
-                    trySend(RecipientEvent.Complete("""{"destination":"work","ack":"Sending to work."}""", "complete"))
+                    trySend(RecipientEvent.Complete(SyntheticRouter.routedReply("""{"destination":"work","ack":"Sending to work."}""", text), "complete"))
                 })
             }
             submits += voiceWords(text)
@@ -120,17 +120,27 @@ class SttRecoveryTest {
         assertEquals(SttPhase.RECOVERED, events.last { it.phase == SttPhase.RECOVERED }.phase)
     }
 
-    @Test fun `the full default budget is at most six attempts within 180 seconds`() = runTest {
+    @Test fun `the full default budget is at most six attempts within 300 seconds`() = runTest {
         arm()
         script = { throw unavailable(SttCode.BUSY) }
         val outcome = orchestrator().run(request("t1")) as VoiceTurnOutcome.NotDelivered
         assertEquals(VoiceTurnStage.TRANSCRIBING, outcome.stage)
         assertTrue(calls.get() in 4..6)
-        assertTrue("budget respected: $currentTime", currentTime <= 180_000L)
+        assertTrue("budget respected: $currentTime", currentTime <= 300_000L)
         assertTrue(outcome.reason, outcome.reason.startsWith("stt_busy"))
         assertTrue(submits.isEmpty())
         assertEquals(0, delivered.get())
         assertTrue(events.any { it.phase == SttPhase.EXHAUSTED })
+    }
+
+    @Test fun `a stalled transcription exhausts the default budget at five minutes`() = runTest {
+        arm()
+        script = { kotlinx.coroutines.awaitCancellation() }
+        val outcome = orchestrator().run(request("t1")) as VoiceTurnOutcome.NotDelivered
+        assertEquals(VoiceTurnStage.TRANSCRIBING, outcome.stage)
+        assertEquals(300_000L, currentTime)
+        assertEquals(1, calls.get())
+        assertTrue(submits.isEmpty())
     }
 
     @Test fun `a legacy 400 without the envelope is not retried`() = runTest {

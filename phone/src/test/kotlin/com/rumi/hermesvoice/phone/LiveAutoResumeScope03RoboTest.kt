@@ -33,7 +33,9 @@ class LiveAutoResumeScope03RoboTest:PhoneRoboBase(){
         app.live.transportFactory={Media().also{media+=it}}
         app.live.routeFactory={object:LiveRoute{override fun open()=true;override fun valid()=true;override fun close(){}}}
         app.live.admission={app.live.admitted(it)}
-        app.settings.saveWatchSettings(WatchSettings(phoneLiveEnabled=true))
+        // These resumes are about the microphone: the owner's late-reply opt-in, under current admission.
+        app.live.backgroundMicAdmitted={true}
+        app.settings.saveWatchSettings(WatchSettings(phoneLiveEnabled=true,lateReplyLiveMic=true))
     }
     @After fun tearDown(){app.live.end();settle();baseTearDown()}
     private fun ready(target:String){assertTrue(app.live.start());assertTrue(await{app.live.state.value.ready&&app.live.state.value.inputActive});app.live.bindSession(target);assertTrue(await{app.live.state.value.boundSessionId==target})}
@@ -65,13 +67,14 @@ class LiveAutoResumeScope03RoboTest:PhoneRoboBase(){
         ready(target);idleLive();PhoneViewModel(app).setLiveMode(com.rumi.hermesvoice.core.VoiceOrigin.PHONE,false)
         arrival(target,"off");settle();assertEquals(2,media.size);assertFalse(app.live.active)
     }
-    @Test fun actualPermissionAndBackgroundAdmissionRefusalsKeepFinalWithoutFallbackOrRetry(){
+    @Test fun aMissingPermissionPlaysWithNoMicrophoneAndABackgroundAdmissionRefusalKeepsFinalWithoutFallbackOrRetry(){
         val target=conversation("alpha");ready(target);idleLive();shadowOf(app).denyPermissions(Manifest.permission.RECORD_AUDIO)
-        arrival(target,"denied");assertTrue(await{app.live.state.value.status.contains("Late answer saved")});assertEquals(1,media.size);assertFalse(app.phoneMic.occupied)
+        arrival(target,"denied");assertTrue(await{media.size==2&&app.live.state.value.ready&&app.live.state.value.listenOnly});assertFalse(app.phoneMic.occupied)
+        assertTrue(await{media.last().packets.any{it.contains("late-denied")}});idleLive()
         shadowOf(app).grantPermissions(Manifest.permission.RECORD_AUDIO);ready(target);idleLive()
         app.live.admission={throw IllegalStateException("synthetic OS background admission refusal")}
-        arrival(target,"background");assertTrue(await{app.live.state.value.status.contains("Late answer saved")});assertEquals(2,media.size);assertFalse(app.phoneMic.occupied)
-        app.finalRecovery.requestReconcile();settle();assertEquals(2,media.size);assertTrue(fake.prompts.isEmpty());assertEquals(0,fake.speakRequests.get())
+        arrival(target,"background");assertTrue(await{app.live.state.value.status.contains("Late answer saved")});assertEquals(3,media.size);assertFalse(app.phoneMic.occupied)
+        app.finalRecovery.requestReconcile();settle();assertEquals(3,media.size);assertTrue(fake.prompts.isEmpty());assertEquals(0,fake.speakRequests.get())
     }
     @Test fun actualNavigationAndLogoutFencesRejectStaleBoundReply(){
         val target=conversation("alpha");val other=conversation("other");ready(target);idleLive()

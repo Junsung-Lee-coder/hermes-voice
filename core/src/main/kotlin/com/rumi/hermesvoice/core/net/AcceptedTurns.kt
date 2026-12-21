@@ -27,9 +27,17 @@ import org.json.JSONObject
  */
 data class TurnAcceptance(val runtimeId: String, val anchorSeq: Long, val epoch: String, val skip: Int,
     /** Local admission provenance, not a server id. Missing/legacy metadata NEVER grants attribution. */
-    val admission: String = "")
+    val admission: String = "", val admissionId: String = "")
 
 enum class AcceptedKind { TEXT, VOICE, LIVE }
+
+/** What the reconciler found for one Live send. [NoAnswer] carries the truthful line; [Settled]: nothing to tell (silent); [Cancelled]: nothing to tell, and the work was cancelled. */
+sealed class LiveTurnOutcome {
+    data class Final(val text: String, val rowId: Long?, val messageUid: String = "") : LiveTurnOutcome()
+    data class NoAnswer(val text: String) : LiveTurnOutcome()
+    object Settled : LiveTurnOutcome()
+    object Cancelled : LiveTurnOutcome()
+}
 
 /** One accepted prompt whose reply this app still owes the user: [id] is the chat send id or the voice turn id. */
 data class AcceptedTurn(val id: String, val kind: AcceptedKind, val storedSessionId: String, val acceptance: TurnAcceptance, val createdMs: Long, val namespace: String? = null, val origin:VoiceOrigin=VoiceOrigin.PHONE, val watchNode:String?=null)
@@ -117,7 +125,7 @@ class AcceptedTurnStore(
             val array = JSONArray(raw)
             (0 until array.length()).mapNotNull { index ->
                 val o = array.optJSONObject(index) ?: return@mapNotNull null
-                val acceptance = TurnAcceptance(o.optString("rt"), o.optLong("an", -1L), o.optString("ep"), o.optInt("sk", -1), o.optString("ap"))
+                val acceptance = TurnAcceptance(o.optString("rt"), o.optLong("an", -1L), o.optString("ep"), o.optInt("sk", -1), o.optString("ap"), o.optString("ai"))
                 if (o.optString("id").isEmpty() || acceptance.runtimeId.isEmpty() || acceptance.anchorSeq < 0 || acceptance.skip < 0) return@mapNotNull null
                 val kind = runCatching { AcceptedKind.valueOf(o.optString("kd")) }.getOrNull() ?: return@mapNotNull null
                 AcceptedTurn(o.getString("id"), kind, o.optString("ss"), acceptance, o.optLong("at"), o.optString("ns").ifBlank { null },runCatching{VoiceOrigin.valueOf(o.optString("origin"))}.getOrDefault(VoiceOrigin.PHONE),o.optString("watch_node").ifBlank{null})
@@ -130,7 +138,7 @@ class AcceptedTurnStore(
     private fun encode(turns: List<AcceptedTurn>): String = JSONArray().also { array ->
         turns.forEach { t ->
             array.put(JSONObject().put("id", t.id).put("kd", t.kind.name).put("ss", t.storedSessionId).put("rt", t.acceptance.runtimeId)
-                .put("an", t.acceptance.anchorSeq).put("ep", t.acceptance.epoch).put("sk", t.acceptance.skip).put("ap", t.acceptance.admission).put("at", t.createdMs).put("ns",t.namespace).put("origin",t.origin.name).put("watch_node",t.watchNode))
+                .put("an", t.acceptance.anchorSeq).put("ep", t.acceptance.epoch).put("sk", t.acceptance.skip).put("ap", t.acceptance.admission).put("ai", t.acceptance.admissionId).put("at", t.createdMs).put("ns",t.namespace).put("origin",t.origin.name).put("watch_node",t.watchNode))
         }
     }.toString()
 
@@ -157,7 +165,13 @@ class AcceptedTurnReconciler(
     /** Hands a reply or notice to the surface and says whether it is taken care of; when null [finalReply] is used and counts as done unless it throws. */
     private val deliver: (suspend (FinalReply) -> Boolean)? = null,
     private val namespace: () -> String? = { null },
+    /** Told what became of each Live send, by its identity, besides the alert path. */
+    private val liveOutcome: ((AcceptedTurn, LiveTurnOutcome) -> Unit)? = null,
 ) {
+    private fun tellLive(turn: AcceptedTurn, outcome: LiveTurnOutcome) {
+        if (turn.kind == AcceptedKind.LIVE) runCatching { liveOutcome?.invoke(turn, outcome) }
+    }
+
     fun reconcile() {
         for (turn in turns.pending()) {
             if (!turns.claimForReconcile(turn.id)) continue
@@ -201,14 +215,17 @@ class AcceptedTurnReconciler(
         }
         val reply = complete
         if (reply != null && (reply.status == null || reply.status == "complete") && SilentControl.isWholeResponse(reply.text)) {
+            tellLive(turn, LiveTurnOutcome.Settled)
             turns.settle(turn.id)
             return
         }
-        if (reply == null || reply.text.isBlank() || !(reply.status == null || reply.status == "complete")) return noticeAndSettle(turn, NOTICE_NO_ANSWER)
+        if (reply == null || reply.text.isBlank() || !(reply.status == null || reply.status == "complete")) return noticeAndSettle(turn, NOTICE_NO_ANSWER, if (reply?.status == "cancelled") LiveTurnOutcome.Cancelled else LiveTurnOutcome.NoAnswer(NOTICE_NO_ANSWER))
+        tellLive(turn, LiveTurnOutcome.Final(reply.text, reply.finalRowId, reply.messageUid))
         if (handOff(turn, "reply", "final", reply.text, null, reply.finalRowId)) turns.settle(turn.id)
     }
 
-    private suspend fun noticeAndSettle(turn: AcceptedTurn, text: String) {
+    private suspend fun noticeAndSettle(turn: AcceptedTurn, text: String, live: LiveTurnOutcome = LiveTurnOutcome.NoAnswer(text)) {
+        tellLive(turn, live)
         if (handOff(turn, "notice", "notice", text, NOTICE_TITLE)) turns.settle(turn.id)
     }
 
@@ -230,7 +247,7 @@ class AcceptedTurnReconciler(
     }
 
     companion object {
-        const val REPLY_TIMEOUT_MS = 15 * 60_000L
+        const val REPLY_TIMEOUT_MS = 30 * 60_000L
         const val NOTICE_TITLE = "Reply not received"
         const val NOTICE_NOT_FOUND = "Your message reached Hermes, but its reply could not be found again after the connection was lost. Open the conversation to check whether it arrived."
         const val NOTICE_NOT_OWNED = "Your message reached Hermes, but its reply could not be checked here: the conversation is archived, no longer used by this app, or open in another Hermes window. Open the conversation to read it."

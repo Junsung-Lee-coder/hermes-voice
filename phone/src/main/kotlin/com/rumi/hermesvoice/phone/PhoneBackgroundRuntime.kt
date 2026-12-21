@@ -33,7 +33,6 @@ import com.rumi.hermesvoice.core.headset.HeadsetText
 import com.rumi.hermesvoice.core.headset.MicPlan
 import com.rumi.hermesvoice.core.voice.EpisodeMicrophone
 import com.rumi.hermesvoice.core.voice.MicrophoneClaim
-import com.rumi.hermesvoice.core.voice.TurnRouting
 import com.rumi.hermesvoice.core.voice.VoiceTurnRequest
 import com.rumi.hermesvoice.core.wake.ClaimVerdict
 import com.rumi.hermesvoice.core.wake.RecognizerGuard
@@ -166,6 +165,7 @@ class PhoneBackgroundRuntime(private val app: PhoneApp) {
 
     private var recorder: PhoneCapture? = null
     private var captureClaimId: String? = null
+    private var captureDestination: PhoneApp.VoiceCapture? = null
 
     /** The headset link a recording is still bringing up, and the loss watch of a running one ("Use headset"). */
     private var preparing: AutoCloseable? = null
@@ -204,8 +204,10 @@ class PhoneBackgroundRuntime(private val app: PhoneApp) {
             captureClaimId = null
             val microphone = captureMicrophone
             captureMicrophone = null
-            background.wake.onRequestCaptureEnded(sent = true)
-            submit(UUID.randomUUID().toString(), wav, null, claimId, microphone)
+            val destination = captureDestination
+            captureDestination = null
+            background.wake.onRequestCaptureEnded(sent = destination?.isCurrent?.invoke() == true)
+            submit(UUID.randomUUID().toString(), wav, null, claimId, microphone, destination)
         }
 
         override fun uploadRecognized(turnId: String, text: String) {
@@ -219,6 +221,7 @@ class PhoneBackgroundRuntime(private val app: PhoneApp) {
         override fun discard(message: String) {
             Log.i(TAG, "phone background capture discarded: $message")
             captureClaimId = null
+            captureDestination = null
             captureMicrophone?.release()
             captureMicrophone = null
             background.wake.onRequestCaptureEnded(sent = false)
@@ -250,6 +253,7 @@ class PhoneBackgroundRuntime(private val app: PhoneApp) {
             held?.release()
             return false
         }
+        captureDestination = app.voiceCapture()
         // The episode's claim (taken when the phrase was heard), or a new one: BEFORE the microphone opens.
         val microphone = held ?: app.audio.claimMicrophone(VoiceOrigin.PHONE)
         captureMicrophone = microphone
@@ -317,21 +321,22 @@ class PhoneBackgroundRuntime(private val app: PhoneApp) {
      * application ([PhoneApp.launchTurn]); the routing preference and the conversation open in the
      * app are frozen now. It never opens or turns on the app.
      */
-    private fun submit(turnId: String, wav: ByteArray, recognized: String?, claimId: String?, microphone: MicrophoneClaim?) {
-        val wiring = runCatching { app.wiring() }.getOrNull() ?: run {
+    private fun submit(turnId: String, wav: ByteArray, recognized: String?, claimId: String?, microphone: MicrophoneClaim?,
+                       destination: PhoneApp.VoiceCapture? = app.voiceCapture()) {
+        if (destination == null || !destination.isCurrent()) {
             microphone?.release()
-            notice.value = "Not sent: set up Hermes in the app"
+            notice.value = "Not sent: the conversation selection or sign-in changed or couldn't be verified. Try again"
             return
         }
-        val routing = TurnRouting.of(app.settings.routingEnabled, app.selectedConversationId)
+        val wiring = destination.wiring
         // The microphone claim goes with the request: later replies keep waiting until it has been answered.
         app.launchTurn(turnId, phoneOrigin = true, microphone) {
             val request = if (recognized != null) {
                 VoiceTurnRequest(turnId, VoiceOrigin.PHONE, ByteArray(0), "text/plain", PhoneSpeakerSink(app), recognizedText = recognized,
-                    wakeTurn = true, wakeClaimId = claimId, routing = routing, microphone = microphone)
+                    wakeTurn = true, wakeClaimId = claimId, routing = destination.routing, microphone = microphone, deliveryCurrent = { destination.isCurrent() })
             } else {
                 VoiceTurnRequest(turnId, VoiceOrigin.PHONE, wav, "audio/wav", PhoneSpeakerSink(app), wakeTurn = true, wakeClaimId = claimId,
-                    routing = routing, microphone = microphone)
+                    routing = destination.routing, microphone = microphone, deliveryCurrent = { destination.isCurrent() })
             }
             val outcome = try {
                 Result.success(wiring.core.orchestrator.run(request))
@@ -551,7 +556,8 @@ class PhoneBackgroundRuntime(private val app: PhoneApp) {
         // speaker closes an open window only (an episode under way owns the microphone and goes on).
         app.appScope.launch {
             combine(app.phoneTurns, app.speakingLater, app.manualCapture.state, app.live.state) { turns, later, capture, live ->
-                if (live.active || turns > 0 || capture.phase in setOf(ManualPhase.PENDING, ManualPhase.ADMITTED, ManualPhase.RECORDING)) BUSY else if (later) SPEAKER else IDLE }
+                // A late reply playing with no Live microphone holds the speaker, not the microphone, as a later reply does.
+                if ((live.active && !live.listenOnly) || turns > 0 || capture.phase in setOf(ManualPhase.PENDING, ManualPhase.ADMITTED, ManualPhase.RECORDING)) BUSY else if (later || live.active) SPEAKER else IDLE }
                 .distinctUntilChanged().collect { state ->
                     handler.post {
                         when (state) {

@@ -14,7 +14,6 @@ import com.rumi.hermesvoice.core.VoiceOrigin
 import com.rumi.hermesvoice.core.background.HoldReason
 import com.rumi.hermesvoice.core.headset.*
 import com.rumi.hermesvoice.core.voice.MicrophoneClaim
-import com.rumi.hermesvoice.core.voice.TurnRouting
 import com.rumi.hermesvoice.core.voice.VoiceTurnRequest
 import com.rumi.hermesvoice.core.watchlink.VoiceOutcomeText
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -41,6 +40,7 @@ class PhoneManualCapture(private val app: PhoneApp) : HeadsetRecordingTarget {
     val busy: Boolean get() = opening || recorder.isRecording
     @Volatile private var generation = 0L
     private var opening = false
+    private var destination: PhoneApp.VoiceCapture? = null
     private var admitted = false
     private var viaHeadset = false
     private var cued = false
@@ -57,8 +57,10 @@ class PhoneManualCapture(private val app: PhoneApp) : HeadsetRecordingTarget {
     /** The Talk control: stops this capture, ends a Phone Live, or starts one of them. Returns why nothing started, if it was refused here. */
     fun toggle(): String? {
         if (busy) { stop(); return null } // Stop this Phone's capture, never reinterpret it as a foreign Watch End.
-        if (app.live.active) {
-            if (app.live.state.value.origin == VoiceOrigin.PHONE) { app.live.end(); return null }
+        // Here, Talk ends this device's call, also a late reply playing with no microphone; the next Talk starts one with it. A Watch's late reply playing with no microphone does not hold this Phone's Talk.
+        val foreignPlayback = app.live.active && app.live.state.value.origin != VoiceOrigin.PHONE && app.live.state.value.listenOnly
+        if (app.live.active && !foreignPlayback) {
+            if (app.live.state.value.origin == VoiceOrigin.PHONE) { app.live.end(kind = "hangup"); return null }
             val why = "Watch Live is active; end it on Watch before starting Phone audio"
             mutable.update { it.copy(voiceStatus = why) }
             return why
@@ -70,11 +72,16 @@ class PhoneManualCapture(private val app: PhoneApp) : HeadsetRecordingTarget {
 
     override fun onHeadsetCommand(command: RecordingCommand): HeadsetOutcome {
         if (!app.headset.enabled || app.headset.output() == null) return HeadsetOutcome.REFUSED
-        if (!busy && app.live.active && app.live.state.value.origin != VoiceOrigin.PHONE) return HeadsetOutcome.REFUSED
+        val playback = app.live.active && app.live.state.value.listenOnly
+        val foreign = app.live.active && app.live.state.value.origin != VoiceOrigin.PHONE
+        if (!busy && foreign && !playback) return HeadsetOutcome.REFUSED
         if (!busy && (app.live.active || app.settings.watchSettings().phoneLiveEnabled)) {
             if (app.live.active) {
+                // START means a call with this Phone's microphone: a late reply playing with no microphone gives way to it.
+                if (playback && app.settings.watchSettings().phoneLiveEnabled && (command == RecordingCommand.START || (foreign && command == RecordingCommand.TOGGLE))) return if (app.live.start()) HeadsetOutcome.STARTED else HeadsetOutcome.REFUSED
+                if (foreign) return if (command == RecordingCommand.STOP) HeadsetOutcome.IGNORED else HeadsetOutcome.REFUSED
                 if (command == RecordingCommand.START) return HeadsetOutcome.IGNORED
-                app.live.end(); return HeadsetOutcome.STOPPED
+                app.live.end(kind = "hangup"); return HeadsetOutcome.STOPPED
             }
             if (command == RecordingCommand.STOP) return HeadsetOutcome.IGNORED
             return if (app.live.start()) HeadsetOutcome.STARTED else HeadsetOutcome.REFUSED
@@ -104,6 +111,7 @@ class PhoneManualCapture(private val app: PhoneApp) : HeadsetRecordingTarget {
         }
         app.connectionCue.cancel()
         cancelCue()
+        destination = app.voiceCapture()
         micLease = owned
         viaHeadset = headset
         opening = true
@@ -217,6 +225,7 @@ class PhoneManualCapture(private val app: PhoneApp) : HeadsetRecordingTarget {
         cancelCue()
         releasePreparation()
         if (recorder.isRecording) recorder.stop()
+        destination = null
         opening = false
         admitted = false
         viaHeadset = false
@@ -251,21 +260,24 @@ class PhoneManualCapture(private val app: PhoneApp) : HeadsetRecordingTarget {
             cue = app.recordingCues.play(CueKind.STOP) { if (token == generation) { cue = null; releaseService() } }
             if (cue == null) releaseService()
         } else releaseService()
+        val captured = destination
+        destination = null
         if (wav == null) { claim?.release(); return }
-        submit(wav, claim)
+        submit(wav, claim, captured)
     }
 
-    private fun submit(wav: ByteArray, claim: MicrophoneClaim?) {
-        val routing = TurnRouting.of(app.settings.routingEnabled, app.selectedConversationId)
-        val wiring = runCatching { app.wiring() }.getOrNull()
-        if (wiring == null || app.tokens.load() == null || (!app.settings.routingEnabled && app.selectedConversationId == null)) {
-            claim?.release(); mutable.update { it.copy(voiceStatus = "Not sent: no signed-in conversation") }; return
+    private fun submit(wav: ByteArray, claim: MicrophoneClaim?, captured: PhoneApp.VoiceCapture?) {
+        if (captured == null || !captured.isCurrent() || app.tokens.load() == null) {
+            claim?.release()
+            mutable.update { it.copy(voiceStatus = "Not sent: the conversation selection or sign-in changed. Try again") }
+            return
         }
         val id = UUID.randomUUID().toString()
         val token = generation
         app.launchTurn(id, phoneOrigin = true, claim) {
             try {
-                val outcome = wiring.core.orchestrator.run(VoiceTurnRequest(id, VoiceOrigin.PHONE, wav, "audio/wav", PhoneSpeakerSink(app), routing = routing, microphone = claim))
+                val outcome = captured.wiring.core.orchestrator.run(VoiceTurnRequest(id, VoiceOrigin.PHONE, wav, "audio/wav",
+                    PhoneSpeakerSink(app), routing = captured.routing, microphone = claim, deliveryCurrent = { captured.isCurrent() }))
                 mutable.update { if (token == generation) it.copy(voiceStatus = VoiceOutcomeText.describe(outcome)) else it }
             } catch (error: kotlinx.coroutines.CancellationException) {
                 throw error

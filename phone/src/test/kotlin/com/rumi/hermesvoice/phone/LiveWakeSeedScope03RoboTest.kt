@@ -34,7 +34,8 @@ class LiveWakeSeedScope03RoboTest:PhoneRoboBase(){
         assertTrue(await{app.live.state.value.ready})
         assertTrue("the recognizer-consumed final request must reach Live",history!!.toString().contains("wake-command-seed-03"))
         receive!!("{\"type\":\"session.delegation.created\",\"offset_ms\":100,\"delegation\":{\"id\":\"wake-delegation\",\"type\":\"delegation\",\"target\":\"client\"}}")
-        assertTrue(await{app.live.state.value.pending?.text=="wake-command-seed-03"})
+        assertTrue(await{app.live.state.value.pending?.delegationId=="wake-delegation"})
+        assertTrue("the wake sentence reaches the routing agent as data",await{fake.liveRouterPrompts.any{it.second.contains("wake-command-seed-03")}})
         assertTrue(fake.prompts.isEmpty());assertNull(fake.lastTranscribedWav);assertEquals(0,fake.speakRequests.get())
     }
 }

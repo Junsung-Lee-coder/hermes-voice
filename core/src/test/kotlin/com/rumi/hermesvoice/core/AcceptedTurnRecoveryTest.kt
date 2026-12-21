@@ -1,5 +1,6 @@
 package com.rumi.hermesvoice.core
 
+import com.rumi.hermesvoice.core.net.AcceptedTurnStore
 import com.rumi.hermesvoice.core.voice.PlaybackSink
 import com.rumi.hermesvoice.core.voice.TurnRouting
 import com.rumi.hermesvoice.core.voice.VoiceTurnOutcome
@@ -66,6 +67,14 @@ class AcceptedTurnRecoveryTest {
 
     private fun held(h: CoreHarness, work: String) = waitFor("the server holding the turn") { h.fake.heldTurns.containsKey(work) }
 
+    private fun heldAndSaved(h: CoreHarness, work: String) {
+        held(h, work)
+        // The server can hold the turn before the client receives the submit reply or commits its acceptance.
+        // Read through a fresh journal, as a restarted process would, before cancelling the original process.
+        val journal = AcceptedTurnStore(h.store)
+        waitFor("the saved acceptance") { journal.pending().any { it.storedSessionId == work } }
+    }
+
     @Test
     fun `a voice reply finished after the connection dropped is spoken once and the prompt is not sent again`() {
         rig.harness().use { h ->
@@ -125,7 +134,7 @@ class AcceptedTurnRecoveryTest {
         val first = rig.harness()
         val work = existing(first, "work")
         chat(first, work)
-        held(first, work)
+        heldAndSaved(first, work)
         process.cancel()
         first.stop()
         first.fake.finishHeldTurn(work)
@@ -144,7 +153,7 @@ class AcceptedTurnRecoveryTest {
         val first = rig.harness()
         val work = existing(first, "work")
         voice(first, "r-voice-0002", work)
-        held(first, work)
+        heldAndSaved(first, work)
         process.cancel()
         first.stop()
         first.fake.finishHeldTurn(work)
@@ -162,7 +171,7 @@ class AcceptedTurnRecoveryTest {
         val first = rig.harness()
         val work = existing(first, "work")
         chat(first, work)
-        held(first, work)
+        heldAndSaved(first, work)
         process.cancel()
         first.stop()
         rig.harness(first).use { second ->
@@ -217,7 +226,7 @@ class AcceptedTurnRecoveryTest {
         val first = rig.harness()
         val work = existing(first, "work")
         chat(first, work)
-        held(first, work)
+        heldAndSaved(first, work)
         process.cancel()
         first.stop()
         first.fake.injectRow(work, "assistant", "Unrelated earlier-looking answer")

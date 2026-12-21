@@ -83,6 +83,29 @@ open class PhoneRoboBase {
     lateinit var app: PhoneApp
     lateinit var fake: FakeHermesDashboard
     var controller: ActivityController<MainActivity>? = null
+    private var testExpectedEndpoint = ""
+    /** Failure-only observation for the preserved whole-cohort endpoint refusal. It changes no
+     * setup, assertions, timeouts or successful execution, and never prints a URL or credentials. */
+    @get:org.junit.Rule val endpointFailureObservation = object : org.junit.rules.TestWatcher() {
+        override fun failed(error: Throwable, description: org.junit.runner.Description) {
+            if (error.stackTrace.none { it.className.contains("HermesDashboardEndpoint") && it.methodName == "parse" }) return
+            runCatching {
+                val actual = app.settings.dashboardUrl
+                fun hostClass(raw: String): String {
+                    val host = java.net.URI(raw).host.orEmpty().removePrefix("[").removeSuffix("]")
+                    return when {
+                        host in setOf("127.0.0.1", "::1", "localhost") -> "LOOPBACK"
+                        host.endsWith(".invalid") -> "SYNTHETIC_INVALID"
+                        host.isBlank() -> "ABSENT"
+                        else -> "OTHER"
+                    }
+                }
+                println("R29_ENDPOINT_FAILURE " + org.json.JSONObject().put("same_as_fixture", actual == testExpectedEndpoint)
+                    .put("actual_host_class", hostClass(actual)).put("fixture_host_class", hostClass(testExpectedEndpoint))
+                    .put("actual_scheme", java.net.URI(actual).scheme).put("fixture_scheme", java.net.URI(testExpectedEndpoint).scheme))
+            }
+        }
+    }
 
     private fun stubWearable() {
         mockkStatic(Wearable::class)
@@ -100,6 +123,22 @@ open class PhoneRoboBase {
         every { Wearable.getChannelClient(any<Context>()) } returns channels
         every { Wearable.getDataClient(any<Context>()) } returns data
         every { Wearable.getDataClient(any<android.app.Activity>()) } returns data
+    }
+
+    /** Synthetic Watch-role observation, then the real public control admission (no direct controller-start bypass). */
+    fun startWatchLive(nodeId: String, recognized: String? = null,
+                       selection: com.rumi.hermesvoice.core.live.WatchLiveSelection? = null,
+                       controlId: String = java.util.UUID.randomUUID().toString()): Boolean {
+        val node = mockk<com.google.android.gms.wearable.Node>(); every { node.id } returns nodeId
+        val info = mockk<CapabilityInfo>(); every { info.nodes } returns setOf(node)
+        val client = mockk<CapabilityClient>(); every { client.getCapability(any(), any()) } returns Tasks.forResult(info)
+        every { Wearable.getCapabilityClient(any<Context>()) } returns client
+        val request = org.json.JSONObject().put("v", 1).put("op", "start").put("id", controlId)
+            .put(com.rumi.hermesvoice.core.live.WatchDirectLive.START, true)
+        if (recognized != null) request.put("recognized", recognized)
+        selection?.writeTo(request)
+        app.liveWatch.receive(nodeId, request.toString().toByteArray())
+        return await { app.live.state.value.ready && app.live.state.value.origin == com.rumi.hermesvoice.core.VoiceOrigin.WATCH && app.liveWatch.canReopen(nodeId) }
     }
 
     fun idle(ms: Long = 50) = shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(ms))
@@ -128,7 +167,8 @@ open class PhoneRoboBase {
         app = RuntimeEnvironment.getApplication() as PhoneApp
         stubWearable()
         fake = FakeHermesDashboard()
-        app.settings.dashboardUrl = fake.baseUrl
+        testExpectedEndpoint = fake.baseUrl
+        app.settings.dashboardUrl = testExpectedEndpoint
         if (authenticated) app.tokens.save(HermesBearerSession(fake.accessToken, fake.refreshToken, null, "basic", "jun"))
     }
 
@@ -149,6 +189,13 @@ open class PhoneRoboBase {
         return owned.storedSessionId
     }
 
+    /** A verified, adoptable catalogue below the routing limit but larger than the Live startup budget. */
+    fun addJ93Catalogue(count: Int = 85) {
+        repeat(count) { i ->
+            fake.addStoredSession("recorder-phone", "catalog-$i " + "한글 \"title\" 😀 ".repeat(8), false) { emptyList() }
+        }
+    }
+
     fun replyTap(session: String) = Intent(app, MainActivity::class.java).setAction("com.rumi.hermesvoice.action.OPEN_REPLY")
         .putExtra("hv_reply_session", session).setData(android.net.Uri.parse("hermesvoice://reply/$session?r=chat-x#reply"))
 
@@ -166,6 +213,17 @@ open class PhoneRoboBase {
         model.open(owned)
         assertTrue("selected", await { model.state.value.selected?.storedSessionId == session })
         assertTrue("its newest page has landed", await { !model.state.value.opening })
+    }
+
+    /** Observes positive acceptance of the exact typed request in application custody, and its screen projection.
+     * The projection may already be the canonical user row while the independent reply remains outstanding. */
+    fun acceptedTypedSend(model: PhoneViewModel, id: Long, text: String): Boolean {
+        val active = app.textSends.activeSend(id) ?: return false
+        if (!active.delivered || active.send.text != text) return false
+        val state = model.state.value
+        if (state.selected?.storedSessionId != active.send.sessionId) return false
+        return state.pendingSends.any { it.send === active.send && it.delivered } ||
+            com.rumi.hermesvoice.core.chat.PendingSends.reconcile(listOf(active), active.send.sessionId, state.history).isEmpty()
     }
 
     fun prompts() = fake.rawPrompts.map { it.second }

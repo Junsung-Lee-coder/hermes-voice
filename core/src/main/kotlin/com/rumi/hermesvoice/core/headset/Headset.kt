@@ -8,6 +8,10 @@ package com.rumi.hermesvoice.core.headset
 data class AudioEndpoint(val id: Int, val type: Int, val address: String = "", val name: String = "") {
     /** The same attachment of the same device: what "still connected" means. The name is only for the user. */
     fun sameDevice(other: AudioEndpoint): Boolean = id == other.id && type == other.type && address == other.address
+
+    /** Live may re-bind a new attachment when the platform still identifies the same physical endpoint. */
+    fun samePhysicalDevice(other: AudioEndpoint): Boolean = sameDevice(other) ||
+        (type == other.type && address.isNotBlank() && address == other.address)
 }
 
 /** `AudioDeviceInfo.TYPE_*` values this feature distinguishes (a Phone test pins them to the platform's constants). */
@@ -66,6 +70,9 @@ interface HeadsetDevices {
 
     fun inputs(): List<AudioEndpoint>
 
+    /** Endpoints published by a wearable peer and excluded only from headset selection. */
+    fun headsetExclusions(endpoints: List<AudioEndpoint>): Set<AudioEndpoint> = emptySet()
+
     /** [onChange] runs on any endpoint added or removed until the returned handle is closed. Registered only around a playback or a capture. */
     fun watch(onChange: () -> Unit): AutoCloseable
 
@@ -99,11 +106,12 @@ class HeadsetPolicy(private val preference: () -> Boolean, private val devices: 
         if (!enabled) return null
         val outputs = devices.outputs().filter(HeadsetClassifier::isPersonalOutput)
         val inputs = devices.inputs().filter(HeadsetClassifier::isPersonalInput)
+        val excluded = headsetExclusions(outputs + inputs)
         for (family in HeadsetFamily.values()) {
-            val output = outputs.filter { HeadsetClassifier.outputFamily(it.type) == family }
+            val output = outputs.filter { it !in excluded && HeadsetClassifier.outputFamily(it.type) == family }
                 .minWithOrNull(compareBy<AudioEndpoint> { if (it.type == EndpointType.BLUETOOTH_A2DP) 0 else 1 }.thenBy { it.id }) ?: continue
             val input = inputs.filter { candidate ->
-                HeadsetClassifier.inputFamily(candidate.type) == family &&
+                candidate !in excluded && HeadsetClassifier.inputFamily(candidate.type) == family &&
                     (family != HeadsetFamily.BLUETOOTH && family != HeadsetFamily.BLE || output.address.isBlank() || candidate.address.isBlank() || output.address == candidate.address)
             }.minByOrNull { it.id }
             return HeadsetUnit(family, output, input)
@@ -112,6 +120,8 @@ class HeadsetPolicy(private val preference: () -> Boolean, private val devices: 
     }
 
     fun output(): AudioEndpoint? = unit()?.output
+
+    fun headsetExclusions(endpoints: List<AudioEndpoint>): Set<AudioEndpoint> = devices.headsetExclusions(endpoints)
 
     /** Whether [binding], the headset output a playback was bound to, is still connected (the same device, not any output). */
     fun connected(binding: AudioEndpoint): Boolean = devices.outputs().any { it.sameDevice(binding) }

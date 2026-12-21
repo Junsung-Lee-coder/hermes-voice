@@ -6,7 +6,20 @@ import com.rumi.hermesvoice.core.net.HermesSpeechGateway
 import com.rumi.hermesvoice.core.net.LaterEnd
 import com.rumi.hermesvoice.core.net.OutgoingAttachment
 import com.rumi.hermesvoice.core.net.SubmittedTurn
+import com.rumi.hermesvoice.core.notify.FinalReply
+import com.rumi.hermesvoice.core.notify.FinalReplySource
 import com.rumi.hermesvoice.core.settings.AppSettings
+import com.rumi.hermesvoice.core.headset.AudioEndpoint
+import com.rumi.hermesvoice.core.headset.EndpointType
+import com.rumi.hermesvoice.core.headset.HeadsetDevices
+import com.rumi.hermesvoice.core.headset.HeadsetPolicy
+import com.rumi.hermesvoice.core.voice.AutomaticReply
+import com.rumi.hermesvoice.core.voice.AutomaticReplyResult
+import com.rumi.hermesvoice.core.voice.PlaybackCue
+import com.rumi.hermesvoice.core.voice.PlaybackRoute
+import com.rumi.hermesvoice.core.voice.PlaybackTarget
+import com.rumi.hermesvoice.core.voice.TurnOutput
+import com.rumi.hermesvoice.core.voice.UnplayedReplyStore
 import com.rumi.hermesvoice.core.voice.DestinationAllowlist
 import com.rumi.hermesvoice.core.voice.DestinationEntry
 import com.rumi.hermesvoice.core.voice.PlaybackSink
@@ -23,12 +36,17 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -42,6 +60,8 @@ class LaterReplyWindowFollowTest {
     private val ended: MutableList<String> = Collections.synchronizedList(mutableListOf())
     private val windows: MutableList<Long> = Collections.synchronizedList(mutableListOf())
     private val released = AtomicInteger()
+    private val spoken = Collections.synchronizedList(mutableListOf<String>())
+    private val arrivals = kotlinx.coroutines.channels.Channel<RecipientEvent.Complete>(1)
     private val providerReads = AtomicInteger()
     private val ends = Collections.synchronizedMap(mutableMapOf<String, CompletableDeferred<LaterEnd>>())
 
@@ -54,7 +74,7 @@ class LaterReplyWindowFollowTest {
 
     private val speech = object : HermesSpeechGateway {
         override suspend fun transcribe(audio: ByteArray, mimeType: String) = "hello"
-        override suspend fun speak(text: String) = SpokenAudio(text.toByteArray(), "audio/mpeg")
+        override suspend fun speak(text: String) = SpokenAudio(text.toByteArray(), "audio/mpeg").also { spoken += text }
     }
 
     private inner class FollowedTurn(private val turnId: String) : SubmittedTurn {
@@ -68,7 +88,10 @@ class LaterReplyWindowFollowTest {
             windows += windowMs
             val end = CompletableDeferred<LaterEnd>().also { ends[turnId] = it }
             return try {
-                end.await()
+                kotlinx.coroutines.selects.select {
+                    end.onAwait { it }
+                    arrivals.onReceive { onLater(it); LaterEnd.WINDOW }
+                }
             } finally {
                 release()
             }
@@ -90,10 +113,13 @@ class LaterReplyWindowFollowTest {
         enabled: () -> Boolean = { true },
         provider: (() -> Long)? = null,
         fixed: Long = VoiceTurnOrchestrator.LATER_WINDOW_MS,
+        output: TurnOutput? = null, headset: HeadsetPolicy? = null, privateSink: PlaybackSink? = null,
+        finalReply: (FinalReply) -> Unit = {}, unplayedStore: UnplayedReplyStore? = null,
     ) = VoiceTurnOrchestrator(speech, conversations,
         config = { VoiceTurnConfig(null, DestinationAllowlist.create(entries, null), ResponsePlaybackSettings()) },
         listener = listener, inputGate = { _, _ -> AudioInputVerdict.USABLE }, laterScope = scope, laterWindowMs = fixed,
-        laterWindowProvider = provider?.let { read -> { providerReads.incrementAndGet(); read() } }, laterEnabled = enabled)
+        laterWindowProvider = provider?.let { read -> { providerReads.incrementAndGet(); read() } }, laterEnabled = enabled, turnOutput = output,
+        headset = headset, privateSink = privateSink, finalReply = finalReply, unplayedStore = unplayedStore)
 
     private fun deliver(orchestrator: VoiceTurnOrchestrator, turnId: String): VoiceTurnOutcome {
         conversations.currentTurnId = turnId
@@ -109,6 +135,198 @@ class LaterReplyWindowFollowTest {
         } catch (_: Exception) {
             throw AssertionError("timed out waiting for $what")
         }
+    }
+
+    @Test fun aLaterReplyGoesToTheLiveCallbackWithoutSynthesis() {
+        val live = CompletableDeferred<AutomaticReply>()
+        val queued = CompletableDeferred<FinalReply>()
+        val liveOwner = java.util.concurrent.atomic.AtomicBoolean(false)
+        val output = object : TurnOutput {
+            override fun accepted(request: VoiceTurnRequest, route: PlaybackRoute) {
+                route.accept(PlaybackTarget(request.origin, request.sink))
+            }
+            override fun canOweLaterReplyToLive(request: VoiceTurnRequest) = liveOwner.get()
+            override suspend fun deliver(reply: AutomaticReply, play: suspend (Boolean, () -> Boolean, () -> Unit) -> Boolean): AutomaticReplyResult =
+                if (reply.later) { live.complete(reply); AutomaticReplyResult.OWED }
+                else if (play(false, { true }, {})) AutomaticReplyResult.PLAYED else AutomaticReplyResult.TEXT
+        }
+        val core = orchestrator(enabled = { false }, output = output,
+            finalReply = { if (it.source == FinalReplySource.LATER) queued.complete(it) })
+        deliver(core, "live-later")
+        liveOwner.set(true)
+        arrivals.trySend(RecipientEvent.Complete("late", "complete", 22, "canonical"))
+        runBlocking {
+            val item = withTimeout(5_000) { live.await() }
+            assertEquals(22L, item.rowId)
+            assertEquals("canonical", item.messageUid)
+            assertEquals("work_session", item.session)
+            assertTrue(withTimeout(5_000) { queued.await() }.quiet)
+            scope.coroutineContext[kotlinx.coroutines.Job]!!.cancelAndJoin()
+        }
+        assertTrue("late" !in spoken)
+        assertTrue(core.unplayedReplies.value.isEmpty())
+        assertTrue(ended.isEmpty())
+    }
+
+    @Test fun aBoundLaterReplyStaysPrivateWhenTheHeadsetIsLostDuringPlayback() {
+        val gear = AudioEndpoint(5, EndpointType.WIRED_HEADPHONES)
+        val connected = java.util.concurrent.atomic.AtomicBoolean(true)
+        val headset = HeadsetPolicy({ true }, object : HeadsetDevices {
+            override fun outputs() = if (connected.get()) listOf(gear) else emptyList()
+            override fun inputs() = emptyList<AudioEndpoint>()
+            override fun watch(onChange: () -> Unit) = AutoCloseable {}
+        })
+        val store = UnplayedReplyStore(InMemoryKeyValueStore())
+        val arrival = CompletableDeferred<FinalReply>()
+        val privateSink = PlaybackSink { _, cue ->
+            assertEquals(gear, cue.headset)
+            if (cue.later) {
+                connected.set(false)
+                throw HermesPlaybackException("Headset lost during playback")
+            }
+        }
+        val output = object : TurnOutput {
+            override fun accepted(request: VoiceTurnRequest, route: PlaybackRoute) {
+                route.accept(PlaybackTarget(request.origin, request.sink))
+            }
+            override suspend fun deliver(reply: AutomaticReply, play: suspend (Boolean, () -> Boolean, () -> Unit) -> Boolean) =
+                if (play(reply.later, { true }, {})) AutomaticReplyResult.PLAYED else AutomaticReplyResult.TEXT
+        }
+        val core = orchestrator(output = output, headset = headset, privateSink = privateSink, unplayedStore = store,
+            finalReply = { if (it.source == FinalReplySource.LATER) arrival.complete(it) })
+        deliver(core, "private-later")
+        arrivals.trySend(RecipientEvent.Complete("private answer", "complete", 22))
+        val reply = runBlocking { withTimeout(5_000) { arrival.await() } }
+        assertTrue(reply.quiet)
+        assertFalse(reply.heard)
+        assertNull(reply.sink)
+        assertTrue(store.get(reply.identity)!!.private)
+        val replay = CompletableDeferred<Boolean>()
+        assertTrue(core.replayAudio(reply.identity) { heard, _ -> replay.complete(heard) })
+        assertFalse(runBlocking { withTimeout(5_000) { replay.await() } })
+        assertEquals(reply.identity, core.unplayedReplies.value.single().identity)
+    }
+
+    @Test fun aLiveOnlyLaterReplyThatFallsBackToTextSettlesSilently() = runBlocking {
+        val attempted = CompletableDeferred<AutomaticReply>()
+        val finals = java.util.concurrent.ConcurrentLinkedQueue<FinalReply>()
+        val output = object : TurnOutput {
+            override fun accepted(request: VoiceTurnRequest, route: PlaybackRoute) {
+                route.accept(PlaybackTarget(request.origin, request.sink))
+            }
+            override fun canOweLaterReplyToLive(request: VoiceTurnRequest) = true
+            override suspend fun deliver(reply: AutomaticReply, play: suspend (Boolean, () -> Boolean, () -> Unit) -> Boolean): AutomaticReplyResult {
+                if (!reply.later) return if (play(false, { true }, {})) AutomaticReplyResult.PLAYED else AutomaticReplyResult.TEXT
+                attempted.complete(reply)
+                return AutomaticReplyResult.TEXT
+            }
+        }
+        val core = orchestrator(enabled = { false }, output = output, finalReply = { finals += it })
+        deliver(core, "live-only-later")
+        val follow = scope.coroutineContext[kotlinx.coroutines.Job]!!.children.single()
+        arrivals.send(RecipientEvent.Complete("late", "complete", 22))
+        assertTrue(withTimeout(5_000) { attempted.await() }.later)
+        withTimeout(5_000) { follow.join() }
+        assertEquals(listOf(FinalReplySource.OWN), finals.map { it.source })
+        assertTrue(core.unplayedReplies.value.isEmpty())
+        assertTrue(ended.isEmpty())
+    }
+
+    @Test fun aRetriedOwnFinalKeepsItsOriginalHeadsetBinding() {
+        val gear = AudioEndpoint(5, EndpointType.WIRED_HEADPHONES)
+        val connected = java.util.concurrent.atomic.AtomicBoolean(true)
+        val headset = HeadsetPolicy({ true }, object : HeadsetDevices {
+            override fun outputs() = if (connected.get()) listOf(gear) else emptyList()
+            override fun inputs() = emptyList<AudioEndpoint>()
+            override fun watch(onChange: () -> Unit) = AutoCloseable {}
+        })
+        val privateStarted = CompletableDeferred<Unit>()
+        val watchClips = java.util.concurrent.ConcurrentLinkedQueue<PlaybackCue>()
+        val final = CompletableDeferred<FinalReply>()
+        lateinit var playbackRoute: PlaybackRoute
+        val output = object : TurnOutput {
+            override fun accepted(request: VoiceTurnRequest, route: PlaybackRoute) {
+                playbackRoute = route
+                route.accept(PlaybackTarget(request.origin, request.sink))
+            }
+            override suspend fun deliver(reply: AutomaticReply, play: suspend (Boolean, () -> Boolean, () -> Unit) -> Boolean): AutomaticReplyResult =
+                kotlinx.coroutines.coroutineScope {
+                    val first = launch { play(false, { true }, {}) }
+                    withTimeout(5_000) { privateStarted.await() }
+                    connected.set(false)
+                    playbackRoute.accept(PlaybackTarget(VoiceOrigin.WATCH, PlaybackSink { _, cue -> watchClips.add(cue) }))
+                    first.cancelAndJoin()
+                    assertFalse(reply.liveOutputAllowed())
+                    try {
+                        if (play(true, { true }, {})) AutomaticReplyResult.PLAYED else AutomaticReplyResult.TEXT
+                    } catch (_: HermesPlaybackException) {
+                        AutomaticReplyResult.TEXT
+                    }
+                }
+        }
+        val core = orchestrator(output = output, headset = headset, privateSink = PlaybackSink { _, cue ->
+            if (cue.role == SpokenRole.FINAL) {
+                assertEquals(gear, cue.headset)
+                privateStarted.complete(Unit)
+                kotlinx.coroutines.awaitCancellation()
+            }
+        }, finalReply = { final.complete(it) })
+        deliver(core, "private-own")
+        val saved = runBlocking { withTimeout(5_000) { final.await() } }
+        assertTrue(saved.quiet)
+        assertFalse(saved.heard)
+        assertTrue(watchClips.isEmpty())
+    }
+
+    @Test fun invalidFollowupRequestsDoNotFillTheLaterReplyQueue() = runBlocking {
+        val core = orchestrator()
+        val target = PlaybackTarget(VoiceOrigin.PHONE, PlaybackSink { _, _ -> })
+        repeat(VoiceTurnOrchestrator.LATER_PENDING_MAX) {
+            val invalid = runCatching { core.speakFollowup(target, "work_session", -1, "invalid") }
+            assertTrue(invalid.exceptionOrNull() is IllegalArgumentException)
+        }
+        assertTrue(core.speakFollowup(target, "work_session", 1, "valid"))
+    }
+
+    @Test fun withoutTheCallbackTheLaterReplyUsesTheCurrentRoute() {
+        val heard = CompletableDeferred<VoiceOrigin>()
+        val core = orchestrator()
+        deliver(core, "legacy-later")
+        core.playbackRoute.accept(PlaybackTarget(VoiceOrigin.WATCH, PlaybackSink { _, cue -> heard.complete(cue.device) }))
+        arrivals.trySend(RecipientEvent.Complete("late", "complete", 22))
+        runBlocking { assertEquals(VoiceOrigin.WATCH, withTimeout(5_000) { heard.await() }) }
+        assertEquals(VoiceOrigin.WATCH, core.playbackRoute.device.value)
+        assertEquals(1, spoken.count { it == "late" })
+    }
+
+    @Test fun followupSpeechHonorsConsentPrivateOutputAndTheBusySpeaker() = runBlocking {
+        var consent = false
+        var outputs = emptyList<AudioEndpoint>()
+        val privateOutput = AudioEndpoint(5, EndpointType.WIRED_HEADPHONES)
+        val headset = HeadsetPolicy({ true }, object : HeadsetDevices {
+            override fun outputs() = outputs
+            override fun inputs() = emptyList<AudioEndpoint>()
+            override fun watch(onChange: () -> Unit) = AutoCloseable {}
+        })
+        val heard = Collections.synchronizedList(mutableListOf<VoiceOrigin>())
+        val sink = PlaybackSink { _, cue ->
+            heard += cue.device
+            assertEquals(SpokenRole.FINAL, cue.role)
+            assertEquals(cue.text != "returned final", cue.later)
+        }
+        val orchestrator = orchestrator(enabled = { consent }, headset = headset, privateSink = sink)
+        val watch = PlaybackTarget(VoiceOrigin.WATCH, sink)
+        assertTrue(!orchestrator.speakFollowup(watch, "work_session", 1, "consent off"))
+        consent = true
+        val claim = orchestrator.ownership.claimMicrophone(VoiceOrigin.WATCH)
+        val speech = async { orchestrator.speakFollowup(watch, "work_session", 2, "wait") }
+        try { delay(200); assertTrue(heard.isEmpty()) } finally { claim.release() }
+        assertTrue(withTimeout(5_000) { speech.await() })
+        consent = false; outputs = listOf(privateOutput)
+        assertTrue(orchestrator.speakFollowup(watch, "work_session", 3, "private"))
+        outputs = emptyList()
+        assertTrue(orchestrator.speakFollowup(watch, "work_session", 4, "returned final", ownReply = true))
+        assertEquals(listOf(VoiceOrigin.WATCH, VoiceOrigin.PHONE, VoiceOrigin.WATCH), heard)
     }
 
     @Test

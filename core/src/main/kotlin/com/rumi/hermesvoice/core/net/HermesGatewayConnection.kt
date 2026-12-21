@@ -35,7 +35,8 @@ interface GatewayRpc {
 }
 
 /** One `{"method":"event","params":{type, session_id, payload, seq}}` frame from the tui_gateway; [seq] is the per-session replay sequence (0: none). */
-data class GatewayEvent(val type: String, val sessionId: String, val payload: JSONObject?, val seq: Long = 0L)
+data class GatewayEvent(val type: String, val sessionId: String, val payload: JSONObject?, val seq: Long = 0L,
+                        val admissionId: String? = null, val replayEpoch: String? = null)
 
 class GatewaySubscription(
     val sessionId: String,
@@ -175,7 +176,8 @@ class HermesGatewayConnection private constructor() : GatewayRpc, Closeable {
         }
         if (frame.optString("method") != "event") return
         val params = frame.optJSONObject("params") ?: return
-        val event = GatewayEvent(params.optString("type"), params.optString("session_id"), params.optJSONObject("payload"), params.optLong("seq", 0L))
+        val event = GatewayEvent(params.optString("type"), params.optString("session_id"), params.optJSONObject("payload"), params.optLong("seq", 0L),
+            params.opt("admission_id") as? String, params.opt("replay_epoch") as? String)
         if (event.type == "gateway.ready") {
             replayEpoch = event.payload?.optString("replay_epoch").orEmpty()
             ready.complete(Unit)
@@ -201,10 +203,10 @@ class HermesGatewayConnection private constructor() : GatewayRpc, Closeable {
     companion object {
         const val PROTOCOL = "hermes-gateway-v1"
         const val TICKET_PROTOCOL_PREFIX = "hermes-gateway-ticket."
-        const val DEFAULT_CALL_TIMEOUT_MS = 30_000L
+        const val DEFAULT_CALL_TIMEOUT_MS = 60_000L
         private const val MAX_REASON_CHARS = 64
 
-        suspend fun open(http: OkHttpClient, url: HttpUrl, ticket: String, readyTimeoutMs: Long = 15_000): HermesGatewayConnection {
+        suspend fun open(http: OkHttpClient, url: HttpUrl, ticket: String, readyTimeoutMs: Long = 30_000): HermesGatewayConnection {
             require(ticket.isNotBlank() && ticket.none { it == ',' || it.isWhitespace() }) { "invalid ws ticket" }
             val connection = HermesGatewayConnection()
             val request = Request.Builder().url(url)
@@ -223,18 +225,29 @@ class HermesGatewayConnection private constructor() : GatewayRpc, Closeable {
     }
 }
 
-/** Reuses one gateway socket; a dead socket is replaced using a freshly minted single-use ticket. */
+/**
+ * Reuses one gateway socket; a dead socket is replaced using a freshly minted single-use ticket. C138 (review137 F2): [onReplaced] is told,
+ * after the lock, each time a new socket is opened in place of one that was lost (not the first one, nor one after [close]): events sent
+ * while there was no socket may be gone with the old one.
+ */
 class HermesGatewayConnector(
     private val dashboard: HermesDashboardClient,
     private val http: OkHttpClient,
+    private val onReplaced: () -> Unit = {},
 ) {
     private val lock = Mutex()
     private var connection: HermesGatewayConnection? = null
 
-    suspend fun connection(): HermesGatewayConnection = lock.withLock {
-        connection?.takeIf { it.isOpen }?.let { return it }
-        val ticket = dashboard.mintWsTicket()
-        HermesGatewayConnection.open(http, dashboard.endpoint.route("api/ws"), ticket).also { connection = it }
+    suspend fun connection(): HermesGatewayConnection {
+        var replaced = false
+        val opened = lock.withLock {
+            connection?.takeIf { it.isOpen }?.let { return@withLock it }
+            replaced = connection != null
+            val ticket = dashboard.mintWsTicket()
+            HermesGatewayConnection.open(http, dashboard.endpoint.route("api/ws"), ticket).also { connection = it }
+        }
+        if (replaced) runCatching { onReplaced() }
+        return opened
     }
 
     fun close() {

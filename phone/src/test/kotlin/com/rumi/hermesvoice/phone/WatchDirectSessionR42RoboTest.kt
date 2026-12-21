@@ -13,6 +13,8 @@ import com.rumi.hermesvoice.core.headset.HeadsetPolicy
 import com.rumi.hermesvoice.core.live.WatchLiveWire
 import com.rumi.hermesvoice.core.live.WatchRelayAudio
 import com.rumi.hermesvoice.core.settings.WatchSettings
+import com.rumi.hermesvoice.phone.live.PHONE_LIVE_DIAGNOSTICS_TAG
+import com.rumi.hermesvoice.phone.live.PHONE_LIVE_TAG
 import io.mockk.*
 import org.json.JSONObject
 import org.junit.*
@@ -21,6 +23,7 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
+import org.robolectric.shadows.ShadowLog
 import org.webrtc.PeerConnectionFactory
 import org.webrtc.audio.JavaAudioDeviceModule
 import java.io.ByteArrayInputStream
@@ -91,7 +94,7 @@ class WatchDirectSessionR42RoboTest : PhoneRoboBase() {
                 hold?.await(10, TimeUnit.SECONDS)
                 if (sessionCode != 200) return okhttp3.mockwebserver.MockResponse().setResponseCode(sessionCode).setHeader("Content-Type", "application/json").setBody("{\"ok\":false,\"detail\":\"provider private words\"}")
                 return okhttp3.mockwebserver.MockResponse().setHeader("Content-Type", "application/json")
-                    .setBody(JSONObject().put("ok", true).put("session", JSONObject().put("id", "fixture")).put("transport", JSONObject().put("type", "webrtc").put("sdp", PROVIDER_ANSWER)).toString())
+                    .setBody(JSONObject().put("ok", true).put("session", JSONObject().put("id", "fixture").put("model", "gpt-live")).put("transport", JSONObject().put("type", "webrtc").put("sdp", PROVIDER_ANSWER)).toString())
             }
         }
     }
@@ -148,9 +151,10 @@ class WatchDirectSessionR42RoboTest : PhoneRoboBase() {
         incoming("microphone", "true")
         assertTrue("the Watch's own capture makes the call genuinely listen", await { app.live.state.value.listening })
         fun greetings() = ops("send").count { JSONObject(it.body).optString("type") == "session.commentary.append" }
-        assertTrue("the ready greeting goes to the Watch's data channel", await { greetings() == 1 })
+        assertTrue(com.rumi.hermesvoice.phone.live.LiveStartupInput.greets(sessions.single().getJSONArray("history")))
+        assertEquals(0, greetings())
         incoming("microphone", "false"); incoming("microphone", "true"); settle()
-        assertEquals("once per call", 1, greetings())
+        assertEquals("no commentary on readiness", 0, greetings())
         assertEquals("never a second session request", 1, sessions.size)
         assertNoPhoneMedia()
     }
@@ -215,14 +219,40 @@ class WatchDirectSessionR42RoboTest : PhoneRoboBase() {
         assertTrue(status(), status().contains("sequence lost")); assertFalse(app.live.state.value.started)
     }
 
-    @Test fun P07_aPhonePrivateOutputConnectedMidCallEndsTheDirectCallWithoutAnyFallback() {
+    @Test fun appearance_P07_phoneHeadsetConnectsWithoutEndingTheDirectWatchCall() {
         running()
         headsetPresent = true; app.liveWatch.privateChanged()
-        assertTrue("the direct call ends", await { !app.live.active })
-        assertTrue(status(), status().contains("private output"))
-        assertTrue("never a private-output handoff of Watch media", ops("private").isEmpty())
-        assertTrue("the Watch media was silenced", ops("silence").isNotEmpty())
+        app.liveWatch.privateChanged(); settle()
+        assertTrue(app.live.active); assertTrue(app.live.state.value.started)
+        assertTrue(ops("private").isEmpty()); assertTrue(ops("silence").isEmpty())
+        assertEquals(1, ops("open").size)
+        assertEquals(1, ShadowLog.getLogsForTag(PHONE_LIVE_TAG).count { it.msg == "direct call kept its Watch output" })
         assertNoPhoneMedia()
+    }
+
+    @Test fun existingEnd_enablingAnAttachedPhoneHeadsetEndsTheDirectWatchCall() {
+        headsetPresent = true; app.settings.useHeadset = false
+        running()
+        PhoneViewModel(app).setUseHeadset(true); app.liveWatch.privateChanged()
+        assertTrue("the direct call ends", await { !app.live.active })
+        assertTrue(status(), status().contains("Phone private output selected during a direct Watch call; Live stopped without Watch speaker or Phone audio fallback. Start a new Talk"))
+        assertTrue("never a private-output handoff of Watch media", ops("private").isEmpty())
+        assertTrue("the Watch media was silenced", await { ops("silence").isNotEmpty() })
+        assertNoPhoneMedia()
+    }
+
+    @Test fun existingEnd_observedOffThenOnWithAHeadsetEndsTheDirectWatchCall() {
+        running()
+        val model = PhoneViewModel(app)
+        model.setUseHeadset(false); app.liveWatch.privateChanged()
+        assertTrue(app.live.active)
+
+        headsetPresent = true
+        model.setUseHeadset(true); app.liveWatch.privateChanged()
+        assertTrue(await { !app.live.active })
+        assertTrue(status(), status().contains("Phone private output selected during a direct Watch call; Live stopped without Watch speaker or Phone audio fallback. Start a new Talk"))
+        assertTrue(ShadowLog.getLogsForTag(PHONE_LIVE_DIAGNOSTICS_TAG).any { it.msg.startsWith("direct_failure=ROUTE_POLICY_CHANGED ") })
+        assertTrue(ops("private").isEmpty()); assertNoPhoneMedia()
     }
 
     @Test fun P08_afterTheEndWithoutTheProvidersReceiptTheCallStaysTruthfullyUnconfirmed() {

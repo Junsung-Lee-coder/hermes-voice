@@ -9,6 +9,7 @@ import com.rumi.hermesvoice.core.net.RuntimeSetupLimits
 import com.rumi.hermesvoice.core.net.StoredSession
 import com.rumi.hermesvoice.core.net.StoredSessionPage
 import com.rumi.hermesvoice.core.sessions.AppSessionRepository
+import com.rumi.hermesvoice.core.sessions.RouterKind
 import com.rumi.hermesvoice.core.sessions.AppSources
 import com.rumi.hermesvoice.core.sessions.HermesSessionsApi
 import com.rumi.hermesvoice.core.sessions.OwnedRole
@@ -166,7 +167,7 @@ class RouterFailedBuildTest {
     private fun builtLive() = Record(firstLive = true).apply { startBuild(); completeBuild(true) }
 
     private fun registry() = OwnedSessionRegistry(InMemoryKeyValueStore()).apply {
-        put(OwnedSession("s-router", OwnedRole.ROUTER, "Hermes Voice router", "", "", archived = false, createdAtMs = 1, contract = RoutingContract.VERSION))
+        put(OwnedSession("s-router", OwnedRole.ROUTER, "Hermes Voice router", "", "", archived = false, createdAtMs = 1, contract = RoutingContract.VERSION, locallyCreated = true, routerKind = RouterKind.GUI))
     }
 
     /** Short, deterministic limits (production: 90 s, 750 ms, 5 s reserve of which 2 s for the readback). */
@@ -302,7 +303,11 @@ class RouterFailedBuildTest {
         assertTrue(b.text.contains("nothing was switched"))
         val ok = builtLive()
         assertEquals(null, repo(ok, RuntimeSetupLimits()).run().error)
-        assertTrue(ok.configTimeouts.toString(), ok.configTimeouts.single() in 85_000L..88_000L)
+        assertEquals(90_000L, ok.configTimeouts.single())
+
+        val injected = builtLive()
+        assertEquals(null, repo(injected, RuntimeSetupLimits(budgetMs = 90_000)).run().error)
+        assertTrue(injected.configTimeouts.toString(), injected.configTimeouts.single() in 85_000L..88_000L)
     }
 
     @Test
@@ -418,7 +423,7 @@ class RouterFailedBuildTest {
                 { RuntimeSetupLimits(switchReadbackMs = 0) })) {
             assertTrue(runCatching { bad() }.exceptionOrNull() is IllegalArgumentException)
         }
-        assertEquals(90_000L, RuntimeSetupLimits().budgetMs)
+        assertEquals(180_000L, RuntimeSetupLimits().budgetMs)
         assertEquals(5_000L, RuntimeSetupLimits().switchReserveMs)
     }
 
@@ -457,12 +462,12 @@ class RouterFailedBuildTest {
     private val create = """{"action":"create","title":"Garden plans","alias":"garden","description":"Plants","ack":"x"}"""
 
     private fun failedRouter(h: CoreHarness, live: Boolean): String {
-        val old = h.fake.addStoredSession(AppSources.ROUTER, "Hermes Voice router", hidden = true) { listOf(FakeHermesDashboard.complete(create)) }
+        val old = h.fake.addStoredSession(AppSources.CANONICAL_ROUTER, "Hermes Voice router", hidden = true) { listOf(FakeHermesDashboard.complete(create)) }
         h.fake.runtimes[old] = FakeHermesDashboard.Runtime("gpt-6.1-sol", "openai-codex", "high")
         h.fake.coldResumesBeforeBuild = { if (it == old) 1 else null }
         h.fake.buildFailures = { if (it == old) 1 else 0 }
         if (live) h.fake.failedLiveBuild(old)
-        h.registry.put(OwnedSession(old, OwnedRole.ROUTER, "Hermes Voice router", "", "", archived = false, createdAtMs = 1, contract = RoutingContract.VERSION))
+        h.registry.put(OwnedSession(old, OwnedRole.ROUTER, "Hermes Voice router", "", "", archived = false, createdAtMs = 1, contract = RoutingContract.VERSION, locallyCreated = true, routerKind = RouterKind.GUI))
         return old
     }
 
@@ -580,8 +585,8 @@ class RouterFailedBuildTest {
             override fun onDiagnostic(turnId: String, stage: String, detail: String) { lines += "$stage $detail" }
         }
         CoreHarness(voiceListener = listener).use { h ->
-            val old = h.fake.addStoredSession(AppSources.ROUTER, "Hermes Voice router", hidden = true) { listOf(FakeHermesDashboard.complete(create)) }
-            h.registry.put(OwnedSession(old, OwnedRole.ROUTER, "Hermes Voice router", "", "", archived = false, createdAtMs = 1, contract = RoutingContract.VERSION))
+            val old = h.fake.addStoredSession(AppSources.CANONICAL_ROUTER, "Hermes Voice router", hidden = true) { listOf(FakeHermesDashboard.complete(create)) }
+            h.registry.put(OwnedSession(old, OwnedRole.ROUTER, "Hermes Voice router", "", "", archived = false, createdAtMs = 1, contract = RoutingContract.VERSION, locallyCreated = true, routerKind = RouterKind.GUI))
             h.fake.modelSwitchBehavior = { "error" }
             h.fake.modelSwitchErrorText = { "Model switch failed: provider catalog at $sentinel unreadable" }
             val (outcome, played) = phoneTurn(h, "fb-e2e-privacy")

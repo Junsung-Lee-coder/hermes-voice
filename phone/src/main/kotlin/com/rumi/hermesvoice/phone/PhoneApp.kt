@@ -4,8 +4,11 @@ import android.app.Application
 import android.content.Context
 import com.rumi.hermesvoice.core.HermesVoiceCore
 import com.rumi.hermesvoice.core.auth.HermesDashboardEndpoint
+import com.rumi.hermesvoice.core.auth.HermesBearerSession
 import com.rumi.hermesvoice.core.net.HermesDashboardClient
 import com.rumi.hermesvoice.core.net.HermesGatewayConnector
+import com.rumi.hermesvoice.core.net.GatewayConversationPort
+import com.rumi.hermesvoice.core.sessions.AppSessionRepository
 import com.rumi.hermesvoice.core.sessions.OwnedSessionRegistry
 import com.rumi.hermesvoice.core.VoiceOrigin
 import com.rumi.hermesvoice.core.audio.AudioInputVerdict
@@ -24,6 +27,7 @@ import com.rumi.hermesvoice.core.background.WakeHolds
 import com.rumi.hermesvoice.core.headset.HeadsetMicRoute
 import com.rumi.hermesvoice.core.headset.HeadsetPolicy
 import com.rumi.hermesvoice.core.settings.AppSettings
+import com.rumi.hermesvoice.core.voice.TurnRouting
 import com.rumi.hermesvoice.core.voice.AssembledRoute
 import com.rumi.hermesvoice.core.voice.AudioOwnership
 import com.rumi.hermesvoice.core.voice.MicrophoneClaim
@@ -36,6 +40,7 @@ import com.rumi.hermesvoice.core.voice.VoiceTurnOrchestrator
 import com.rumi.hermesvoice.core.voice.VoiceTurnStage
 import com.rumi.hermesvoice.core.wake.WakeEpisode
 import com.rumi.hermesvoice.core.wake.WakeEpochItem
+import com.rumi.hermesvoice.phone.live.LiveStartTiming
 import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
@@ -44,22 +49,27 @@ import android.os.SystemClock
 import android.util.Log
 import androidx.core.content.ContextCompat
 import kotlinx.coroutines.CoroutineExceptionHandler
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.selects.select
 import com.rumi.hermesvoice.core.notify.ConversationPresence
 import com.rumi.hermesvoice.core.notify.ReplyAlertLedger
 import com.rumi.hermesvoice.core.notify.ReplyAlerts
@@ -98,6 +108,8 @@ class PhoneApp : Application() {
 
     /** This install's own flags (the relay opt-in, notifications asked), excluded from backup and transfer. */
     val localStore by lazy { SharedPreferencesKeyValueStore(prefs(DeviceLocalFlags.PHONE_PREFERENCES)) }
+    internal val outputHandoff by lazy { PhoneOutputHandoff(this) }
+    internal val proactiveFollow by lazy { ProactiveFollow(this) }
 
     /** This phone's display preferences (text size), kept in [localStore]. */
     val display: PhoneDisplaySettings by lazy { PhoneDisplaySettings(localStore) }
@@ -118,13 +130,16 @@ class PhoneApp : Application() {
         sessionTitlesRequests.get(if (archived) 1 else 0) == request
 
     /** Existing native-auth identity and endpoint/profile, not bearer bytes or an invented account id. */
-    fun sessionListScope(): String? {
-        return runCatching {
-            val auth = tokens.load() ?: return@runCatching null
-            if (auth.provider.isBlank() || auth.userId.isBlank()) return@runCatching null
-            val raw = "${HermesDashboardEndpoint.parse(settings.dashboardUrl)}|${settings.profile}|${auth.provider}|${auth.userId}"
-            MessageDigest.getInstance("SHA-256").digest(raw.toByteArray()).joinToString("") { "%02x".format(it) }
-        }.getOrNull()
+    fun sessionListScope(): String? = runCatching {
+        val auth = tokens.load()
+        LiveStartTiming.after("session_scope_token_loaded")
+        sessionListScope(auth).also { LiveStartTiming.after("session_scope_hashed") }
+    }.getOrNull()
+
+    private fun sessionListScope(auth: HermesBearerSession?): String? {
+        if (auth == null || auth.provider.isBlank() || auth.userId.isBlank()) return null
+        val raw = "${HermesDashboardEndpoint.parse(settings.dashboardUrl)}|${settings.profile}|${auth.provider}|${auth.userId}"
+        return MessageDigest.getInstance("SHA-256").digest(raw.toByteArray()).joinToString("") { "%02x".format(it) }
     }
 
     /** Synchronous private metadata read BEFORE first state publication; never awaits network or a writer. */
@@ -200,14 +215,17 @@ class PhoneApp : Application() {
 
     /** Private recent canonical transcript pages; display-only and excluded with localStore from backup. */
     /** Login-generation fencing is private to body/receive authority; preserve the title/list protocol scope. */
-    fun bodyScope(): String? = sessionListScope()?.let { stable ->
-        MessageDigest.getInstance("SHA-256").digest("$stable|${tokens.displayGeneration()}".toByteArray()).joinToString("") { "%02x".format(it) }
+    fun bodyScope(): String? = sessionListScope()?.let(::bodyScope).also {
+        LiveStartTiming.after("body_scope_hashed")
     }
+
+    private fun bodyScope(stable: String): String =
+        MessageDigest.getInstance("SHA-256").digest("$stable|${tokens.displayGeneration()}".toByteArray()).joinToString("") { "%02x".format(it) }
     /** R33: [bodyScope] for real-time Live audio guards (the pinned ADM callback, the uplink's only pacer, asks it every 10 ms). Exact
-     *  given the Keystore key: bodyScope is a function of the sealed session, its display generation and the dashboard URL and profile
-     *  (and of that session decrypting), so while none of those (in-memory preference reads) changed the last exact value is returned,
-     *  and any change is evaluated exactly. No Keystore decrypt runs per audio frame: a session that stops decrypting under an unchanged
-     *  blob is caught at the next exact [bodyScope] check (a provider event, microphone change or request), not on the next frame. */
+     *  bodyScope is a function of the sealed session, its display generation and the dashboard URL and profile. While those inputs are
+     *  unchanged, return the last scope without taking the token monitor. KeystoreTokenStore checks each changed blob on its first read
+     *  and caches the decrypted session in process memory. If the key is deleted or invalidated under an unchanged blob, a cached
+     *  session remains readable until the cache is dropped or the process ends. */
     internal fun liveBodyScope(): String? {
         val inputs = liveScopeInputs()
         liveScopeMemo?.let { if (it.inputs == inputs) return it.scope }
@@ -218,10 +236,127 @@ class PhoneApp : Application() {
     private class LiveScopeMemo(val inputs: List<String?>, val scope: String?)
     @Volatile private var liveScopeMemo: LiveScopeMemo? = null
     private fun liveScopeInputs(): List<String?> = tokens.sealedState() + listOf(settings.dashboardUrl, settings.profile)
+    /** R99/R102 (Owner94/95): the private durable store of the ordinary chat this phone showed (shown messages, kept typed requests and New
+     *  chat outcomes), in no-backup storage and apart from every Live file. */
+    val messageArchive: MessageArchive by lazy { MessageArchive(java.io.File(noBackupFilesDir, "messages_v1")) }
+    /** R124 (R121 F04): the one serialized writer of [messageArchive] for typed requests and New chat records (never on the caller's thread). */
+    internal val storeWriter by lazy { StoreWriter(appScope) }
+    /** C136 (owner126 N03): attachments the viewer already received, by their full identity, in memory only (see [ViewedAttachmentCache]). */
+    internal val viewedAttachments = ViewedAttachmentCache()
     val recentBodies by lazy {
-        com.rumi.hermesvoice.core.sessions.RecentBodies(localStore, "conversation_bodies_v1", ::bodyScope, appScope) {
+        // Recent pages are fenced by the sign-in generation; the durable store by the stable account (the same account signed in again).
+        com.rumi.hermesvoice.core.sessions.RecentBodies(localStore, "conversation_bodies_v1", ::bodyScope, appScope, messageArchive, ::sessionListScope) {
             cacheNotice.value = "Recent messages not saved. Check device storage; online messages remain available."
+        }.also { bodies ->
+            // R124 (R121 F02): a conversation's own rows now on this phone's disk hand over the local copies of the requests they carry.
+            bodies.onArchived = { session, rows -> if (textSendsLazy.isInitialized()) textSends.archived(session, rows) }
         }
+    }
+
+    /** R124 (R121 F06): bumped by the user's delete; New chat work started under an earlier value keeps nothing of its words after it. */
+    val deleteEpoch = java.util.concurrent.atomic.AtomicLong()
+
+    /** R124 (R121 F03): a store write of this phone's messages the disk refused (after its bounded retries); the screen says it beside Talk. */
+    val storageFailures = MutableSharedFlow<Unit>(extraBufferCapacity = 1, onBufferOverflow = BufferOverflow.DROP_OLDEST)
+
+    /** R124 (R121 F03): said, never hidden: on the existing storage line, and on the screen's failure line ([storageFailures]). Nothing of
+     *  the request is changed by it: it is not made "not sent" and nothing is sent again. */
+    fun storageFailed() {
+        if (cacheNotice.value == null) cacheNotice.value = STORAGE_FAILURE
+        storageFailures.tryEmit(Unit)
+    }
+
+    /**
+     * R99/R102 (Owner94/95) Settings "Delete chat messages": every ordinary chat message this phone stored leaves its disk (recent pages, the
+     * durable message store, kept typed requests and New chat outcomes, of every account). Live transcripts and Live text context, the
+     * server's conversations, sign-in and settings are untouched; nothing is sent, created or started; a request still in flight goes on.
+     * False when the disk refused (nothing is claimed deleted then; a retry deletes).
+     *
+     * R124 (R121 F05/F06): every other ordinary copy of the words goes with them: this phone's own posted chat reply alerts (a Live notice
+     * stays), the words of a reply still waiting to be alerted (its identity stays, so it is never alerted twice), the request words of the
+     * create journal (its records stay, so nothing is created twice) and the alert bodies held in memory. New chat work started before this
+     * keeps nothing of its words after it.
+     *
+     * C136 (audit129 A03): the words kept for an ordinary "Play again" (an unplayed reply, in the current core's memory and in its own
+     * preference file, which holds nothing else) leave too. This is not a sign-out: the wiring, sign-in, Live call, Live transcript and text
+     * context stay as they are, nothing is played or requested again, and a reply that ends without audio later is kept again.
+     */
+    suspend fun deleteChatMessages(): Boolean {
+        deleteEpoch.incrementAndGet()
+        textSends.forgetKept()
+        newChatSends.forgetKept()
+        finalRecovery.forgetAlertBodies()
+        viewedAttachments.clear()
+        cancelOwnReplyAlerts()
+        val ledger = withContext(Dispatchers.IO) { eraseReceivedBodies() }
+        val journals = withContext(Dispatchers.IO) { eraseCreateRequests() }
+        val replays = withContext(Dispatchers.IO) { purgeOrdinaryReplays() }
+        val stores = recentBodies.clearAll()
+        return stores && ledger && journals && replays
+    }
+
+    /** C136 (A03): see [deleteChatMessages]. True when neither memory nor the replay file holds a reply's words any more. */
+    private fun purgeOrdinaryReplays(): Boolean {
+        val memory = runCatching { existingWiring()?.core?.orchestrator?.purgeOrdinaryUnplayed() ?: true }.getOrDefault(false)
+        val file = purgeUnplayedFile()
+        return memory && file
+    }
+
+    /** This phone's own chat reply alerts still in the shade (either reply channel); a Live notice and every other notification stay. */
+    private fun cancelOwnReplyAlerts() {
+        runCatching {
+            val manager = getSystemService(android.app.NotificationManager::class.java) ?: return
+            for (posted in manager.activeNotifications) {
+                if (posted.id != ReplyAlertNotifier.NOTIFICATION_ID || posted.packageName != packageName) continue
+                val channel = posted.notification.channelId
+                if (channel != com.rumi.hermesvoice.core.notify.ReplyAlertContent.CHANNEL_ID && channel != com.rumi.hermesvoice.core.notify.ReplyAlertContent.QUIET_CHANNEL_ID) continue
+                manager.cancel(posted.tag, posted.id)
+            }
+        }.onFailure { Log.w("HermesVoice", "reply alerts not removed: ${it.javaClass.simpleName}") }
+    }
+
+    /** The words of every reply the receive record still holds for an alert leave it; each row (its identity, receipt and read state) stays.
+     *  One step under the record's own monitor, and its published snapshot is dropped so the old words are never committed again. */
+    private fun eraseReceivedBodies(): Boolean = synchronized(received) {
+        val key = com.rumi.hermesvoice.core.sessions.ReceivedConversations.KEY
+        val raw = localStore.getString(key) ?: return@synchronized true
+        val root = runCatching { JSONObject(raw) }.getOrNull() ?: return@synchronized true
+        var changed = false
+        root.optJSONObject("sessions")?.let { sessions ->
+            for (id in sessions.keys()) {
+                val rows = sessions.optJSONObject(id)?.optJSONObject("rows") ?: continue
+                for (k in rows.keys()) {
+                    val row = rows.optJSONObject(k) ?: continue
+                    if (row.optString("text").isNotEmpty()) { row.put("text", ""); changed = true }
+                }
+            }
+        }
+        val ok = !changed || localStore.commitString(key, root.toString())
+        received.invalidate()
+        ok
+    }
+
+    /** The router's request words leave every create journal of this phone (each dashboard and profile); its records stay, in order. */
+    private fun eraseCreateRequests(): Boolean {
+        val names = LinkedHashSet<String>()
+        runCatching { names += REGISTRY_PREFS_PREFIX + digest("${HermesDashboardEndpoint.parse(settings.dashboardUrl)}|${settings.profile}") }
+        runCatching {
+            java.io.File(applicationInfo.dataDir, "shared_prefs").list().orEmpty()
+                .filter { it.startsWith(REGISTRY_PREFS_PREFIX) && it.endsWith(".xml") }.forEach { names += it.removeSuffix(".xml") }
+        }
+        var ok = true
+        for (name in names) {
+            val store = SharedPreferencesKeyValueStore(prefs(name))
+            val raw = store.getString(com.rumi.hermesvoice.core.sessions.TurnCreateJournal.KEY) ?: continue
+            val records = runCatching { JSONArray(raw) }.getOrNull() ?: continue
+            var changed = false
+            for (i in 0 until records.length()) {
+                val record = records.optJSONObject(i) ?: continue
+                if (record.optString("request").isNotEmpty()) { record.put("request", ""); changed = true }
+            }
+            if (changed && !store.commitString(com.rumi.hermesvoice.core.sessions.TurnCreateJournal.KEY, records.toString())) ok = false
+        }
+        return ok
     }
     val cacheNotice = MutableStateFlow<String?>(null)
     val received by lazy { com.rumi.hermesvoice.core.sessions.ReceivedConversations(localStore, ::bodyScope) }
@@ -230,8 +365,12 @@ class PhoneApp : Application() {
 
     /** Immediate in-memory fence, then serialized durable clearing; never waits for disk on the UI thread. */
     fun invalidateSessionTitles() {
+        proactiveFollow.stop()
         purgeLiveText()
-        live.end("Sign-in or connection scope changed")
+        outputHandoff.clear()
+        live.end("Sign-in or connection scope changed", kind = "signout")
+        // C138 (review137 F5): attachment bytes received under the ended sign-in leave memory with it.
+        viewedAttachments.clear()
         finalRecovery.invalidate()
         recentBodies.invalidate()
         val version = synchronized(sessionTitlesHintsLock) {
@@ -284,6 +423,7 @@ class PhoneApp : Application() {
     val manualCapture: PhoneManualCapture by lazy { PhoneManualCapture(this) }
     private val liveLazy = lazy { com.rumi.hermesvoice.phone.live.PhoneLiveVoiceController(this) }
     val live: com.rumi.hermesvoice.phone.live.PhoneLiveVoiceController by liveLazy
+    internal fun existingLive() = if (liveLazy.isInitialized()) live else null
     val liveWatch: com.rumi.hermesvoice.phone.live.PhoneLiveWatchControl by lazy { com.rumi.hermesvoice.phone.live.PhoneLiveWatchControl(this) }
     val headsetMedia: HeadsetMediaControl by lazy {
         HeadsetMediaControl(headset, mediaSessions, { activityVisible }).also { it.attach(manualCapture) }
@@ -300,6 +440,7 @@ class PhoneApp : Application() {
         PrivateAudioHub(settings, headset, appScope,
             publish = { snapshot -> WatchSettingsSync.publish(this, snapshot) },
             onCore = { active ->
+                playbackPrivate.value = active
                 mainScope.launch { liveWatch.privateChanged() }
                 wiring?.core?.orchestrator?.onPrivateOutputChanged(active)
             })
@@ -335,7 +476,93 @@ class PhoneApp : Application() {
             // Exported so `adb shell am broadcast` reaches it; never registered in a release build.
             ContextCompat.registerReceiver(this, qaReceiver, android.content.IntentFilter(QA_ACTION), ContextCompat.RECEIVER_EXPORTED)
         }
+        // Live ON is this process's normal condition: a process Android created asks for its resident, with no microphone type while hidden and no call. A refusal is said.
+        runCatching { if (settings.watchSettings().let { it.phoneLiveEnabled || it.watchLiveEnabled } && bodyScope() != null) live.syncResident() }
+        mainScope.launch { proactiveFollow.start() }
+        publishCurrentLiveAccount()
     }
+
+    /** This Phone's account for Live changed: the resident follows now, and the Watch hears it through a retained item. */
+    internal fun accountChanged() {
+        mainScope.launch(Dispatchers.Main) { outputHandoff.revalidateScope(); live.syncResident(); proactiveFollow.start() }
+        publishCurrentLiveAccount()
+    }
+
+    private val liveAccountWrites = Mutex()
+    private val liveAccountLock = Any()
+    @Volatile private var liveAccountItem: com.rumi.hermesvoice.core.watchlink.LiveAccountItem? = null
+    private var liveAccountAnnouncement: Job? = null
+    private var liveAccountSuperseded = CompletableDeferred<Unit>()
+
+    private fun nextLiveAccount(stable: String?, body: String?): com.rumi.hermesvoice.core.watchlink.LiveAccountItem =
+        synchronized(liveAccountLock) {
+            val seq = maxOf((localStore.getString(LIVE_ACCOUNT_SEQ)?.toLongOrNull() ?: 0L) + 1, System.currentTimeMillis())
+            localStore.putString(LIVE_ACCOUNT_SEQ, seq.toString())
+            val item = com.rumi.hermesvoice.core.watchlink.LiveAccountItem(body != null, seq, stable, body)
+            liveAccountItem = item
+            // A superseded retry (or its outstanding Task await) must not hold
+            // the retained publication lock ahead of the newest account item.
+            liveAccountAnnouncement?.cancel()
+            liveAccountSuperseded.complete(Unit)
+            liveAccountSuperseded = CompletableDeferred()
+            item
+        }
+
+    private suspend fun publishLiveAccount(item: com.rumi.hermesvoice.core.watchlink.LiveAccountItem): Unit =
+        liveAccountWrites.withLock {
+            val superseded = synchronized(liveAccountLock) {
+                liveAccountSuperseded.takeIf { liveAccountItem == item }
+            } ?: return@withLock
+            // This also bounds a proactive sender's authority refresh. Submission
+            // of the new sequence is serialized after the old submission, while
+            // waiting for its Task must never delay a new account's publication.
+            val published = kotlinx.coroutines.withTimeoutOrNull(5_000) {
+                coroutineScope {
+                    val publication = async(start = CoroutineStart.UNDISPATCHED) {
+                        LiveAccountSync.publish(this@PhoneApp, item)
+                    }
+                    try {
+                        select<Boolean> {
+                            publication.onAwait { true }
+                            superseded.onAwait { true }
+                        }
+                    } finally { publication.cancel() }
+                }
+            } == true
+            check(published) { "Live account publication unavailable" }
+        }
+
+    private fun announceLiveAccount(item: com.rumi.hermesvoice.core.watchlink.LiveAccountItem) {
+        synchronized(liveAccountLock) {
+            if (liveAccountItem != item) return
+            liveAccountAnnouncement?.cancel()
+            liveAccountAnnouncement = appScope.launch {
+                while (liveAccountItem == item) {
+                    try { publishLiveAccount(item); break }
+                    catch (cancelled: CancellationException) { throw cancelled }
+                    catch (error: Exception) {
+                        Log.w("HermesVoice", "Live account item not published: ${error.javaClass.simpleName}")
+                        kotlinx.coroutines.delay(2_000)
+                    }
+                }
+            }
+        }
+    }
+
+    private fun publishCurrentLiveAccount() {
+        val item = synchronized(tokens) { nextLiveAccount(sessionListScope(), bodyScope()) }
+        announceLiveAccount(item)
+    }
+
+    internal suspend fun publishProactiveAuthority(scope: String): Boolean {
+        val item = synchronized(tokens) {
+            if (bodyScope() != scope) return false
+            liveAccountItem?.takeIf { it.bodyScope == scope } ?: nextLiveAccount(sessionListScope(), scope)
+        }
+        publishLiveAccount(item)
+        return bodyScope() == scope && liveAccountItem == item
+    }
+    private val LIVE_ACCOUNT_SEQ = "live_account_seq_v1"
 
     /**
      * Debug builds only: `adb shell am broadcast -a com.rumi.hermesvoice.QA_PHONE --es hv_qa_relay stop`
@@ -400,9 +627,9 @@ class PhoneApp : Application() {
     @Volatile var activityVisible = false
         private set
 
-    /** Android 15+ gives audio focus only to the top app or a foreground service of this app (the relay or the wake listening). */
+    /** Android 15+ gives audio focus only to the top app or a foreground service of this app (the relay, Live's, or the wake listening). Live's service publishes [running] only once the platform accepted it. */
     private fun playbackFocusEligible(): Boolean =
-        focusEligible(android.os.Build.VERSION.SDK_INT, activityVisible, PhoneRelayService.foregroundActive, PhoneWakeService.foregroundActive)
+        focusEligible(android.os.Build.VERSION.SDK_INT, activityVisible, PhoneRelayService.foregroundActive || com.rumi.hermesvoice.phone.live.PhoneLiveVoiceService.running != null, PhoneWakeService.foregroundActive)
 
     fun onActivityStarted() {
         activityVisible = true
@@ -414,6 +641,7 @@ class PhoneApp : Application() {
         // The app's own wake flow resumes next: the background listening gives the microphone back first.
         phoneWake.onAppShown()
         headsetMedia.refresh()
+        live.onForeground()
     }
 
     fun onActivityStopped() {
@@ -431,9 +659,31 @@ class PhoneApp : Application() {
      */
     val phoneWake: PhoneBackgroundRuntime by phoneWakeLazy
 
-    /** The conversation open on this Phone's screen (routing off sends this Phone's voice requests there). */
+    private val voiceSelectionRevision = java.util.concurrent.atomic.AtomicLong()
+
+    /** The conversation selected for this Phone's voice requests. */
     @Volatile var selectedConversationId: String? = null
-        set(value) { val changed = field != value; field = value; if (changed && liveLazy.isInitialized()) live.navigationChanged() }
+        set(value) {
+            val changed = field != value
+            if (changed) voiceSelectionRevision.incrementAndGet()
+            field = value
+            if (changed && liveLazy.isInitialized()) live.navigationChanged()
+        }
+
+    internal class VoiceCapture(val wiring: Wiring, val routing: TurnRouting,
+                                val isCurrent: () -> Boolean)
+
+    internal fun voiceCapture(): VoiceCapture? {
+        val owner = runCatching { wiring() }.getOrNull() ?: return null
+        val origin = asyncActionOrigin(owner)
+        val selected = selectedConversationId
+        val revision = voiceSelectionRevision.get()
+        val routing = TurnRouting.of(settings.routingEnabled, selected)
+        return VoiceCapture(owner, routing) {
+            asyncActionCurrent(origin) && (selected == null ||
+                (selectedConversationId == selected && voiceSelectionRevision.get() == revision))
+        }
+    }
 
     /** The user's switch, from the visible app. */
     fun startRelay(): BackgroundStatus =
@@ -455,11 +705,16 @@ class PhoneApp : Application() {
         holds.releaseAll()
     }
 
-    /** Ends following later replies, and every later reply waiting or playing (a Stop, or the option switched off). */
+    /** Stop ends following later replies and the playback they queued. */
     fun stopLaterReplies() {
-        live.end("Stopped answer following; Live continuation revoked")
+        live.stopFollowing()
         diagnostics.log.record(DiagCode.STOP_ALL, DiagOrigin.PHONE)
         wiring?.core?.orchestrator?.stopFollowing()
+    }
+
+    internal fun laterConsentChanged() {
+        outputHandoff.consentChanged()
+        live.follow.consentChanged()
     }
 
     // ── the Phone's wake windows, as later replies must respect them ─────────────────────────
@@ -567,11 +822,15 @@ class PhoneApp : Application() {
      */
     @Synchronized
     fun revokeUnplayedReplies(): Boolean {
+        proactiveFollow.stop()
         purgeLiveText()
-        live.end("Sign-in or connection scope changed")
+        outputHandoff.clear()
+        live.end("Sign-in or connection scope changed", kind = "signout")
+        viewedAttachments.clear()
         asyncConnection.incrementAndGet()
         deliveryGeneration.incrementAndGet()
         val current = wiring
+        discardStartupProfile(current)
         current?.core?.orchestrator?.stopFollowing()
         val orchestratorCleared = current?.core?.orchestrator?.revokeUnplayed() ?: true
         current?.connector?.close()
@@ -659,15 +918,42 @@ class PhoneApp : Application() {
     }
     private val liveTextHistoryLazy = lazy { com.rumi.hermesvoice.phone.live.LiveTextHistory(noBackupFilesDir) }
     internal val liveTextHistory get() = liveTextHistoryLazy.value
+    private val liveTranscriptLazy = lazy {
+        var said: String? = null
+        com.rumi.hermesvoice.core.live.LiveTranscriptArchive(java.io.File(noBackupFilesDir, "live_transcripts_v1"), appScope) { note ->
+            if (note != null) cacheNotice.value = note else if (cacheNotice.value == said) cacheNotice.value = null
+            said = note
+        }.also { archive ->
+            // R124 (R121 F08): a login's Live record lives under its stable account (only while that login is the current one).
+            archive.stableOf = { ns -> sessionListScope()?.takeIf { bodyScope() == ns } }
+        }
+    }
+    /** The Phone's one record of actual Live transcript, shown here and mirrored to the Watch; separate from [liveTextHistory], the bounded replay cache. */
+    internal val liveTranscript get() = liveTranscriptLazy.value
+    /** A sign-out, an access loss or a changed connection: nothing of Live text is shown or written for the ended login from now on. R124
+     *  (R121 F08): the Live transcript record itself stays on this phone for the same account's next sign-in ([LiveTranscriptArchive.close]). */
     private fun purgeLiveText() {
+        liveTranscript.close()
         if (!liveTextHistory.invalidate()) cacheNotice.value = "Live text context could not be removed from device storage; old context is disabled. Check device storage."
     }
-    val tokens: KeystoreTokenStore by lazy { KeystoreTokenStore(this, ::purgeLiveText) }
+    val tokens: KeystoreTokenStore by lazy { KeystoreTokenStore(this, ::authorityChanged) }
+    /** The stored sign-in changed or can no longer be read: Live text is fenced as before, and (C138, review137 F5) the attachment bytes
+     *  received under it leave memory. */
+    private fun authorityChanged() {
+        proactiveFollow.stop()
+        announceLiveAccount(nextLiveAccount(null, null))
+        discardStartupProfile(wiring)
+        purgeLiveText()
+        viewedAttachments.clear()
+    }
 
     val http: OkHttpClient by lazy {
         OkHttpClient.Builder()
-            .connectTimeout(15, TimeUnit.SECONDS)
-            .readTimeout(120, TimeUnit.SECONDS)
+            // R111: one dashboard host. The reads of several open screens, background recovery and slow uploads must not queue behind
+            // OkHttp's default of five calls per host.
+            .dispatcher(okhttp3.Dispatcher().apply { maxRequestsPerHost = 16 })
+            .connectTimeout(30, TimeUnit.SECONDS)
+            .readTimeout(180, TimeUnit.SECONDS)
             .writeTimeout(120, TimeUnit.SECONDS)
             .pingInterval(20, TimeUnit.SECONDS)
             .build()
@@ -682,6 +968,7 @@ class PhoneApp : Application() {
         internal val url: String, internal val profile: String, internal val connection: Long, internal val namespace: String?)
     private val asyncConnection = java.util.concurrent.atomic.AtomicLong()
     private val deliveryGeneration = java.util.concurrent.atomic.AtomicLong()
+    internal fun inputDeliveryGeneration(): Long = deliveryGeneration.get()
 
     internal fun asyncActionOrigin(wiring: Wiring) = AsyncActionOrigin(wiring, sessionListScope(),
         settings.dashboardUrl, settings.profile, asyncConnection.get(), wiring.namespace)
@@ -708,6 +995,39 @@ class PhoneApp : Application() {
     }
 
     @Volatile private var wiring: Wiring? = null
+    private val profileWarmupLock = Mutex()
+    @Volatile private var profileWarmup: Job? = null
+    private val profileRefreshLock = Any()
+    private var profileRefresh: Job? = null
+
+    private fun discardStartupProfile(wiring: Wiring?) {
+        profileWarmup?.cancel()
+        synchronized(profileRefreshLock) {
+            profileRefresh?.cancel()
+            wiring?.dashboard?.forgetLiveStartupProfile()
+        }
+    }
+
+    internal fun cancelStartupProfileRefresh() {
+        synchronized(profileRefreshLock) {
+            LiveStartTiming.after("profile_refresh_lock_acquired")
+            profileRefresh?.cancel()
+        }
+        LiveStartTiming.after("profile_refresh_cancelled")
+    }
+
+    internal fun refreshStartupProfileAfterCall(ended: Wiring) {
+        if (!BuildConfig.LIVE_PROFILE_DEV) return
+        synchronized(profileRefreshLock) {
+            if (wiring !== ended || live.active || profileRefresh?.isActive == true) return
+            profileRefresh = appScope.launch(Dispatchers.IO) {
+                if (wiring !== ended || live.active) return@launch
+                try { ended.dashboard.warmLiveStartupProfile() }
+                catch (cancelled: CancellationException) { throw cancelled }
+                catch (_: Exception) {}
+            }
+        }
+    }
 
     /** Refresh may rotate a token in this construction's epoch. Retired work cannot load,
      * save or clear a replacement login's credentials, even when the user id is unchanged. */
@@ -716,53 +1036,116 @@ class PhoneApp : Application() {
         override fun load(): com.rumi.hermesvoice.core.auth.HermesBearerSession? = synchronized(this@PhoneApp.tokens) {
             if(namespace == null || !current()) null else this@PhoneApp.tokens.load()
         }
+        override fun loadReadOnly(): HermesBearerSession? = synchronized(this@PhoneApp.tokens) {
+            if (namespace == null || deliveryGeneration.get() != generation) null
+            else runCatching {
+                this@PhoneApp.tokens.loadReadOnly()?.takeIf { sessionListScope(it)?.let(::bodyScope) == namespace }
+            }.getOrNull()
+        }
         override fun save(session: com.rumi.hermesvoice.core.auth.HermesBearerSession) = synchronized(this@PhoneApp.tokens) {
             if(!current()) throw com.rumi.hermesvoice.core.HermesAuthRequiredException("Sign-in connection changed")
             this@PhoneApp.tokens.save(session)
         }
         override fun clear() = synchronized(this@PhoneApp.tokens) {
-            if(current()) this@PhoneApp.tokens.clear()
+            if(current()) { this@PhoneApp.tokens.clear(); accountChanged() }
+        }
+    }
+
+    private fun ownedRegistry(key: String) = OwnedSessionRegistry(SharedPreferencesKeyValueStore(prefs(REGISTRY_PREFS_PREFIX + digest(key))))
+
+    /** Cold Live-off proactive collection needs only the existing routing registry,
+     * authorized history and completion receipts. It must not install turn, audio,
+     * resident or ordinary reply-recovery wiring just to poll that source. */
+    internal class ColdProactiveReader(val scope: String, val generation: Long,
+                                       val sessions: AppSessionRepository, private val connector: HermesGatewayConnector) {
+        fun close() = connector.close()
+    }
+
+    internal fun coldProactiveReader(scope: String): ColdProactiveReader? {
+        if (bodyScope() != scope) return null
+        val generation = deliveryGeneration.get()
+        val endpoint = HermesDashboardEndpoint.parse(settings.dashboardUrl)
+        val profile = settings.profile
+        val registry = ownedRegistry("$endpoint|$profile")
+        val dashboard = HermesDashboardClient(endpoint, http, tokensFor(scope, generation), profile)
+        val connector = HermesGatewayConnector(dashboard, http)
+        val sessions = AppSessionRepository(dashboard, GatewayConversationPort(profile.trim().ifEmpty { null }) { connector.connection() }, registry)
+        return ColdProactiveReader(scope, generation, sessions, connector).takeIf {
+            bodyScope() == scope && deliveryGeneration.get() == generation
         }
     }
 
     /** Throws [IllegalArgumentException] when the dashboard URL is missing or not an allowed transport. */
     @Synchronized
     fun wiring(): Wiring {
+        LiveStartTiming.after("wiring_lock_acquired")
         val endpoint = HermesDashboardEndpoint.parse(settings.dashboardUrl)
         val key = "$endpoint|${settings.profile}"
+        LiveStartTiming.after("wiring_settings_read")
         val namespaceForReplies = bodyScope()
+        LiveStartTiming.after("wiring_body_scope_read")
         wiring?.takeIf { it.key == key && it.namespace == namespaceForReplies }?.let { return it }
         // The old core's follows end with its connection (their replies are reported as not played).
+        discardStartupProfile(wiring)
+        LiveStartTiming.after("wiring_old_profile_discarded")
         wiring?.core?.orchestrator?.stopFollowing()
+        LiveStartTiming.after("wiring_old_follow_stopped")
         wiring?.connector?.close()
+        LiveStartTiming.after("wiring_old_connector_closed")
         // Owned session ids are only meaningful on the dashboard/profile that minted them.
-        val registry = OwnedSessionRegistry(SharedPreferencesKeyValueStore(prefs(REGISTRY_PREFS_PREFIX + digest(key))))
+        val registry = ownedRegistry(key)
+        LiveStartTiming.after("wiring_registry_created")
         // Later replies of delivered requests are followed in the application, only with this device's
         // informed opt-in (Settings, off by default, device-local). The CPU is kept awake for each attempt
         // to synthesize and hand one off (bounded), never while it waits. Recordings claim this Phone's
         // microphone in [audio] before opening it, and a later reply is admitted there only when none does.
         val generationForReplies = deliveryGeneration.incrementAndGet()
-        val (core, connector) = HermesVoiceCore.connect(endpoint, http, tokensFor(namespaceForReplies, generationForReplies), registry, settings, DiagVoiceListener(voiceTrace, diagnostics.log),
+        val inputListener = object : com.rumi.hermesvoice.core.voice.VoiceTurnListener by voiceTrace {
+            override fun onSubmitted(route: AssembledRoute) {
+                if (namespaceForReplies != null && deliveryGeneration.get() == generationForReplies && bodyScope() == namespaceForReplies) {
+                    replyInput.voiceAccepted(namespaceForReplies, outputHandoff.acceptedRequestOwner(route.turnId, route.origin))
+                    mainScope.launch { live.inputModeChanged() }
+                }
+                voiceTrace.onSubmitted(route)
+            }
+        }
+        val phoneSink: PhoneSpeakerSink
+        val (core, connector) = HermesVoiceCore.connect(endpoint, http, tokensFor(namespaceForReplies, generationForReplies), registry, settings, DiagVoiceListener(inputListener, diagnostics.log),
             laterScope = appScope, laterWork = ::laterReplyHold,
             wakeListening = { device -> device == VoiceOrigin.PHONE && phoneWakeListening() },
             laterEnabled = { laterConsent.enabled }, ownership = audio,
             laterSpeaker = { device, holding -> if (device == VoiceOrigin.PHONE) phoneSpeakerLater(holding) },
             diag = diagnostics.log, replyAlerts = replyAlerts,
-            headset = headset, phoneSink = PhoneSpeakerSink(this, headsetDevices, focusEligible = ::playbackFocusEligible),
+            headset = headset, phoneSink = PhoneSpeakerSink(this, headsetDevices, focusEligible = ::playbackFocusEligible).also { phoneSink = it },
+            turnOutput = outputHandoff,
             recoveryClock = android.os.SystemClock::elapsedRealtime,
+            wakeClock = android.os.SystemClock::elapsedRealtime,
             unplayedStore = com.rumi.hermesvoice.core.voice.UnplayedReplyStore(FencedKeyValueStore({ SharedPreferencesKeyValueStore(unplayedPrefs()) }, ::unplayedCacheBlocked),
                 key = com.rumi.hermesvoice.core.voice.UnplayedReplyStore.KEY + "_" + digest(key)),
             watchFailures = watchFailureOutbox, replyNamespace = { namespaceForReplies },
             onConversationCreated = { id -> finalRecovery.created(id, namespaceForReplies) },
             onConversationVerified = { id,after -> finalRecovery.verified(id,after,namespaceForReplies) },
-            replyGeneration = generationForReplies)
+            onConversationRekeyed = { old,continuation -> namespaceForReplies?.let { ns -> mainScope.launch { if (bodyScope() == ns) live.conversationRekeyed(ns,old,continuation) } } },
+            replyGeneration = generationForReplies,
+            liveOutcome = { turn, outcome -> mainScope.launch { live.onTurnOutcome(turn, outcome) } },
+            onGatewayReplaced = { gatewayReplaced(namespaceForReplies, generationForReplies) },
+            onReplyOwed = { stored -> replyOwed(namespaceForReplies, generationForReplies, stored) },
+            liveProfileEnabled = BuildConfig.LIVE_PROFILE_DEV,
+            livePostHistoryCounts = if (BuildConfig.DEBUG) { counts ->
+                android.util.Log.i("LivePostHistory", "developer=${counts.developer} user=${counts.user} " +
+                    "assistant=${counts.assistant} adjacent_duplicates=${counts.adjacentDuplicates} " +
+                    "prior_voice_user=${counts.priorVoiceUser} prior_voice_assistant=${counts.priorVoiceAssistant}")
+            } else null)
+        LiveStartTiming.after("wiring_core_connected")
+        outputHandoff.installed(core.orchestrator.playbackRoute, core.watchAcks, phoneSink)
+        LiveStartTiming.after("wiring_output_installed")
         val dashboard = core.speech as HermesDashboardClient
         pendingJob?.cancel()
         pendingJob = appScope.launch { core.orchestrator.pending.collect { pendingTurns.value = it } }
         unplayedJob?.cancel()
         unplayedJob = appScope.launch { core.orchestrator.unplayedReplies.collect { unplayedReplies.value = it } }
-        // A new core has a new (empty) playback route.
         currentRoute.value = core.orchestrator.playbackRoute
+        LiveStartTiming.after("wiring_jobs_and_route_published")
         // Both: every admitted wake request is told to the Phone's own wake flow and to the Watch,
         // so a window that was already listening cannot answer the same phrase again.
         core.onWakeEpisode = { episode ->
@@ -771,7 +1154,35 @@ class PhoneApp : Application() {
             publishWakeEpoch(WakeEpochItem(episode.epoch, episode.claimId))
         }
         publishWakeEpoch(WakeEpochItem(core.wakeAdmission.epoch))
-        return Wiring(key, endpoint, core, dashboard, connector, namespaceForReplies).also { wiring = it }
+        LiveStartTiming.after("wiring_wake_epoch_published")
+        return Wiring(key, endpoint, core, dashboard, connector, namespaceForReplies).also { fresh ->
+            wiring = fresh
+            if (BuildConfig.LIVE_PROFILE_DEV && namespaceForReplies != null) profileWarmup = appScope.launch(Dispatchers.IO) {
+                profileWarmupLock.withLock {
+                    if (wiring !== fresh) return@withLock
+                    try { dashboard.warmLiveStartupProfile() }
+                    catch (cancelled: CancellationException) { throw cancelled }
+                    catch (_: Exception) {}
+                }
+            }
+        }
+    }
+
+    /**
+     * C138 (review137 F2): the current wiring's gateway socket was opened in place of a lost one. The events sent while there was none may be
+     * gone with the old socket, so the replies of this login's accepted requests are read from their conversations' history now, and the
+     * background recovery loop's idle wait ends. An earlier wiring's or login's socket changes nothing. Read-only: nothing is sent again.
+     */
+    private fun gatewayReplaced(ns: String?, generation: Long) {
+        if (ns == null || deliveryGeneration.get() != generation || bodyScope() != ns) return
+        val owed = wiring?.takeIf { it.namespace == ns }?.core?.owedConversations().orEmpty()
+        finalRecovery.wakeNow(ns, owed)
+    }
+
+    /** C138 (F2): an accepted request's reply wait ended without its reply: its conversation is read from history now (read-only). */
+    private fun replyOwed(ns: String?, generation: Long, storedSessionId: String) {
+        if (ns == null || deliveryGeneration.get() != generation || bodyScope() != ns) return
+        finalRecovery.wakeNow(ns, listOf(storedSessionId))
     }
 
     private val laterAttempts = java.util.concurrent.atomic.AtomicInteger()
@@ -813,6 +1224,7 @@ class PhoneApp : Application() {
     }
 
     private val currentRoute = MutableStateFlow<PlaybackRoute?>(null)
+    private val playbackPrivate = MutableStateFlow(false)
 
     /** Counts conversations created by voice turns (Phone or Watch origin), so the UI can reload its list. */
     val conversationsCreated = MutableStateFlow(0)
@@ -832,7 +1244,13 @@ class PhoneApp : Application() {
     }
 
     /** The text requests being sent and answered; they outlive any screen (see [TextSends]). */
-    val textSends: TextSends by lazy { TextSends(appScope) }
+    internal val replyInput by lazy { SessionReplyInput(this) }
+    private val textSendsLazy = lazy { TextSends(appScope, this) }
+    val textSends: TextSends by textSendsLazy
+    /** The New chat's typed requests (routing, then the app's executors), owned here like [textSends]. */
+    val newChatSends: NewChatSends by lazy { NewChatSends(appScope, this) }
+    /** A New chat (no destination yet) is the Phone screen's Chat now: a Phone voice turn accepted meanwhile binds it to its routed conversation. */
+    @Volatile var newChatShown = false
 
     /** The conversation screen that can refresh and confirm what it shows (set by the view model while it lives). */
     @Volatile var conversationDisplay: ConversationDisplay? = null
@@ -885,16 +1303,13 @@ class PhoneApp : Application() {
             return@RoutedNavigation
         }
         routedOpen.tryEmit(storedSessionId)
-    }
+    }.also { navigation -> navigation.bindsNewChat = { origin -> origin == VoiceOrigin.PHONE && newChatShown } }
 
-    /**
-     * Where spoken acks and replies play now: the device of the latest accepted voice request (null
-     * before any). Read from the route itself, which updates it under the same lock that picks the
-     * playing device, so the label cannot disagree with where audio goes.
-     */
+    /** The admitted output route, with the Phone shown while its headset is the private output. */
     @OptIn(ExperimentalCoroutinesApi::class)
     val playbackDevice: StateFlow<VoiceOrigin?> = currentRoute
         .flatMapLatest { route -> route?.device ?: flowOf(null) }
+        .combine(playbackPrivate) { device, headsetOutput -> if (device != null && headsetOutput) VoiceOrigin.PHONE else device }
         .stateIn(appScope, SharingStarted.Eagerly, null)
 
     /** Turn ids, stages and where each utterance was confirmed played; no transcript or audio. */
@@ -939,8 +1354,11 @@ class PhoneApp : Application() {
 
         override fun onLaterReply(turnId: String, played: Boolean, detail: String) {
             log("later reply turn=${turnId.take(12)} played=$played ${if (played) "device" else "reason"}=$detail")
-            laterReplies.value = if (played) "Later reply played on the ${if (detail == "watch") "Watch" else "phone"}"
-                else "A later reply couldn't be played: ${detail.take(100)}"
+            laterReplies.value = when {
+                played -> "Later reply played on the ${if (detail == "watch") "Watch" else "phone"}"
+                detail == "queued for Live" -> "Later reply queued for Live"
+                else -> "A later reply couldn't be played: ${detail.take(100)}"
+            }
         }
 
         /** Which replies became speech, and why not (metadata only: role, length, the tracker's reason). */
@@ -949,8 +1367,12 @@ class PhoneApp : Application() {
                 "spoken=${decision.speakText != null} reason=${decision.reason}")
 
         /** Stage diagnostics: counts, durations, sizes, device kinds and failure classes; never text or ids. */
-        override fun onDiagnostic(turnId: String, stage: String, detail: String) =
-            log("diag turn=${turnId.take(12).ifEmpty { "-" }} stage=$stage $detail")
+        override fun onDiagnostic(turnId: String, stage: String, detail: String) {
+            if (stage == "wake_admission") {
+                // P2W's existing safe Live logcat allowlist retains these metadata-only coordinator lines.
+                Log.i(com.rumi.hermesvoice.phone.live.PHONE_LIVE_TAG, detail)
+            } else log("diag turn=${turnId.take(12).ifEmpty { "-" }} stage=$stage $detail")
+        }
 
         override fun onPlayed(cue: PlaybackCue) = log("played turn=${cue.turnId.take(12)} seq=${cue.sequence} " +
             "role=${cue.role} origin=${cue.origin} device=${cue.device} " +
@@ -971,6 +1393,9 @@ class PhoneApp : Application() {
         private const val QA_ACTION = "com.rumi.hermesvoice.QA_PHONE"
         private const val QA_RELAY = "hv_qa_relay"
         const val REGISTRY_PREFS_PREFIX = "hermes_voice_sessions_"
+
+        /** R124 (R121 F03, direction124): a store write of this phone's messages the disk refused, on the existing storage line. */
+        const val STORAGE_FAILURE = "Couldn't save messages on this phone. Check device storage."
 
         /**
          * One unit of speaking a reply (the handoff and playback of one chunk): the bound of that CPU hold, renewed for

@@ -214,7 +214,19 @@ class PhoneRetryScopeRoboTest : PhoneRoboBase() {
             assertEquals("A's own baseline", newest, pending.baselineRowId)
             latch.countDown()
             assertTrue(await { prompts().size == promptsBefore + 1 })
-            assertTrue(await { userRows(model, "ok") == 3 && model.state.value.pendingSends.isEmpty() })
+            val converged = await { userRows(model, "ok") == 3 && model.state.value.pendingSends.isEmpty() }
+            if (!converged) {
+                val state = model.state.value
+                val serverRows = fake.rows[s.a]?.messages?.let { rows ->
+                    synchronized(rows) { rows.map { Triple(it.optLong("id"), it.optString("role"), it.optString("content") == "ok") } }
+                }
+                assertTrue("A=${s.a} selected=${state.selected?.storedSessionId} opening=${state.opening} " +
+                    "history=${state.history.map { Triple(it.rowId, it.role, it.text == "ok") }} serverRows=$serverRows " +
+                    "pending=${state.pendingSends.map { listOf(it.send.id, it.send.sessionId, it.baselineRowId, it.delivered) }} " +
+                    "active=${app.textSends.activeIds()} inFlight=${state.sendsInFlight} " +
+                    "failed=${state.failedSends.map { it.send.id }} unconfirmed=${state.unconfirmedSends} " +
+                    "status=${state.status} failure=${state.failure} prompts=${fake.rawPrompts.toList()}", converged)
+            }
             settle()
             assertEquals(promptsBefore + 1, prompts().size)
         } finally {
@@ -222,6 +234,44 @@ class PhoneRetryScopeRoboTest : PhoneRoboBase() {
             latch.countDown()
             fake.messagesHook = previousMessagesHook
         }
+    }
+
+    @Test fun R10_aCanonicalUserRowReplacesTheAcceptedBubbleWhileTheAppStillOwnsTheReply() {
+        val a = conversation("alpha")
+        val model = showing(a)
+        assertTrue(await { !model.state.value.opening })
+        fake.turnBehavior = { "hold" }
+        fake.scripts[a] = { listOf(com.rumi.hermesvoice.core.FakeHermesDashboard.complete("held reply")) }
+        model.setDraft("held request")
+        model.send()
+        val admitted = model.state.value.pendingSends.single()
+        val id = admitted.send.id
+        assertTrue("the exact send was accepted and its reply is held", await {
+            fake.heldTurns.containsKey(a) && acceptedTypedSend(model, id, "held request")
+        })
+        // Only the automatic acceptance refresh can reconcile this row. There is
+        // no explicit reopen or final event to retire the application's request.
+        assertTrue("the canonical row replaces the bubble before the reply", await {
+            userRows(model, "held request") == 1 && model.state.value.pendingSends.isEmpty()
+        })
+        assertSame(admitted.send, app.textSends.activeSend(id)?.send)
+        assertTrue(app.textSends.activeSend(id)?.delivered == true)
+        assertEquals(1, model.state.value.sendsInFlight)
+        assertTrue(model.state.value.history.none { it.role == "assistant" && it.text == "held reply" })
+        assertTrue("positive typed ownership remains durable", await {
+            app.replyInput.durableAcceptance()?.let {
+                it.scope == app.bodyScope() && it.owner.device == com.rumi.hermesvoice.core.VoiceOrigin.PHONE
+            } == true && app.replyInput.state().let { it.text && !it.pending }
+        })
+        fake.finishHeldTurn(a)
+        assertTrue("the same app-owned request receives its final reply", await {
+            app.textSends.activeSend(id) == null && model.state.value.sendsInFlight == 0 &&
+                model.state.value.history.any { it.role == "assistant" && it.text == "held reply" }
+        })
+        assertEquals(listOf(a to "held request"), fake.rawPrompts.toList())
+        assertEquals(1, userRows(model, "held request"))
+        assertTrue(model.state.value.pendingSends.isEmpty())
+        assertTrue(model.state.value.failedSends.isEmpty())
     }
 
     @Test fun R06_aSecondTapOnTheSameRetryIsRefused_oneAdmissionOneDispatch() {

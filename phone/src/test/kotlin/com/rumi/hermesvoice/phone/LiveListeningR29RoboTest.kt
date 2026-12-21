@@ -155,16 +155,18 @@ class LiveListeningR29RoboTest : PhoneNavRoboBase() {
         assertEquals("exactly once", 1, fake.prompts.size)
     }
 
-    @Test fun R29_04_aCatalogueFailureAfterTheProviderStartedEndsTheCallOnceWithItsCatalogueObservation() {
+    @Test fun R29_04_aCatalogueFailureAfterTheProviderStartedKeepsMediaButNoAuthorityAndOneObservation() {
         titled("Alpha", "alpha"); phoneLive(); holdCatalogue()
         showing(); fake.failListFromOffset = 0; tapTalk()
         assertTrue(await(20_000) { held.count == 0L }); assertTrue(listening())
         release.countDown()
-        assertTrue("the call ends", await(20_000) { !app.live.active && app.live.state.value.endReason == "failure" })
-        rule.onNodeWithTag("action_failure").assertTextContains("Live conversation catalog could not be verified", substring = true)
-        assertTrue("its audio stopped at once", media.single().silenced)
+        assertTrue("the bounded preparation becomes unavailable", await(20_000) { app.live.state.value.catalogueUnavailable })
+        assertTrue("already started media continues", app.live.active)
+        assertFalse("no catalogue authority", app.live.state.value.ready); assertTrue(app.live.state.value.choices.isEmpty())
+        assertTrue(app.live.state.value.status.contains("catalog", ignoreCase = true))
+        assertFalse("catalogue failure is not terminal silence", media.single().silenced)
         val setup = live("live_setup_failed"); assertEquals(1, setup.size); assertEquals("live_catalog", setup.single().stage?.wire)
-        settle(); idle(61_000); settle()
+        settle(); idle(241_000); settle()
         assertEquals("nothing more is observed or retried", 1, live("live_setup_failed").size); assertEquals(1, media.size)
         assertTrue(fake.prompts.isEmpty())
     }
@@ -226,7 +228,7 @@ class LiveListeningR29RoboTest : PhoneNavRoboBase() {
         assertTrue(await(20_000) { held.count == 0L }); assertTrue(listening())
         val m = media.single(); m.say("alpha 에 회의록 정리 부탁해"); m.delegate("d1")
         assertTrue("the choice waits for the call's own catalogue", await(20_000) { app.live.state.value.pending != null })
-        tapTalk(); assertFalse(app.live.active); settle()
+        app.live.end(); assertFalse(app.live.active); settle() // an end that takes the authority back: a hang-up keeps the request (LiveReturnR48RoboTest)
         release.countDown(); settle(); idle(2_000); settle()
         val created = synchronized(fake.restLog) { fake.restLog.toList() }.count { it.contains("order=created") }
         assertEquals("only the ended call's own list read; nothing reads the whole list again for it", 1, created)

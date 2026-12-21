@@ -5,7 +5,7 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
-/** Source-text contracts that the Play again path is wired end to end (they prove the wiring is written, not that Android runs it). */
+/** Source-text contracts for reply playback, the Watch replay protocol, and where replay controls appear. */
 class ReplayWiringContractTest {
     private val root: File = generateSequence(File(System.getProperty("user.dir")).absoluteFile) { it.parentFile }
         .first { File(it, "settings.gradle.kts").isFile }
@@ -18,18 +18,24 @@ class ReplayWiringContractTest {
     fun `the Phone grants playback focus eligibility only to the visible app or its foreground services on Android 15`() {
         val app = source("$phone/PhoneApp.kt")
         assertTrue(app.contains("focusEligible = ::playbackFocusEligible"))
-        assertTrue(app.contains("focusEligible(android.os.Build.VERSION.SDK_INT, activityVisible, PhoneRelayService.foregroundActive, PhoneWakeService.foregroundActive)"))
+        // Live's service counts too: it publishes running only after the platform accepted it (LiveSameSessionR54RoboTest's G02 exercises that).
+        assertTrue(app.contains("focusEligible(android.os.Build.VERSION.SDK_INT, activityVisible, PhoneRelayService.foregroundActive || com.rumi.hermesvoice.phone.live.PhoneLiveVoiceService.running != null, PhoneWakeService.foregroundActive)"))
         assertFalse("object existence is not foreground admission", app.contains("PhoneRelayService.running != null"))
         assertTrue(source("$phone/PhoneAudio.kt").contains("if (focusEligible()) continuation.resumeWithException(HermesPlaybackTransientException"))
     }
 
     @Test
-    fun `a Watch replay request reaches the relay on the Phone and the Watch sends it from a visible control`() {
+    fun `the Phone still routes Watch replay requests but the Watch draws no Play again control`() {
         assertTrue(source("$phone/PhoneWatchBridge.kt").contains("WatchLinkPaths.REPLAY ->"))
         assertTrue(source("$phone/PhoneWatchBridge.kt").contains("watchIntake.replayReply("))
         assertTrue(source("$watch/WatchApp.kt").contains("WatchLinkPaths.REPLAY"))
-        assertTrue(source("$watch/WatchActivity.kt").contains("onReplay = app::replayReply"))
-        assertTrue(source("$watch/ReaderUi.kt").contains("testTag(\"play_again\")"))
+        val activity = source("$watch/WatchActivity.kt")
+        assertFalse(activity.contains("onReplay"))
+        assertFalse(activity.contains("replayReply"))
+        val reader = source("$watch/ReaderUi.kt")
+        assertFalse(reader.contains("play_again"))
+        assertFalse(reader.contains("PlayAgainChip"))
+        assertFalse(reader.contains("\"Play again\""))
     }
 
     @Test

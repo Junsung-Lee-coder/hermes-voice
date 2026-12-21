@@ -9,6 +9,7 @@ import com.rumi.hermesvoice.core.net.RuntimeSetupLimits
 import com.rumi.hermesvoice.core.net.StoredSession
 import com.rumi.hermesvoice.core.net.StoredSessionPage
 import com.rumi.hermesvoice.core.sessions.AppSessionRepository
+import com.rumi.hermesvoice.core.sessions.RouterKind
 import com.rumi.hermesvoice.core.sessions.AppSources
 import com.rumi.hermesvoice.core.sessions.HermesSessionsApi
 import com.rumi.hermesvoice.core.sessions.OwnedRole
@@ -132,7 +133,7 @@ class RouterColdStartTest {
 
     private fun registryWithRouter(spec: String = ""): OwnedSessionRegistry = OwnedSessionRegistry(InMemoryKeyValueStore()).apply {
         put(OwnedSession("s-router", OwnedRole.ROUTER, "Hermes Voice router", "", "", archived = false, createdAtMs = 1,
-            contract = RoutingContract.VERSION, modelSpec = spec))
+            contract = RoutingContract.VERSION, locallyCreated = true, routerKind = RouterKind.GUI, modelSpec = spec))
     }
 
     private fun repo(gateway: GatewayRpc, registry: OwnedSessionRegistry, lines: MutableList<String>, budgetMs: Long = 10_000,
@@ -282,11 +283,11 @@ class RouterColdStartTest {
 
     private fun coldRouterHarness(stored: FakeHermesDashboard.Runtime, resumesBeforeBuild: Int, budgetMs: Long = 10_000): Pair<CoreHarness, String> {
         val h = CoreHarness(runtimeSetupBudgetMs = budgetMs)
-        val old = h.fake.addStoredSession(AppSources.ROUTER, "Hermes Voice router", hidden = true) { listOf(FakeHermesDashboard.complete(create)) }
+        val old = h.fake.addStoredSession(AppSources.CANONICAL_ROUTER, "Hermes Voice router", hidden = true) { listOf(FakeHermesDashboard.complete(create)) }
         h.fake.runtimes[old] = stored
         h.fake.coldResumesBeforeBuild = { if (it == old) resumesBeforeBuild else null }
         h.registry.put(OwnedSession(old, OwnedRole.ROUTER, "Hermes Voice router", "", "", archived = false, createdAtMs = 1,
-            contract = RoutingContract.VERSION))
+            contract = RoutingContract.VERSION, locallyCreated = true, routerKind = RouterKind.GUI))
         return h to old
     }
 
@@ -353,7 +354,7 @@ class RouterColdStartTest {
     @Test
     fun `a lost create answer and a lost config answer both end promptly as intended (graceful close frame)`() {
         CoreHarness().use { h ->
-            h.fake.createBehavior = { p -> if (p.optString("source") == AppSources.CONVERSATION) "drop_after_create" else "ok" }
+            h.fake.createBehavior = { p -> if (!p.getBoolean("hidden")) "drop_after_create" else "ok" }
             h.fake.sourceScripts[AppSources.ROUTER] = { listOf(FakeHermesDashboard.complete(create)) }
             val started = System.nanoTime()
             val (outcome, _) = phoneTurn(h, "drop-create-1")
@@ -361,9 +362,9 @@ class RouterColdStartTest {
             assertTrue("$outcome", outcome is VoiceTurnOutcome.NotDelivered && outcome.reason.contains("create_ambiguous"))
         }
         CoreHarness().use { h ->
-            val old = h.fake.addStoredSession(AppSources.ROUTER, "Hermes Voice router", hidden = true) { listOf(FakeHermesDashboard.complete(create)) }
+            val old = h.fake.addStoredSession(AppSources.CANONICAL_ROUTER, "Hermes Voice router", hidden = true) { listOf(FakeHermesDashboard.complete(create)) }
             h.registry.put(OwnedSession(old, OwnedRole.ROUTER, "Hermes Voice router", "", "", archived = false, createdAtMs = 1,
-                contract = RoutingContract.VERSION))
+                contract = RoutingContract.VERSION, locallyCreated = true, routerKind = RouterKind.GUI))
             h.fake.modelSwitchBehavior = { "drop" }
             val started = System.nanoTime()
             val error = runCatching { runBlocking { h.core.sessions.ensureRoutingSession() } }.exceptionOrNull()

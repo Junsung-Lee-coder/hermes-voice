@@ -74,7 +74,7 @@ class WaitWhilePendingTest {
             if (storedSessionId == "router_session") {
                 val alias = if (text.contains("ZETA")) "home" else "work"
                 return Scripted(Channel<RecipientEvent>(Channel.UNLIMITED).apply {
-                    trySend(RecipientEvent.Complete("""{"destination":"$alias","ack":"Sending to $alias."}""", "complete"))
+                    trySend(RecipientEvent.Complete(SyntheticRouter.routedReply("""{"destination":"$alias","ack":"Sending to $alias."}""", text), "complete"))
                 })
             }
             val original = voiceWords(text)

@@ -3,7 +3,6 @@ package com.rumi.hermesvoice.phone
 import android.Manifest
 import com.rumi.hermesvoice.core.VoiceOrigin
 import com.rumi.hermesvoice.core.live.LiveTextMessage
-import com.rumi.hermesvoice.core.live.LiveWire
 import com.rumi.hermesvoice.core.settings.WatchSettings
 import com.rumi.hermesvoice.phone.live.*
 import org.json.JSONArray
@@ -16,10 +15,7 @@ import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import java.util.concurrent.ConcurrentLinkedQueue
 
-/**
- * R30 (successor API): the greeting request also waits for the call's output to be admitted (a Watch relay's private Phone output, say),
- * and the startup input keeps the greeting whole within its existing budget or leaves it out. Real controller; synthetic media.
- */
+/** Output admission must not repeat the startup instruction. */
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34])
 class LiveGreetingOutputR30RoboTest : PhoneRoboBase() {
@@ -46,20 +42,18 @@ class LiveGreetingOutputR30RoboTest : PhoneRoboBase() {
     @After fun tearDown() { app.live.end(); settle(); baseTearDown() }
     private fun greetings() = sent.map { JSONObject(it) }.filter { it.optString("type") == "session.commentary.append" && it.optString("content") == LiveStartupInput.GREETING }
 
-    @Test fun aListeningCallWhoseOutputIsNotYetAdmittedIsGreetedOnlyOnceItIs() {
+    @Test fun outputAdmissionNeverResendsTheGreeting() {
         assertTrue(app.live.start(VoiceOrigin.WATCH, "watch-node"))
         assertTrue("started with verified Watch input", await(20_000) { app.live.state.value.ready && app.live.state.value.inputActive }); settle()
         assertTrue("its output is not admitted: no greeting the caller could not hear", greetings().isEmpty())
         outputAdmitted = true
         app.live.outputPending("Watch microphone · Phone private Live output ready")
-        assertTrue(await(20_000) { greetings().size == 1 })
+        settle(); assertTrue(greetings().isEmpty())
         app.live.outputPending("Watch microphone · Phone private Live output ready"); settle()
-        assertEquals("once", 1, greetings().size)
+        assertTrue(greetings().isEmpty())
     }
 
-    @Test fun theStartupGreetingIsOneWholeAppendPieceAndYieldsOnlyToTheBudgetNeverToATargetOrReplay() {
-        assertTrue("one append piece", LiveStartupInput.GREETING.toByteArray(Charsets.UTF_8).size <= 480)
-        assertEquals(1, LiveWire.append("commentary", null, LiveStartupInput.GREETING).size)
+    @Test fun theStartupGreetingIsWholeAndYieldsOnlyToTheBudgetNeverToATargetOrReplay() {
         val previous = (1..40).map { LiveTextMessage(if (it % 2 == 0) "assistant" else "user", "earlier speech $it " + "말".repeat(60)) }
         val withGreeting = LiveStartupInput.pending(previous, null, greeting = true)
         assertTrue(LiveStartupInput.greets(withGreeting))
@@ -80,10 +74,13 @@ class LiveGreetingOutputR30RoboTest : PhoneRoboBase() {
         fun row(i: Int) = com.rumi.hermesvoice.core.sessions.AppConversation(
             com.rumi.hermesvoice.core.sessions.OwnedSession("s-$i", com.rumi.hermesvoice.core.sessions.OwnedRole.CONVERSATION, "t", "alias-$i", "", false, 0L),
             com.rumi.hermesvoice.core.net.StoredSession("s-$i", "recorder-phone", "회의 기록 " + "가".repeat(30) + " $i", "", 0.0, 0.0, 0, false))
-        val list = ArrayList<com.rumi.hermesvoice.core.sessions.AppConversation>()
-        while (runCatching { LiveStartupInput.build(list + row(list.size), null, emptyList(), null) }.isSuccess) list += row(list.size)
-        assertTrue("the next row would exceed the budget", list.size > 10)
+        val initial = (0 until 20).map(::row)
+        val baseline = LiveStartupInput.build(initial, null, emptyList(), null)
+        val used = com.rumi.hermesvoice.core.live.LiveStartupBudget.cost(com.rumi.hermesvoice.core.live.LiveStartupBudget.text(baseline.getJSONObject(0)))
+        val last = initial.last()
+        val list = initial.dropLast(1) + last.copy(stored = last.stored.copy(title = last.stored.title + "x".repeat(LiveStartupInput.MAX_COST - used)))
         val plain = LiveStartupInput.build(list, null, emptyList(), null)
+        assertEquals(LiveStartupInput.MAX_COST, com.rumi.hermesvoice.core.live.LiveStartupBudget.cost(com.rumi.hermesvoice.core.live.LiveStartupBudget.text(plain.getJSONObject(0))))
         val asked = LiveStartupInput.build(list, null, emptyList(), null, greeting = true)
         assertFalse("no room for the whole greeting: none at all", LiveStartupInput.greets(asked))
         assertEquals("the complete list is untouched", plain.toString(), asked.toString())

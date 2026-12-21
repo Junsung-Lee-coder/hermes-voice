@@ -1,7 +1,9 @@
 package com.rumi.hermesvoice.watch
 
 import android.Manifest
+import android.app.NotificationManager
 import android.content.Context
+import android.content.Intent
 import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
@@ -35,6 +37,8 @@ class WatchLiveWakeLifecycle606RoboTest {
     private lateinit var app:WatchApp
     private lateinit var coordinator:WakeAdmission
     private var service:org.robolectric.android.controller.ServiceController<WatchVoiceService>?=null
+    private var liveService:org.robolectric.android.controller.ServiceController<WatchLiveVoiceService>?=null
+    private lateinit var platformAdmission:(Long)->Unit
     private val sent=ConcurrentLinkedQueue<Pair<String,ByteArray>>()
     private val peers=ArrayList<Peer>()
     private var id="";private var media="";private var seq=0L
@@ -73,28 +77,29 @@ class WatchLiveWakeLifecycle606RoboTest {
         every{Wearable.getDataClient(any<Context>())}returns mockk<DataClient>(relaxed=true)
         every{Wearable.getChannelClient(any<Context>())}returns mockk<ChannelClient>(relaxed=true)
         coordinator=WakeAdmission(SystemClock::elapsedRealtime,{app.settings.value})
-        app.applySettings(WatchSettings(wakeLocation=WakeLocation.BOTH,wakePatterns="루미",watchLiveEnabled=true,
+        app.applySettings(WatchSettings(wakeLocation=WakeLocation.BOTH,watchLiveEnabled=true,
             watchBackgroundWakeEnabled=true,watchBackgroundWakeScreenOffEnabled=true,liveIdleSeconds=2,revision=606).toJson())
         runBlocking{app.refreshPhoneReachable()};app.voice.wake.qaFixtureRecognizer=true
-        app.live.now={SystemClock.elapsedRealtime()};app.live.admission={app.live.admitted(it)}
+        app.live.now={SystemClock.elapsedRealtime()};platformAdmission=app.live.admission;app.live.admission={app.live.admitted(it)}
         app.live.routeFactory={object:WatchLiveRoute{override fun open()=true;override fun valid()=true;override fun close(){}}}
         app.live.mediaFactory={Peer().also{peers+=it}}
         app.voice.onUserOpened();val visit=app.voice.onActivityResumed();app.voice.onSettingsPulled(visit);app.voice.ensureBackground();idle()
-        val intent=shadowOf(app).nextStartedService?:throw Setup("Watch standby service missing")
+        val intent=generateSequence{shadowOf(app).nextStartedService}.firstOrNull{it.component?.className==WatchVoiceService::class.java.name}?:throw Setup("Watch standby service missing")
         service=Robolectric.buildService(WatchVoiceService::class.java,intent).create().startCommand(0,1);idle()
         app.voice.onActivityPaused();idle()
         if(!waitFor{app.voice.wake.wake.listening&&app.voice.presence.armed})throw Setup("actual Watch standby not armed")
     }
-    @After fun cleanup(){app.live.end();runCatching{app.voice.stopBackground()};runCatching{service?.destroy()};app.scope.cancel();unmockkAll()}
-    private fun phrase(){
-        val before=starts().size;app.voice.wake.qaHeard("루미",true)
+    @After fun cleanup(){app.live.end();runCatching{app.voice.stopBackground()};runCatching{liveService?.destroy()};runCatching{service?.destroy()};app.scope.cancel();unmockkAll()}
+    private fun phrase(text:String="루미"){
+        val before=starts().size
+        app.voice.wake.qaHeard(text,true)
         if(!waitFor{starts().size>before})throw Setup("phrase-only actual handoff did not reach Live control")
         val start=starts().last();id=start.getString("id")
         if(!start.optBoolean("wake")||!start.has("wake_claim_id"))throw Setup("actual claim not transferred")
     }
     private fun packet(op:String,body:String="")=app.live.onStatus("phone606",WatchLiveWire.packet(id,media,"boot606",++seq,op,body))
-    private fun ready(){
-        phrase();val start=starts().last();val claim=start.getString("wake_claim_id")
+    private fun ready(text:String="루미"){
+        phrase(text);val start=starts().last();val claim=start.getString("wake_claim_id")
         if(coordinator.admitTurn(true,VoiceOrigin.WATCH,"watch606",claim)!=null)throw Setup("Phone fixture refused actual claim")
         app.applyWakeEpoch(WakeEpochItem(coordinator.epoch,claim).toJson())
         media="media-"+starts().size;seq=0;packet("open");idle();packet("answer","answer")
@@ -109,8 +114,84 @@ class WatchLiveWakeLifecycle606RoboTest {
         assertNotEquals(ClaimVerdict.GRANTED,coordinator.claim(WakeClaim("late-phone",VoiceOrigin.PHONE,"",app.settings.value.revision,1,0)))
     }
     @Test fun pendingAndActiveLiveRemainBusy(){
-        phrase();idle(300);assertTrue(app.live.state.value.pending);assertFalse(app.voice.wake.wake.listening)
+        phrase();app.live.refresh();idle(300);assertTrue(app.live.state.value.pending);assertFalse(app.voice.wake.wake.listening)
+        assertFalse(sent.any{it.first==WatchLiveVoiceRuntime.COMMAND&&JSONObject(String(it.second)).optString("op")=="status"})
         val count=starts().size;app.voice.wake.qaHeard("루미",true);idle(300);assertEquals(count,starts().size)
+    }
+    @Test fun hiddenWristRaiseStartsLiveUsingStandbyMicrophoneAfterPlaybackOnlyResidentRestart(){
+        app.live.admission=platformAdmission
+        liveService=Robolectric.buildService(WatchLiveVoiceService::class.java).create()
+        val resident=liveService!!.get()
+        assertEquals(android.app.Service.START_STICKY,resident.onStartCommand(null,0,1))
+        assertFalse(resident.microphoneHeld)
+        wristRaise()
+
+        ready("루미야")
+        assertFalse(resident.microphoneHeld)
+        assertNull(shadowOf(app).nextStartedService)
+        assertTrue(app.live.state.value.inputActive)
+
+        shadowOf(app.getSystemService(PowerManager::class.java)).setIsInteractive(false)
+        app.sendBroadcast(Intent(Intent.ACTION_SCREEN_OFF));idle(200)
+        assertTrue(app.live.state.value.inputActive)
+        assertTrue(app.voice.presence.armed)
+
+        val notification=shadowOf(app.getSystemService(NotificationManager::class.java)).getNotification(41)
+        val end=notification.actions.single{it.title.toString()=="End Live"}.actionIntent
+        val intent=shadowOf(end).savedIntent
+        service!!.get().onStartCommand(intent,0,2)
+        assertTrue(peers.single().closed)
+        assertFalse(app.live.state.value.inputActive)
+        assertTrue(app.voice.presence.armed)
+
+        app.voice.stopBackground()
+        assertFalse(app.voice.presence.armed)
+    }
+    @Test fun sameBreathHiddenWakeUsesStandbyWithoutAnyLiveResidentAndClosesOnLeaseLoss(){
+        app.live.admission=platformAdmission
+        assertNull(WatchLiveVoiceService.running)
+        wristRaise()
+
+        ready("루미야 오늘 날씨 어때")
+        assertEquals("오늘 날씨 어때",starts().single().getString("recognized"))
+        assertNull(shadowOf(app).nextStartedService)
+        service!!.destroy();service=null;idle()
+        assertTrue(peers.single().closed)
+        assertFalse(app.live.state.value.active)
+        assertTrue(app.live.state.value.status.contains("background microphone ended"))
+    }
+    @Test fun missingPhoneReplySettlesWakeWithoutRepeatingStart(){
+        phrase()
+        idle(269_000)
+        assertTrue(app.live.state.value.pending)
+        idle(1_100)
+        assertFalse(app.live.state.value.pending)
+        assertTrue(app.live.state.value.status.contains("did not open Watch Live"))
+        assertEquals(1,starts().size)
+        assertTrue(waitFor{app.voice.wake.wake.listening})
+    }
+    @Test fun wakeDeadlineDoesNotExpireMediaOpenedJustBeforeIt(){
+        phrase();idle(269_000)
+        // The fixture's claim has expired by now. This case isolates the Watch timer from Phone admission.
+        media="near-deadline";seq=0;packet("open");idle();packet("answer","answer")
+        assertTrue(waitFor{app.live.state.value.inputActive&&!app.live.state.value.pending})
+        idle(1_200)
+        assertTrue(app.live.state.value.inputActive)
+        assertFalse(peers.single().closed)
+    }
+    private fun wristRaise(){
+        val settings=app.settings.value
+        app.applySettings(settings.copy(watchBackgroundWakeScreenOffEnabled=false,revision=settings.revision+1).toJson())
+        val power=shadowOf(app.getSystemService(PowerManager::class.java))
+        power.setIsInteractive(false)
+        app.sendBroadcast(Intent(Intent.ACTION_SCREEN_OFF));idle(200)
+        assertFalse(app.voice.wake.wake.listening)
+        assertTrue(app.voice.presence.armed)
+        assertFalse(app.voice.presence.visible)
+        while(shadowOf(app).nextStartedService!=null)Unit
+        power.setIsInteractive(true)
+        app.sendBroadcast(Intent(Intent.ACTION_SCREEN_ON));idle(200)
+        assertTrue(waitFor{app.voice.wake.wake.listening})
     }
     @Test fun uncertainStartNeverReturnsClaimOnEnd(){
         uncertain=true;phrase();val claim=starts().last().getString("wake_claim_id");idle();app.live.end();idle()

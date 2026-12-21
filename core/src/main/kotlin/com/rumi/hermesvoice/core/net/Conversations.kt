@@ -16,12 +16,15 @@ import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.channels.ClosedReceiveChannelException
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
+import com.rumi.hermesvoice.core.sessions.AppSources
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -69,12 +72,13 @@ data class CreatedSession(
     /** What `session.create` reported for the session's model and provider (its `info`), "" when absent. */
     val model: String = "",
     val provider: String = "",
+    val reasoningEffort: String = "",
+    val revision: Long? = null,
 )
 
 /**
  * A model, provider and reasoning effort pinned to ONE session through tui_gateway's own per-session
- * mechanisms: `session.create`'s `model`/`provider`/`reasoning_effort` overrides (methods_session.
- * _create_overrides: "never a global config write"), or `config.set` key "model" with the
+ * mechanisms: canonical `session.create` and `session.mutate`, or standalone `config.set` key "model" with the
  * `--session` flag on that session's live runtime id (model_switch: `--session` never persists to
  * config.yaml; `--reasoning` rides with the pick and shares its scope). Never the "reasoning" key,
  * which writes the profile's config when its session isn't live.
@@ -186,12 +190,65 @@ interface SubmittedTurn {
     fun release()
 }
 
+/** Caller-owned Live consent, re-read on its owning dispatcher at the final submit boundary.
+ * A Watch selection can require a fresh peer confirmation before that last local check.
+ * It is neither a saved permission nor authority to retry an accepted/uncertain request. */
+class LiveSubmitAuthority(val dispatcher: kotlinx.coroutines.CoroutineDispatcher, val current: () -> Boolean,
+                          val exactStoredSessionId: String? = null,
+                          val confirmSelection: (suspend () -> Boolean)? = null) :
+    kotlin.coroutines.AbstractCoroutineContextElement(Key) {
+    companion object Key : kotlin.coroutines.CoroutineContext.Key<LiveSubmitAuthority>
+
+    fun verifyResume(requested: String, resumed: JSONObject) {
+        val expected = exactStoredSessionId ?: return
+        if (requested != expected || resumed.opt("stored_session_id") != expected)
+            throw com.rumi.hermesvoice.core.SessionNotOwnedException(
+                "The selected chat could not be verified. Nothing was submitted. Open the chat and start a new Live call.")
+    }
+}
+
+/** Only the untagged routing protocol needs a persisted-history witness for the
+ * candidate terminal event. Canonical admissions and normal worker turns do not use it. */
+internal class LegacyRoutingProof(
+    val verify: suspend (RecipientEvent.Complete) -> Boolean,
+) : kotlin.coroutines.AbstractCoroutineContextElement(Key) {
+    companion object Key : kotlin.coroutines.CoroutineContext.Key<LegacyRoutingProof>
+}
+
+internal const val INTERACTIVE_ROUTER_TITLE = "Hermes Voice interactive router"
+internal const val LEGACY_ROUTER_TITLE = "Hermes Voice router"
+
+internal fun routerTitleNumber(title: String): Long? {
+    if (title == INTERACTIVE_ROUTER_TITLE) return 1
+    val prefix = "$INTERACTIVE_ROUTER_TITLE #"
+    if (!title.startsWith(prefix)) return null
+    return title.substring(prefix.length).takeIf { suffix -> suffix.all { it in '0'..'9' } }
+        ?.toLongOrNull()?.takeIf { it > 0 }
+}
+
+/** Only the guarded routing submit can authorize repair, using its existing resume snapshot. */
+internal class RouterTitleRepair(val run: suspend (String, suspend () -> Unit) -> Unit) :
+    kotlin.coroutines.AbstractCoroutineContextElement(Key) {
+    companion object Key : kotlin.coroutines.CoroutineContext.Key<RouterTitleRepair>
+}
+
 interface HermesConversationPort {
     /**
-     * `session.create` with the app's [source] tag and a hidden seed row, so the DB row (with
-     * source and title) exists immediately instead of on the first prompt.
+     * Create a stored row for the app role. The canonical gateway has no hidden seed field.
      */
     suspend fun create(source: String, title: String, seedInstruction: String, hidden: Boolean): CreatedSession
+
+    /** Router creation retains the same request across lost replies and process restarts. */
+    suspend fun createRouter(requestId: String, runtime: SessionRuntimeSpec?, fallback: Boolean,
+                             registeredIds: Set<String> = emptySet()): CreatedSession {
+        val source = if (fallback) "tool" else AppSources.ROUTER
+        val title = if (fallback) LEGACY_ROUTER_TITLE else INTERACTIVE_ROUTER_TITLE
+        return if (runtime == null) create(source, title, "", true)
+            else create(source, title, "", true, runtime)
+    }
+
+    /** Gateway naming is deferred until registration. Other ports supply the title at create. */
+    suspend fun nameInteractiveRouter(created: CreatedSession): Boolean = true
 
     /** As [create], with [runtime] pinned to the new session only (see [SessionRuntimeSpec]). */
     suspend fun create(source: String, title: String, seedInstruction: String, hidden: Boolean, runtime: SessionRuntimeSpec): CreatedSession =
@@ -222,14 +279,23 @@ interface HermesConversationPort {
      */
     suspend fun reattach(storedSessionId: String, acceptance: TurnAcceptance): SubmittedTurn =
         throw HermesProtocolException("this connection can't re-attach an accepted turn")
+
+    /** Exact committed final row -> committed user boundary from successful gateway completion events. */
+    suspend fun routingFinalReceipts(storedSessionId: String): Map<Long, Long?> = emptyMap()
+
+    /**
+     * Calls [onReply] once subscribed and at every `message.complete` of this session, until the stream ends. It says only that the session's history may have something new: which rows those are is the history's
+     * to say, so an event missed while disconnected costs nothing. Sends nothing to the session.
+     */
+    suspend fun followSessionReplies(storedSessionId: String, onReply: suspend () -> Unit): Unit =
+        throw HermesProtocolException("this connection can't follow a session's replies")
 }
 
 /**
  * `session.resume` (stored id → runtime id), optional attach RPCs, then `prompt.submit` WITHOUT a `queued` flag: the gateway's own
- * busy-input policy decides whether a busy destination steers, redirects or queues it. Events carry no per-prompt id, so attribution is
- * by order for proven sequential `streaming` admissions only. A `queued` ACK may merge/drop or sit behind invisible foreign envelopes:
- * this head-only protocol cannot prove its identity, so every queued send is accepted but NOT attributable. No collector or durable
- * acceptance is armed. Unresolved work is never retired by an idle-shaped queue projection; no prompt is replayed to recover a reply.
+ * busy-input policy decides how an input is admitted. Canonical receipts identify the exact admission
+ * stamped on its events. Standalone receipts prove order only for sequential streaming sends, and a
+ * standalone queued receipt does not arm a collector. Reply recovery reads events without resending input.
  */
 class GatewayConversationPort(
     private val profile: String? = null,
@@ -261,23 +327,117 @@ class GatewayConversationPort(
     private fun params(): JSONObject = JSONObject().apply { if (!profile.isNullOrBlank()) put("profile", profile) }
 
     override suspend fun create(source: String, title: String, seedInstruction: String, hidden: Boolean): CreatedSession =
-        createWith(source, title, seedInstruction, hidden, null)
+        createWith(source, title, hidden, null)
 
     override suspend fun create(source: String, title: String, seedInstruction: String, hidden: Boolean, runtime: SessionRuntimeSpec): CreatedSession =
-        createWith(source, title, seedInstruction, hidden, runtime)
+        createWith(source, title, hidden, runtime)
 
-    private suspend fun createWith(source: String, title: String, seedInstruction: String, hidden: Boolean, runtime: SessionRuntimeSpec?): CreatedSession {
-        val params = params().put("source", source).put("title", title).put("hidden", hidden)
-            .put("messages", JSONArray().put(JSONObject().put("role", "system").put("content", seedInstruction)
-                .put("display_kind", "hidden")))
-        // Per-session overrides of THIS session only (methods_session._create_overrides); absent: the profile's default.
-        runtime?.let { params.put("model", it.model).put("provider", it.provider).put("reasoning_effort", it.reasoningEffort) }
-        val result = connections().call("session.create", params)
+    private fun requestId(): String = java.util.UUID.randomUUID().toString().replace("-", "")
+
+    override suspend fun createRouter(requestId: String, runtime: SessionRuntimeSpec?, fallback: Boolean,
+                                      registeredIds: Set<String>) =
+        createWith(if (fallback) "tool" else AppSources.ROUTER,
+            if (fallback) LEGACY_ROUTER_TITLE else "", true, runtime, requestId, registeredIds)
+
+    override suspend fun nameInteractiveRouter(created: CreatedSession): Boolean {
+        val revision = created.revision ?: return false
+        return nameRouter(connections(), created.runtimeId, revision)
+    }
+
+    private suspend fun rename(connection: GatewayRpc, runtimeId: String, revision: Long, title: String) {
+        connection.call("session.mutate", JSONObject().put("session_id", runtimeId).put("operation", "rename")
+            .put("request_id", requestId()).put("expected_revision", revision)
+            .put("payload", JSONObject().put("title", title)), RENAME_TIMEOUT_MS)
+    }
+
+    private suspend fun nameRouter(connection: GatewayRpc, runtimeId: String, revision: Long): Boolean {
+        repeat(3) { attempt ->
+            // Hermes prefers a numbered continuation even after the base title is freed.
+            val sessions = try {
+                connection.call("session.list", params().put("title", INTERACTIVE_ROUTER_TITLE))
+                    .optJSONArray("sessions") ?: return false
+            } catch (_: HermesRpcException) {
+                // Owners without title lookup get one base-title attempt.
+                if (attempt != 0) return false
+                null
+            }
+            val title = if (sessions == null || sessions.length() == 0) {
+                INTERACTIVE_ROUTER_TITLE
+            } else {
+                val head = sessions.optJSONObject(0) ?: return false
+                val held = routerTitleNumber(head.optString("title")) ?: return false
+                if (head.optString("session_id") == runtimeId) return true
+                val highest = highestVisibleNumber(connection, held)
+                if (highest == Long.MAX_VALUE) return false
+                "$INTERACTIVE_ROUTER_TITLE #${highest + 1}"
+            }
+            try {
+                rename(connection, runtimeId, revision, title)
+                return true
+            } catch (_: HermesRpcException) {
+                // A racing holder may have changed the head. Resolve it again before retrying.
+            }
+        }
+        return false
+    }
+
+    // Title resolution orders continuations by creation time, not number. Check the readable
+    // live and closed rows too (e.g. out-of-order repairs).
+    private suspend fun highestVisibleNumber(connection: GatewayRpc, head: Long): Long {
+        var highest = head
+        try {
+            withTimeoutOrNull(400) {
+                suspend fun scan(query: JSONObject) {
+                    val rows = connection.call("session.list", query.put("include_hidden", true))
+                        .optJSONArray("sessions") ?: return
+                    for (i in 0 until rows.length()) {
+                        val title = rows.optJSONObject(i)?.optString("title") ?: continue
+                        highest = maxOf(highest, routerTitleNumber(title) ?: continue)
+                    }
+                }
+                scan(params().put("scope", "live"))
+                scan(params().put("scope", "stored").put("query", INTERACTIVE_ROUTER_TITLE))
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            // Older owners may only support exact title lookup.
+        }
+        return highest
+    }
+
+    private suspend fun createWith(source: String, title: String, hidden: Boolean, runtime: SessionRuntimeSpec?,
+                                   createId: String = requestId(), registeredIds: Set<String> = emptySet()): CreatedSession {
+        val canonicalSource = when (source) {
+            "tool" -> "tool"
+            AppSources.ROUTER,
+            AppSources.CONVERSATION, "gui" -> "gui"
+            else -> throw IllegalArgumentException("Unknown app session source")
+        }
+        val create = params().put("source", canonicalSource).put("hidden", hidden).put("request_id", createId)
+        if (source == AppSources.ROUTER) create.put("toolsets", JSONArray())
+        runtime?.let { create.put("model", it.model).put("provider", it.provider).put("reasoning", it.reasoningEffort) }
+        val connection = connections()
+        val result = connection.call("session.create", create)
         val runtimeId = result.optString("session_id")
         val storedId = result.optString("stored_session_id")
         if (runtimeId.isBlank() || storedId.isBlank()) throw HermesProtocolException("session.create returned no session ids")
+        if (storedId in registeredIds || runtimeId in registeredIds)
+            throw HermesProtocolException("session.create returned an existing registration")
         val info = result.optJSONObject("info")
-        return CreatedSession(runtimeId, storedId, info?.optString("model").orEmpty(), info?.optString("provider").orEmpty())
+        val revision = (result.opt("revision") as? Number)?.toLong()
+        if (revision != null && title.isNotBlank()) {
+            // A titled create can resolve someone else's session. Name only the newly created one.
+            try {
+                rename(connection, runtimeId, revision, title)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                // The create was accepted and its exact identity is already known.
+            }
+        }
+        return CreatedSession(runtimeId, storedId, info?.optString("model").orEmpty(),
+            info?.optString("provider").orEmpty(), info?.optString("reasoning_effort").orEmpty(), revision)
     }
 
     /** Where one [ensureRuntime] is, so that every way it can end is reported for what it is. */
@@ -352,6 +512,9 @@ class GatewayConversationPort(
         setup.reads = 1
         // Every later read must be of the same live record: the runtime id and the session key never change in one setup.
         val runtimeId = resumed.optString("session_id").ifBlank { throw HermesProtocolException("session.resume returned no runtime session id") }
+        if (resumed.has("revision") && resumed.has("execution_generation"))
+            return setUpCanonical(connection, resumed, runtime, setup, ::resumeNow, ::done, ::leftMs)
+
         val sessionKey = resumed.optString("session_key")
         fun same(read: JSONObject) = read.optString("session_id") == runtimeId && read.optString("session_key") == sessionKey
         // tui_gateway: a cold resume returns _lazy_resume_info and only schedules the agent build; until it is
@@ -404,6 +567,42 @@ class GatewayConversationPort(
         }
     }
 
+    /** Canonical snapshots report the frozen policy even if the agent has yet to be built. */
+    private suspend fun setUpCanonical(connection: GatewayRpc, snapshot: JSONObject, runtime: SessionRuntimeSpec,
+                                       setup: Setup, resume: suspend () -> JSONObject, done: (Boolean) -> RuntimeSetup,
+                                       leftMs: () -> Long): RuntimeSetup {
+        val id = snapshot.optString("session_id")
+        val storedId = snapshot.optString("stored_session_id")
+        if (storedId.isBlank()) throw setup.fail("identity_changed", "the gateway did not return a stored session id")
+        if (runtime.matches(snapshot.optJSONObject("info"), requireEffort = true)) return done(false)
+        setup.stage = STAGE_SWITCH
+        if (leftMs() < runtimeLimits.switchReserveMs) throw setup.fail("insufficient_time",
+            "the routing session has too little setup time left to switch it safely; nothing was switched")
+        val revision = (snapshot.opt("revision") as? Number)?.toLong()
+        val generation = (snapshot.opt("execution_generation") as? Number)?.toLong()
+        if (revision == null || generation == null) throw setup.fail("build_state_unknown", "the gateway did not return the session revision")
+        val params = JSONObject().put("session_id", id).put("request_id", requestId())
+            .put("expected_revision", revision).put("expected_generation", generation).put("operation", "model")
+            .put("payload", JSONObject().put("model", runtime.model).put("provider", runtime.provider)
+                .put("reasoning", runtime.reasoningEffort))
+        setup.write = SessionRuntimeException.WRITE_SWITCH
+        val result = try {
+            connection.call("session.mutate", params,
+                (leftMs() - runtimeLimits.switchReadbackMs).coerceIn(1, CONFIG_SET_TIMEOUT_MS))
+        } catch (error: HermesRpcException) {
+            throw setup.fail("refused", "the server answered the switch with error code ${error.code}; whether any of it was applied is unknown")
+        }
+        if (result.optBoolean("confirm_required") || result.optString("status") == "confirmation_required")
+            throw setup.fail("confirmation_required", "the server asks for a confirmation the app never gives on your behalf, so it wasn't applied")
+        setup.stage = STAGE_READBACK
+        val readback = resume()
+        if (readback.optString("session_id") != id || readback.optString("stored_session_id") != storedId)
+            throw setup.unknown("reading the routing session back showed another session")
+        if (!runtime.matches(readback.optJSONObject("info"), requireEffort = true))
+            throw setup.fail("readback", "reading it back showed another model or effort")
+        return done(true)
+    }
+
     /** The app's only `config.set`: key "model" with `--session`, on the live runtime id just resumed, on this connection. */
     private suspend fun switchModel(connection: GatewayRpc, runtimeId: String, runtime: SessionRuntimeSpec, setup: Setup,
                                     write: String, timeoutMs: Long): JSONObject {
@@ -438,15 +637,18 @@ class GatewayConversationPort(
         diagMark(DiagStage.RESUME)
         val resumed = connection.call("session.resume",
             params().put("session_id", storedSessionId).put("omit_messages", true))
+        val authority = currentCoroutineContext()[LiveSubmitAuthority]
+        authority?.verifyResume(storedSessionId, resumed)
         val runtimeId = resumed.optString("session_id").ifBlank {
             throw HermesProtocolException("session.resume returned no runtime session id")
         }
+        val repair = currentCoroutineContext()[RouterTitleRepair]
+        val revision = (resumed.opt("revision") as? Number)?.toLong()
+        if (repair != null && revision != null && resumed.opt("stored_session_id") == storedSessionId)
+            repair.run(runtimeId) { nameRouter(connection, runtimeId, revision) }
         val order = submitOrder.getOrPut(runtimeId) { SubmitOrder() }
         val attached = attach(connection, runtimeId, text, attachments)
         val prompt = attached.prompt
-        // This app sends something new to the session: an earlier turn on it no longer follows later
-        // replies there (they would be this one's), and one already following stops now.
-        open[runtimeId]?.toTypedArray()?.forEach { it.supersede() }
         diagMark(DiagStage.SUBMIT)
         // No `queued` flag: the gateway's own busy-input policy (display.busy_input_mode) decides whether a
         // submit to a running session steers, redirects or queues. The app only reports what it was told.
@@ -457,7 +659,10 @@ class GatewayConversationPort(
             try {
                 // Only replay of proven streaming admissions can advance known positions.
                 // A head-only/omitted queue cannot retire possibly accepted work, even on this socket.
-                val basis = if (order.unproven) OrdinalBasis(null, lost = true)
+                val canonical = resumed.has("revision") && resumed.has("execution_generation")
+                val proof = if (canonical) null else currentCoroutineContext()[LegacyRoutingProof]
+                val basis = if (canonical) OrdinalBasis(null)
+                    else if (order.unproven) OrdinalBasis(null, lost = true)
                     else ordinalBasis(connection, runtimeId, listOfNotNull(order.tail))
                 val anchor = basis.anchor
                 // MAYBE-ACCEPTED custody, recorded under this mutex before the frame can leave. Once it
@@ -465,11 +670,26 @@ class GatewayConversationPort(
                 // deadline, a lost socket, a protocol error or a reply this client cannot classify. Only a returned acceptance,
                 // a definitive refusal (restores the PRIOR state below) or a proven streaming admission replaces it.
                 val prior = order.custody()
-                order.unproven = true
                 val result = try {
-                    connection.call("prompt.submit", params().put("session_id", runtimeId).put("text", prompt).apply {
-                        if (voiceContext != null) put("surface", "voice-live").put("voice_context", voiceContext).put("voice_turn", true)
-                    })
+                    val submit: suspend () -> JSONObject = {
+                        val confirm = authority?.confirmSelection
+                        if (confirm != null && (authority?.current?.invoke() != true || !confirm())) {
+                            throw com.rumi.hermesvoice.core.HermesPromptNotSentException(
+                                IllegalStateException("Live selection could not be confirmed"))
+                        }
+                        currentCoroutineContext().ensureActive()
+                        if (authority?.current?.invoke() == false) throw com.rumi.hermesvoice.core.HermesPromptNotSentException(
+                            IllegalStateException("Live request authority was revoked before submission"))
+                        // No suspension from the current-authority check to call's socket.send.
+                        // Only a request actually going out supersedes an older follow.
+                        open[runtimeId]?.toTypedArray()?.forEach { it.supersede() }
+                        order.unproven = true
+                        connection.call("prompt.submit", params().put("session_id", runtimeId).put("text", prompt).apply {
+                            if (canonical) put("submission_id", requestId())
+                            if (voiceContext != null) put("surface", "voice-live").put("voice_context", voiceContext).put("voice_turn", true)
+                        })
+                    }
+                    if (authority == null) submit() else withContext(authority.dispatcher) { submit() }
                 } catch (notSent: com.rumi.hermesvoice.core.HermesPromptNotSentException) {
                     order.restore(prior)
                     detachQueued(connection, runtimeId, attached.queuedImages)
@@ -488,6 +708,12 @@ class GatewayConversationPort(
                     throw uncertain
                 } catch (error: Exception) {
                     throw com.rumi.hermesvoice.core.HermesPromptUncertainException(error)
+                }
+                if (canonical) {
+                    val turn = canonicalTurn(storedSessionId, resumed, result, subscription)
+                    order.restore(prior)
+                    open.getOrPut(runtimeId) { ConcurrentHashMap.newKeySet() }.add(turn)
+                    return@withLock turn
                 }
                 val status = (result.opt("status") as? String).orEmpty()
                 if (status !in setOf("streaming", "queued", "steered", "redirected")) {
@@ -516,8 +742,11 @@ class GatewayConversationPort(
                 val unclassified = status !in setOf("streaming", "queued", "steered", "redirected")
                 if (acceptance == null && (unclassified || status in setOf("streaming", "queued"))) order.unproven = true
                 val reopener = acceptance?.let { accepted -> TurnReopener { after -> reopen(storedSessionId, accepted, after) } }
+                val completionProof: (suspend (RecipientEvent.Complete) -> Boolean)? = if (proof == null) null else { event ->
+                    proof.verify(event)
+                }
                 val turn = GatewaySubmittedTurn(subscription, status, turnsToSkip, status == "queued" && turnsToSkip >= 0, acceptance, reopener,
-                    deliveryUnrecoverable = deliveryUnrecoverable) { done -> open[runtimeId]?.remove(done) }
+                    deliveryUnrecoverable = deliveryUnrecoverable, completionProof = completionProof) { done -> open[runtimeId]?.remove(done) }
                 if (turnsToSkip >= 0 && !deliveryUnrecoverable) open.getOrPut(runtimeId) { ConcurrentHashMap.newKeySet() }.add(turn)
                 turn
             } catch (error: Throwable) {
@@ -525,6 +754,26 @@ class GatewayConversationPort(
                 throw error
             }
         }
+    }
+
+    private fun canonicalTurn(storedSessionId: String, resumed: JSONObject, result: JSONObject,
+                              subscription: GatewaySubscription): GatewaySubmittedTurn {
+        val id = resumed.optString("session_id")
+        val admission = (result.opt("admission_id") as? String).orEmpty()
+        val anchor = resumed.optLong("last_sequence", -1)
+        val epoch = (resumed.opt("replay_epoch") as? String).orEmpty()
+        val status = when (result.opt("status")) {
+            "queued" -> "queued"
+            "started", "terminal" -> "streaming"
+            else -> null
+        }
+        if (admission.isBlank() || anchor < 0 || epoch.isBlank() || status == null ||
+            result.optJSONObject("ref")?.opt("session_id") != id) {
+            throw com.rumi.hermesvoice.core.HermesPromptUncertainException(HermesProtocolException("unsupported prompt submit result"))
+        }
+        val acceptance = TurnAcceptance(id, anchor, epoch, 0, "canonical-v1", admission)
+        return GatewaySubmittedTurn(subscription, status, 0, status == "queued", acceptance,
+            TurnReopener { after -> reopen(storedSessionId, acceptance, after) }) { done -> open[id]?.remove(done) }
     }
 
     private class OrdinalBasis(val anchor: Long?, val remaining: Int = 0, val lost: Boolean = false)
@@ -578,31 +827,103 @@ class GatewayConversationPort(
     }
 
     override suspend fun reattach(storedSessionId: String, acceptance: TurnAcceptance): SubmittedTurn {
-        requireStreamingAdmission(acceptance)
+        requireProvenAdmission(acceptance)
         val reopened = reopen(storedSessionId, acceptance, acceptance.anchorSeq)
         return GatewaySubmittedTurn(reopened.subscription, "reattached", acceptance.skip, false, acceptance,
             TurnReopener { after -> reopen(storedSessionId, acceptance, after) }, reopened.replay) { }
     }
 
-    private fun requireStreamingAdmission(a: TurnAcceptance) {
-        if (a.admission != "streaming-v1" || a.skip < 0 || a.anchorSeq < 0 || a.runtimeId.isBlank())
+    override suspend fun routingFinalReceipts(storedSessionId: String): Map<Long, Long?> {
+        val connection = connections()
+        // The canonical owner addresses its read-only event stream by the stored
+        // session ID. Probe its epoch without attaching or reopening a router.
+        val probe = connection.call("session.events.since", params().put("session_id", storedSessionId)
+            .put("last_sequence", 0), ANCHOR_TIMEOUT_MS)
+        val canonicalEpoch = probe.optString("replay_epoch").takeIf(String::isNotBlank)
+        val runtime: String
+        val epoch: String
+        var latest: Long
+        if (canonicalEpoch != null) {
+            runtime = storedSessionId
+            epoch = canonicalEpoch
+            latest = probe.optLong("last_sequence", 0)
+        } else {
+            // Standalone gateways key their ring by the runtime ID rather than the DB ID.
+            val resumed = connection.call("session.resume", params().put("session_id", storedSessionId).put("omit_messages", true))
+            if (resumed.optString("session_key", resumed.optString("stored_session_id")) != storedSessionId) return emptyMap()
+            runtime = resumed.optString("session_id").takeIf(String::isNotBlank) ?: return emptyMap()
+            epoch = connection.replayEpoch.takeIf(String::isNotBlank) ?: return emptyMap()
+            latest = 0
+        }
+        suspend fun read(after: Long): JSONObject {
+            val query = params().put("session_id", runtime).put("last_seen", after)
+            if (canonicalEpoch != null) query.put("last_sequence", after).put("replay_epoch", epoch)
+            return connection.call("session.events.since", query, ANCHOR_TIMEOUT_MS)
+        }
+        var lookback = 512L
+        var replay = read((latest - lookback).coerceAtLeast(0))
+        // Canonical owners return NO frames if the requested prefix was evicted.
+        // Ask for a smaller retained suffix, without claiming continuity across the gap.
+        while (canonicalEpoch != null && replay.optBoolean("snapshot_required") && lookback > 1) {
+            if (replay.optString("replay_epoch", replay.optString("epoch")) != epoch) return emptyMap()
+            latest = replay.optLong("last_sequence", latest)
+            lookback /= 2
+            replay = read((latest - lookback).coerceAtLeast(0))
+        }
+        if (replay.optString("replay_epoch", replay.optString("epoch")) != epoch || replay.optBoolean("snapshot_required")) return emptyMap()
+        val frames = replay.optJSONArray("events") ?: return emptyMap()
+        // A truncated prefix does not invalidate an individual committed-row receipt.
+        return (0 until frames.length()).mapNotNull { i ->
+            val frame = frames.optJSONObject(i) ?: return@mapNotNull null
+            if (frame.optString("session_id") != runtime || frame.optString("type") != "message.complete" ||
+                frame.optString("replay_epoch", epoch) != epoch) return@mapNotNull null
+            val payload = frame.optJSONObject("payload") ?: return@mapNotNull null
+            if (payload.optString("status") != "complete") return@mapNotNull null
+            val receipt = payload.optJSONObject("persisted_turn") ?: return@mapNotNull null
+            val final = receipt.optLong("final_assistant_row_id", -1).takeIf { it > 0 } ?: return@mapNotNull null
+            final to receipt.optLong("user_row_id", -1).takeIf { it in 1L until final }
+        }.toMap()
+    }
+
+    override suspend fun followSessionReplies(storedSessionId: String, onReply: suspend () -> Unit) {
+        val connection = connections()
+        val resumed = connection.call("session.resume", params().put("session_id", storedSessionId).put("omit_messages", true))
+        val runtimeId = resumed.optString("session_id").ifBlank { throw HermesProtocolException("session.resume returned no runtime session id") }
+        val subscription = connection.subscribe(runtimeId)
+        try {
+            onReply()
+            for (event in subscription.events) if (event.type == "message.complete") onReply()
+        } finally {
+            subscription.close()
+        }
+    }
+
+    private fun requireProvenAdmission(a: TurnAcceptance) {
+        val proven = a.admission == "streaming-v1" ||
+            (a.admission == "canonical-v1" && a.admissionId.isNotBlank() && a.epoch.isNotBlank() && a.skip == 0)
+        if (!proven || a.skip < 0 || a.anchorSeq < 0 || a.runtimeId.isBlank())
             throw com.rumi.hermesvoice.core.HermesReplyUnrecoverableException("This saved request has no proven streaming admission; its reply cannot be safely attributed.")
     }
 
     /** A new connection to the same runtime session, subscribed, with the server's replay of the events after [afterSeq]. */
     private suspend fun reopen(storedSessionId: String, acceptance: TurnAcceptance, afterSeq: Long): Reopened {
-        requireStreamingAdmission(acceptance)
+        requireProvenAdmission(acceptance)
         val connection = connections()
         val resumed = connection.call("session.resume", params().put("session_id", storedSessionId).put("omit_messages", true))
         if (resumed.optString("session_id") != acceptance.runtimeId) {
             throw com.rumi.hermesvoice.core.HermesReplyUnrecoverableException("the conversation now runs under another session on the server")
         }
-        if (acceptance.epoch.isNotEmpty() && connection.replayEpoch != acceptance.epoch) {
+        val canonical = acceptance.admission == "canonical-v1"
+        val currentEpoch = if (canonical) resumed.optString("replay_epoch") else connection.replayEpoch
+        if (acceptance.epoch.isNotEmpty() && currentEpoch != acceptance.epoch) {
             throw com.rumi.hermesvoice.core.HermesReplyUnrecoverableException("the server restarted after the message was accepted")
         }
         val subscription = connection.subscribe(acceptance.runtimeId)
         try {
-            val since = connection.call("session.events.since", params().put("session_id", acceptance.runtimeId).put("last_seen", afterSeq), ANCHOR_TIMEOUT_MS)
+            val params = params().put("session_id", acceptance.runtimeId)
+            if (canonical) params.put("last_sequence", afterSeq).put("replay_epoch", acceptance.epoch)
+            else params.put("last_seen", afterSeq)
+            val since = connection.call("session.events.since", params, ANCHOR_TIMEOUT_MS)
             if (since.optBoolean("truncated")) {
                 throw com.rumi.hermesvoice.core.HermesReplyUnrecoverableException("the server no longer holds the events after the message was accepted")
             }
@@ -612,7 +933,8 @@ class GatewayConversationPort(
             }
             val frames = since.optJSONArray("events") ?: JSONArray()
             val replay = (0 until frames.length()).mapNotNull { frames.optJSONObject(it) }.map {
-                GatewayEvent(it.optString("type"), it.optString("session_id"), it.optJSONObject("payload"), it.optLong("seq", 0L))
+                GatewayEvent(it.optString("type"), it.optString("session_id"), it.optJSONObject("payload"), it.optLong("seq", 0L),
+                    it.opt("admission_id") as? String, it.opt("replay_epoch") as? String)
             }
             return Reopened(subscription, replay)
         } catch (error: Throwable) {
@@ -667,13 +989,14 @@ class GatewayConversationPort(
     }
 
     companion object {
-        const val ATTACH_TIMEOUT_MS = 120_000L
+        const val ATTACH_TIMEOUT_MS = 240_000L
+        private const val RENAME_TIMEOUT_MS = 3_000L
         const val CONFIG_SET_TIMEOUT_MS = 90_000L
 
         /** One [ensureRuntime] as a whole, including every call's own timeout and every wait. */
-        const val RUNTIME_SETUP_BUDGET_MS = 90_000L
+        const val RUNTIME_SETUP_BUDGET_MS = 180_000L
         const val RUNTIME_POLL_MS = 750L
-        private const val RESUME_TIMEOUT_MS = 30_000L
+        private const val RESUME_TIMEOUT_MS = 60_000L
         private const val MIN_CALL_MS = 250L
 
         private const val STAGE_CONNECT = "connect"
@@ -743,6 +1066,7 @@ private class GatewaySubmittedTurn(
     /** Accepted, but no trustworthy ordinal can be saved or delivered. Keep the real caller's
      * normal terminal-failure path instead of silently returning Accepted/untracked. */
     private val deliveryUnrecoverable: Boolean = false,
+    private val completionProof: (suspend (RecipientEvent.Complete) -> Boolean)? = null,
     private val onReleased: (GatewaySubmittedTurn) -> Unit,
 ) : SubmittedTurn {
     override val attributable: Boolean = turnsToSkip >= 0
@@ -878,10 +1202,17 @@ private class GatewaySubmittedTurn(
                     seen.merge("keepalive", 1, Int::plus)
                     continue
                 }
+                val admissionId = acceptance?.admissionId.orEmpty()
+                if (admissionId.isNotEmpty() &&
+                    (event.type == "session.replay_gap" || (event.replayEpoch != null && event.replayEpoch != acceptance?.epoch))) {
+                    if (recover(silent = false)) continue
+                    throw com.rumi.hermesvoice.core.HermesReplyUnrecoverableException("the server lost the accepted prompt's event stream")
+                }
                 if (event.seq > 0) {
                     if (event.seq <= lastSeq) continue
                     lastSeq = event.seq
                 }
+                if (admissionId.isNotEmpty() && event.admissionId != admissionId) continue
                 val known = event.type in KNOWN_TYPES
                 seen.merge(if (known) event.type else "other", 1, Int::plus)
                 when (event.type) {
@@ -890,7 +1221,7 @@ private class GatewaySubmittedTurn(
                         started = true
                         ownedAfterMs = elapsed()
                     }
-                    "message.complete" -> if (!owned) {
+                    "message.complete" -> if (!owned && admissionId.isEmpty()) {
                         if (turnsToSkip > 0) turnsToSkip--
                         // This session's next turn is ours (turnsToSkip is 0), and it ended in failure before it
                         // started (tui_gateway's _emit_terminal_turn_error sends no message.start): say so now.
@@ -905,14 +1236,20 @@ private class GatewaySubmittedTurn(
                         }
                     } else {
                         val payload = event.payload ?: JSONObject()
+                        val complete = RecipientEvent.Complete(payloadText(payload),
+                            payload.optString("status").ifBlank { null },
+                            payload.optJSONObject("persisted_turn")?.optLong("final_assistant_row_id", -1)?.takeIf { it >= 0 },
+                            (payload.opt("message_uid") as? String).orEmpty())
+                        if ((complete.status == null || complete.status == "complete") && completionProof?.invoke(complete) == false) {
+                            ending = "routing_attribution_lost"
+                            throw com.rumi.hermesvoice.core.HermesReplyUnrecoverableException("routing reply could not be attributed to this request")
+                        }
                         completed = true
                         ownDone = true
                         ending = "complete:${payload.optString("status").ifBlank { "none" }}"
                         endedAfterMs = elapsed()
                         if (superseded) release()
-                        onEvent(RecipientEvent.Complete(payloadText(payload),
-                            payload.optString("status").ifBlank { null },
-                            payload.optJSONObject("persisted_turn")?.optLong("final_assistant_row_id", -1)?.takeIf { it >= 0 }))
+                        onEvent(complete)
                         return
                     }
                     "message.interim" -> if (owned) onEvent(RecipientEvent.Interim(payloadText(event.payload ?: JSONObject())))
@@ -976,7 +1313,8 @@ private class GatewaySubmittedTurn(
                             val payload = event.payload ?: JSONObject()
                             val status = payload.optString("status").ifBlank { null }
                             if (status == null || status == "complete") onLater(RecipientEvent.Complete(payloadText(payload), status,
-                                payload.optJSONObject("persisted_turn")?.optLong("final_assistant_row_id", -1)?.takeIf { it >= 0 }))
+                                payload.optJSONObject("persisted_turn")?.optLong("final_assistant_row_id", -1)?.takeIf { it >= 0 },
+                                (payload.opt("message_uid") as? String).orEmpty()))
                         }
                     }
                 }

@@ -22,13 +22,13 @@ class RoutingContractTest {
     )
 
     private fun accepted(text: String, status: String? = "complete"): RoutingDecision.Route =
-        when (val result = RoutingContract.parse(text, status, allowlist)) {
+        when (val result = SyntheticRouter.parse(text, status, allowlist)) {
             is RoutingParseResult.Accepted -> result.decision as RoutingDecision.Route
             is RoutingParseResult.Rejected -> throw AssertionError("expected accepted, got ${result.reason}")
         }
 
     private fun rejected(text: String, status: String? = "complete"): String =
-        when (val result = RoutingContract.parse(text, status, allowlist)) {
+        when (val result = SyntheticRouter.parse(text, status, allowlist)) {
             is RoutingParseResult.Accepted -> throw AssertionError("expected rejection, got ${result.decision}")
             is RoutingParseResult.Rejected -> result.reason
         }
@@ -42,7 +42,7 @@ class RoutingContractTest {
 
     @Test
     fun `json code fence is tolerated`() {
-        assertEquals("home", accepted("```json\n{\"destination\":\"home\",\"ack\":\"Home it is.\"}\n```").destination.alias)
+        assertEquals("home", accepted("```json\n{\"destination\":\"home\",\"request\":\"words\",\"ack\":\"Home it is.\"}\n```").destination.alias)
     }
 
     @Test

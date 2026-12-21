@@ -267,7 +267,7 @@ class WatchRetainedFailureR11RoboTest {
                     override val submitStatus = "streaming"
                     override val attributable = true
                     override suspend fun collect(timeoutMs: Long, onEvent: suspend (RecipientEvent) -> Unit) =
-                        onEvent(RecipientEvent.Complete("""{"destination":"work","ack":"Sending."}""", "complete"))
+                        onEvent(RecipientEvent.Complete("""{"destination":"work","request":"the request","ack":"Sending."}""", "complete"))
                     override fun release() {}
                 }
                 throw failure

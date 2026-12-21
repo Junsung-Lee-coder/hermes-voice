@@ -264,6 +264,7 @@ class PhoneSpeakerSink(
                             deadline?.let { main.removeCallbacks(it) }
                             tick?.let { main.removeCallbacks(it) }
                             if (devices.mediaSilent()) return fail(HeadsetText.VOLUME_ZERO)
+                            if (cue.beforeOffer?.invoke() == false) return fail("audio offer revoked")
                             if (runCatching { created.setMuted(false) }.isFailure) fail(HeadsetText.PLAYBACK_UNROUTED)
                         }
                         if (bound != null) {
@@ -289,7 +290,15 @@ class PhoneSpeakerSink(
                             main.postDelayed(limit, ROUTE_CONFIRM_MS)
                         }
                         try {
-                            created.play(file.absolutePath, onStarted = {
+                            fun startPlayer(onStarted: () -> Unit, onCompleted: () -> Unit, onError: (Int, Int) -> Unit) {
+                                val authorize = cue.beforeOffer
+                                if (bound == null && authorize != null) {
+                                    created.playAuthorized(file.absolutePath,
+                                        { continuation.isActive && !closed && authorize() },
+                                        { fail("audio offer revoked") }, onStarted, onCompleted, onError)
+                                } else created.play(file.absolutePath, onStarted, onCompleted, onError)
+                            }
+                            startPlayer(onStarted = {
                                 started = true
                                 evaluate()
                             }, onCompleted = {

@@ -27,7 +27,8 @@ class WatchLiveRelayRoboTest:PhoneRoboBase(){
     private var selected:WatchLiveWire.Packet?=null;private var sequence=0L
     @Before fun setup(){
         baseSetUp();app.live.monotonicMs={now};app.live.admission={app.live.admitted(it)}
-        app.settings.saveWatchSettings(WatchSettings(phoneLiveEnabled=false,watchLiveEnabled=true))
+        // This class's automatic continuation is about the origin microphone: the owner's late-reply opt-in. Its default OFF is LiveReturnR51's M06 and WatchLiveLateMicR53.
+        app.settings.saveWatchSettings(WatchSettings(phoneLiveEnabled=false,watchLiveEnabled=true,lateReplyLiveMic=true))
         val node=mockk<Node>();every{node.id}returns "watch-node"
         val info=mockk<CapabilityInfo>();every{info.nodes}returns setOf(node)
         val caps=mockk<CapabilityClient>();every{caps.getCapability(any(),any())}returns Tasks.forResult(info)

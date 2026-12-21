@@ -47,7 +47,8 @@ class CoreHarness(
     /** Added to the wall clock the wake claim leases run on, so a test can let time pass. */
     @Volatile var clockOffsetMs = 0L
     private val wiring = HermesVoiceCore.connect(HermesDashboardEndpoint.parse(fake.baseUrl), http, tokens, registry, settings,
-        voiceListener, clock = { System.currentTimeMillis() + clockOffsetMs }, laterScope = laterScope, laterWindowMs = laterWindowMs,
+        voiceListener, clock = { System.currentTimeMillis() + clockOffsetMs },
+        wakeClock = { System.nanoTime() / 1_000_000 + clockOffsetMs }, laterScope = laterScope, laterWindowMs = laterWindowMs,
         laterWork = laterWork, wakeListening = wakeListening, laterDeferMaxMs = laterDeferMaxMs,
         laterEnabled = { laterConsent.enabled }, ownership = ownership, laterSpeaker = laterSpeaker,
         runtimeSetupLimits = runtimeSetupLimits, replyAlerts = replyAlerts)

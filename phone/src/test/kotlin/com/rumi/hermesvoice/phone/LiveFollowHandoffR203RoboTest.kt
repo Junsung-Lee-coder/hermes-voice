@@ -16,8 +16,7 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 
 /**
- * PHONE-R2-03: observing a canonical final (actual FinalRecovery ordering) is not a Live handoff. Only an append the provider
- * acknowledged (context delivery, never "heard") hands it off, so recovery-before-idle cannot consume the late resume, and
+ * PHONE-R2-03: observing a canonical final (actual FinalRecovery ordering) is not a Live handoff. Only observed report output hands it off, so recovery-before-idle cannot consume the late resume, and
  * new arrivals use lossless raw pagination rather than the bounded initial context. Synthetic provider peer.
  */
 @RunWith(RobolectricTestRunner::class)
@@ -37,6 +36,7 @@ class LiveFollowHandoffR203RoboTest : PhoneRoboBase() {
             // The provider's documented context-delivery acknowledgement: it is not speech or playback evidence.
             if (acking && type.endsWith(".append")) receive?.invoke(JSONObject().put("type", type.removeSuffix(".append") + ".appended")
                 .put("event_id", "ack-" + j.getString("event_id")).put("client_event_id", j.getString("event_id")).put("start_ms", 0).put("end_ms", 1).toString())
+            if (acking) speakTestReport(j, receive)
             return true
         }
         override fun mute(muted: Boolean) { mic?.invoke(!muted) }
@@ -61,7 +61,9 @@ class LiveFollowHandoffR203RoboTest : PhoneRoboBase() {
             if (holdPoll == id && app.live.state.value.active) { holdPoll = null; pollEntered.countDown(); pollGate.await(15, TimeUnit.SECONDS) }
             0
         }
-        app.settings.saveWatchSettings(WatchSettings(phoneLiveEnabled = true))
+        // These resumes are about the microphone: the owner's late-reply opt-in, under current admission.
+        app.live.backgroundMicAdmitted = { true }
+        app.settings.saveWatchSettings(WatchSettings(phoneLiveEnabled = true, lateReplyLiveMic = true))
     }
     @After fun tearDown() { pollGate.countDown(); app.live.end(); settle(); baseTearDown() }
     private fun ready(target: String) {
@@ -95,17 +97,24 @@ class LiveFollowHandoffR203RoboTest : PhoneRoboBase() {
         assertTrue(fake.prompts.isEmpty()); assertEquals(0, fake.speakRequests.get())
     }
 
-    @Test fun anUnacknowledgedAppendIsNotAHandoffButAnAcknowledgedOneIsAndNeitherIsARead() {
+    @Test fun anUnacknowledgedAppendRemainsOwedAndObservedOutputSettlesIt() {
         val target = conversation("alpha")
         acking = false; ready(target)
+        val identity = requireNotNull(app.outputHandoff.identity(app.liveBodyScope(), target, null, "unacked"))
         fake.injectFinalRow(target, "unacked-final", 1_800_000_000.0, "unacked")
         assertTrue("the active call's own poll appends the arrival", await { media[0].spoken("unacked-final") == 1 })
         idleLive()
+        assertFalse("a silent append has no spoken receipt", app.outputHandoff.told(identity))
         acking = true
         assertTrue("without the provider's append acknowledgement the final is still owed to Live", await { media.size == 2 && app.live.state.value.ready })
-        assertTrue(await { media.last().spoken("unacked-final") == 1 })
-        idleLive(); reconcile(); settle()
-        assertEquals("an acknowledged handoff is not resumed again", 2, media.size)
+        assertTrue(await { media.last().spoken("unacked-final") == 1 && app.live.state.value.output.contains("unacked-final") })
+        assertFalse("the undelimited caption is still awaiting quiet", app.outputHandoff.told(identity))
+        // Advance the controller clock without pumping the scheduled quiet callback.
+        // The lifetime check itself must settle elapsed quiet and release the report hold.
+        idleLive()
+        assertTrue("the exact report has now settled", app.outputHandoff.told(identity))
+        reconcile(); settle()
+        assertEquals("a spoken report is not resumed again", 2, media.size)
         fake.injectFinalRow(target, "acked-final", 1_800_000_000.0, "acked")
         reconcile()
         assertTrue(await { media.size == 3 && media.last().spoken("acked-final") == 1 })

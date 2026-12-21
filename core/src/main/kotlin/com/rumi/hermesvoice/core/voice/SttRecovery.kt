@@ -22,7 +22,7 @@ data class SttRecoveryPolicy(
     fun backoffAfter(attempt: Int): Long = backoffMs.getOrElse(attempt - 1) { backoffMs.lastOrNull() ?: 0L }
 
     companion object {
-        const val BUDGET_MS = 180_000L
+        const val BUDGET_MS = 300_000L
         const val MAX_ATTEMPTS = 6
         val BACKOFF_MS = listOf(5_000L, 15_000L, 30_000L, 60_000L, 60_000L)
         const val MIN_ATTEMPT_MS = 3_000L

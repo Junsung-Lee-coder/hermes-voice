@@ -86,7 +86,7 @@ class VoiceTurnOrchestratorTest {
                 assertTrue(heard.any { it.isNotBlank() && text.contains(it) })
                 return ScriptedTurn(Channel<RecipientEvent>(Channel.UNLIMITED).apply {
                     trySend(RecipientEvent.Interim("thinking about routing"))
-                    trySend(RecipientEvent.Complete(routingReply, "complete"))
+                    trySend(RecipientEvent.Complete(SyntheticRouter.routedReply(routingReply, text), "complete"))
                 }, "streaming", true)
             }
             // the recipient prompt starts with the voice marker; the fixture keys on the words.
@@ -129,6 +129,67 @@ class VoiceTurnOrchestratorTest {
     private suspend fun waitFor(what: String, condition: () -> Boolean) {
         withTimeout(5_000) { while (!condition()) delay(5) }
         assertTrue(what, condition())
+    }
+
+    @Test fun aDuplicateOwnFinalStillHandsOffCanonicalCustody() = runBlocking {
+        destinationScripts[transcript] = Channel<RecipientEvent>(1).apply {
+            trySend(RecipientEvent.Complete("canonical final", "complete", 12, "same-final"))
+        }
+        val final = CompletableDeferred<com.rumi.hermesvoice.core.notify.FinalReply>()
+        val output = object : TurnOutput {
+            override fun accepted(request: VoiceTurnRequest, route: PlaybackRoute) {
+                route.accept(PlaybackTarget(request.origin, request.sink))
+            }
+            override suspend fun deliver(reply: AutomaticReply, play: suspend (Boolean, () -> Boolean, () -> Unit) -> Boolean) =
+                AutomaticReplyResult.DUPLICATE
+        }
+        val ns = "test-scope"
+        val core = VoiceTurnOrchestrator(speech, conversations, inputGate = passThrough,
+            config = { VoiceTurnConfig("router_session", allowlist, playback) }, turnOutput = output,
+            finalReply = { final.complete(it) }, replyNamespace = { ns })
+        assertTrue(core.run(request("duplicate-final", VoiceOrigin.PHONE)) is VoiceTurnOutcome.Completed)
+        val saved = withTimeout(5_000) { final.await() }
+        assertEquals(12L, saved.canonicalRowId)
+        assertEquals(ns, saved.namespace)
+        assertEquals("work_session", saved.storedSessionId)
+        assertTrue(saved.heard)
+        assertFalse(timeline.contains("speak:canonical final"))
+    }
+
+    @Test fun aMissingPlaybackRouteUsesTheRequestsOwnSinkForItsAck() = runBlocking {
+        val route = PlaybackRoute()
+        val output = object : TurnOutput {
+            override fun accepted(request: VoiceTurnRequest, route: PlaybackRoute) { route.clear() }
+            override suspend fun deliver(reply: AutomaticReply, play: suspend (Boolean, () -> Boolean, () -> Unit) -> Boolean) =
+                AutomaticReplyResult.TEXT
+        }
+        val core = VoiceTurnOrchestrator(speech, conversations, inputGate = passThrough,
+            config = { VoiceTurnConfig("router_session", allowlist, playback) }, turnOutput = output, playbackRoute = route)
+        core.run(request("missing-route", VoiceOrigin.WATCH))
+        assertTrue(timeline.contains("play:watch:ACK:Sending to work."))
+        assertTrue(timeline.contains("submit:work_session:$transcript"))
+    }
+
+    @Test fun outputAdmissionHookIgnoresRefusalsAndDuplicates() = runBlocking {
+        val admitted = mutableListOf<VoiceOrigin>()
+        val output = object : TurnOutput {
+            override fun accepted(request: VoiceTurnRequest, route: PlaybackRoute) {
+                admitted += request.origin
+                route.accept(PlaybackTarget(request.origin, request.sink))
+            }
+            override suspend fun deliver(reply: AutomaticReply, play: suspend (Boolean, () -> Boolean, () -> Unit) -> Boolean) =
+                if (play(false, { true }, {})) AutomaticReplyResult.PLAYED else AutomaticReplyResult.TEXT
+        }
+        val core = VoiceTurnOrchestrator(speech, conversations, inputGate = passThrough,
+            config = { VoiceTurnConfig("router_session", allowlist, playback) }, turnOutput = output,
+            admission = { if (it.turnId == "refused") "busy" else null })
+        val watch = VoiceOrigin.WATCH
+        core.run(request("refused",watch))
+        core.run(VoiceTurnRequest("targetless",watch,byteArrayOf(1),"audio/wav",sinkFor(watch),routing=TurnRouting.Direct(null)))
+        assertTrue(admitted.isEmpty())
+        core.run(request("accepted",VoiceOrigin.PHONE))
+        core.run(request("accepted",watch))
+        assertEquals(listOf(VoiceOrigin.PHONE),admitted)
     }
 
     @Test

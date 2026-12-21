@@ -26,6 +26,17 @@ class PendingSendsTest {
         assertTrue(left.isEmpty())
     }
 
+    @Test fun `a canonical row replaces an accepted send while its reply remains in flight`() {
+        val accepted = pending(1, "ok", delivered = true)
+        val submitting = pending(2, "ok")
+        val other = pending(3, "ok", session = "sB", delivered = true)
+        val history = listOf(row(10, "user", "ok"), row(11, "user", "ok"))
+        val active = setOf(1L, 2L, 3L)
+        assertEquals(listOf(submitting, other), PendingSends.reconcile(listOf(accepted, submitting, other), "sA", history, active))
+        val beforeAcceptance = accepted.copy(delivered = false)
+        assertEquals(listOf(beforeAcceptance, submitting, other), PendingSends.reconcile(listOf(beforeAcceptance, submitting, other), "sA", history, active))
+    }
+
     @Test fun `the same text already in history before the send does not claim it`() {
         val history = listOf(row(10, "user", "ok"), row(9, "assistant", "ok"))
         assertEquals(listOf(1L), ids(PendingSends.reconcile(listOf(pending(1, "ok", baseline = 10)), "sA", history)))

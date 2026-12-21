@@ -5,11 +5,13 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Looper
+import com.google.android.gms.tasks.TaskCompletionSource
 import com.google.android.gms.tasks.Tasks
 import com.google.android.gms.wearable.CapabilityClient
 import com.google.android.gms.wearable.CapabilityInfo
 import com.google.android.gms.wearable.ChannelClient
 import com.google.android.gms.wearable.DataClient
+import com.google.android.gms.wearable.DataItemBuffer
 import com.google.android.gms.wearable.MessageClient
 import com.google.android.gms.wearable.MessageEvent
 import com.google.android.gms.wearable.Node
@@ -178,8 +180,21 @@ class WatchFinalFailureRoboTest {
     }
 
     @Test fun K05_theWatchAsksThePhoneForWhatItMissedWhenItSeesThePhoneAgain() {
-        runBlocking { app.refreshPhoneReachable() }
-        assertTrue("a sync request went to the Phone node", await { sent.any { it.path == "/hv/v1/state/sync" && it.node == "phone-node" } })
+        val account = TaskCompletionSource<DataItemBuffer>()
+        val data = Wearable.getDataClient(app as Context)
+        every { data.getDataItems(Uri.parse("wear://phone-node${WatchLinkPaths.LIVE_ACCOUNT}")) } returns account.task
+        try {
+            runBlocking { app.refreshPhoneReachable() }
+            assertTrue("a sync request went to the Phone node", await { sent.any { it.path == "/hv/v1/state/sync" && it.node == "phone-node" } })
+            io.mockk.verify(atLeast = 1) { data.getDataItems(Uri.parse("wear://phone-node${WatchLinkPaths.LIVE_ACCOUNT}")) }
+            assertFalse("retained account refresh is still waiting", account.task.isComplete)
+            runBlocking { app.refreshPhoneReachable() }
+            idle(100)
+            assertEquals("one sync per reachable transition", 1, sent.count { it.path == WatchLinkPaths.STATE_SYNC })
+        } finally {
+            account.setException(IllegalStateException("synthetic account read failure"))
+            idle(100)
+        }
     }
 
     @Test fun K06_theWatchManifestStillDeliversTheStatePathToTheWatchListener() {

@@ -32,12 +32,13 @@ internal class LiveTextHistory(private val directory: File, private val clock: (
     private fun replace(source: File, target: File) {
         Files.move(source.toPath(),target.toPath(),StandardCopyOption.ATOMIC_MOVE,StandardCopyOption.REPLACE_EXISTING)
     }
-    private fun readBytes(): ByteArray {
+    private fun readBytes(recover: Boolean = true): ByteArray {
         if(!safe())throw IllegalStateException("private context path")
         val backup=File(directory,NAME+".bak")
-        if(backup.exists())replace(backup,base)
-        if(!base.exists())return ByteArray(0)
-        return base.inputStream().use { input ->
+        if (recover && backup.exists()) replace(backup, base)
+        val source = if (!recover && backup.exists()) backup else base
+        if (!source.exists()) return ByteArray(0)
+        return source.inputStream().use { input ->
             val out=ByteArrayOutputStream();val buffer=ByteArray(4096)
             while(true){val n=input.read(buffer);if(n<0)break;require(out.size()+n<=MAX_FILE_BYTES);out.write(buffer,0,n)}
             out.toByteArray()
@@ -65,16 +66,19 @@ internal class LiveTextHistory(private val directory: File, private val clock: (
         blocked = !runCatching { write("{}") }.getOrDefault(false)
         return !blocked
     }
-    private fun read(scope: String, selection: String, now: Long): List<Saved> {
+    private fun read(scope: String, selection: String, now: Long, recover: Boolean = true): List<Saved> {
         if(!base.exists() && !File(directory,NAME+".bak").exists())return emptyList()
-        val bytes=readBytes()
+        val bytes=readBytes(recover)
         val raw=Charsets.UTF_8.newDecoder().onMalformedInput(CodingErrorAction.REPORT).onUnmappableCharacter(CodingErrorAction.REPORT).decode(ByteBuffer.wrap(bytes)).toString()
         val tokener=JSONTokener(raw);val j=tokener.nextValue() as? JSONObject ?: error("context object")
         require(tokener.nextClean()=='\u0000')
         // {} is the durable purged state, not a restored identity.
         if(j.length()==0)return emptyList()
-        require(j.keys().asSequence().toSet()==setOf("v","scope","selection","messages") && j.get("v")==1)
+        require(j.keys().asSequence().toSet()==setOf("v","scope","selection","messages"))
         require(j.get("scope")==scope && j.get("selection")==selection)
+        // Version 1 mixed provider text and wake/recognition text without row provenance.
+        if (j.get("v") == 1) return emptyList()
+        require(j.get("v") == PROVIDER_ONLY_VERSION)
         val rows=j.getJSONArray("messages");require(rows.length()<=MAX_MESSAGES)
         var total=0
         val messages=(0 until rows.length()).map { i ->
@@ -89,6 +93,12 @@ internal class LiveTextHistory(private val directory: File, private val clock: (
         }
         return messages.filter { now-it.at<TTL_MS }
     }
+    /** Apply the same scope, TTL and format checks without promoting a backup or creating a lease. */
+    @Synchronized fun preview(scope: String, selection: String): List<LiveTextMessage> =
+        if (blocked) emptyList() else runCatching {
+            read(scope, selection, clock(), recover = false).map { it.message }
+        }.getOrDefault(emptyList())
+
     /** Caller supplies its already verified current login generation and selected-conversation context. */
     @Synchronized fun begin(scope: String, selection: String): Lease? {
         generation++
@@ -108,20 +118,33 @@ internal class LiveTextHistory(private val directory: File, private val clock: (
         if(blocked || lease.generation!=generation)return false
         val current=snapshot.filter { (it.role=="user"||it.role=="assistant") && it.text.isNotBlank() &&
             Charsets.UTF_8.newEncoder().canEncode(it.text) && it.text.toByteArray(Charsets.UTF_8).size<=MAX_TEXT_BYTES }
-        val rows=lease.previous.mapIndexed { i,m -> Saved(m,lease.timestamps[i]) } + current.map { Saved(it,lease.at) }
+        if (current.isEmpty()) return true
+        // Provider snapshot already assembles repeated fragments within each voice run.
+        val rows = recentRows(lease) + current.map { Saved(it, lease.at) }
         return saveRows(lease,rows)
+    }
+
+    @Synchronized fun recent(lease: Lease?): List<LiveTextMessage> =
+        if (lease == null || blocked || lease.generation != generation) emptyList()
+        else recentRows(lease).map { it.message }
+
+    private fun recentRows(lease: Lease): List<Saved> {
+        val now = clock()
+        return lease.previous.mapIndexed { i, message -> Saved(message, lease.timestamps[i]) }
+            .filter { it.at <= now && now - it.at < TTL_MS }
     }
     private fun saveRows(lease: Lease, rows: List<Saved>): Boolean {
         if(blocked || lease.generation!=generation)return false
         val now=clock()
         val kept=rows.filter { it.at<=now && now-it.at<TTL_MS }.takeLast(MAX_MESSAGES).toMutableList()
         while(kept.sumOf{it.message.text.toByteArray(Charsets.UTF_8).size}>MAX_TEXT_BYTES)kept.removeAt(0)
-        val j=JSONObject().put("v",1).put("scope",lease.scope).put("selection",lease.selection)
+        val j=JSONObject().put("v",PROVIDER_ONLY_VERSION).put("scope",lease.scope).put("selection",lease.selection)
             .put("messages",JSONArray().apply { kept.forEach { put(JSONObject().put("role",it.message.role).put("text",it.message.text).put("at",it.at)) } })
         if(!runCatching { write(j.toString()) }.getOrDefault(false)){blocked=true;generation++;return false}
         return true
     }
     companion object {
+        private const val PROVIDER_ONLY_VERSION = 2
         const val NAME="live_text_context_v1.json"
         const val MAX_MESSAGES=24
         const val MAX_TEXT_BYTES=8192

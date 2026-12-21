@@ -59,6 +59,10 @@ object WakeContract {
     /** How long a wake claim lasts without renewal (see [WakeAdmission]). */
     const val CLAIM_TTL_MS = 10_000L
 
+    /** Phone Live can spend time synchronously preparing a call before its 30 s media-admission
+     * deadline even starts. Allow up to two such intervals in total for the local start hold. */
+    const val LIVE_START_HOLD_MS = 60_000L
+
     /**
      * How long after "Listen on" starts selecting both devices the Phone still admits ONE claimless wake turn from a device that had
      * accepted it alone, before (see [WakeAdmission.settingsChanged]): recording, upload and queueing of one request.

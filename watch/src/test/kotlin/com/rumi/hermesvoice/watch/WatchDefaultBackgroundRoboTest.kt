@@ -1047,6 +1047,7 @@ class WatchDefaultBackgroundRoboTest {
         for (path in listOf(WatchLinkPaths.STATE, WatchLinkPaths.STOP)) {
             val event = mockk<com.google.android.gms.wearable.MessageEvent>()
             every { event.path } returns path
+            every { event.sourceNodeId } returns PHONE
             every { event.data } returns com.rumi.hermesvoice.core.watchlink.TurnStateMessage(old, "done", "old", true).encode()
             listener.onMessageReceived(event)
         }

@@ -1,5 +1,6 @@
 package com.rumi.hermesvoice.watch
 
+import com.rumi.hermesvoice.core.live.LiveLifetime
 import android.content.Context
 import android.media.AudioAttributes
 import android.media.MediaRecorder
@@ -18,6 +19,8 @@ interface WatchLiveMedia : AutoCloseable {
     fun mute(muted: Boolean)
     fun silence()
     fun output(enabled: Boolean)
+    /** OS interruption, independent of user Mute and terminal silence. Old leaf adapters fail quiet. */
+    fun focusPaused(paused:Boolean){if(paused){mute(true);output(false)}}
     fun observeActivity(listener: (Boolean) -> Unit) {}
     fun observeMicrophone(listener: (Boolean) -> Unit) {}
     /** Initial route negotiation only: true proves no Watch capture has been created or started. */
@@ -27,6 +30,8 @@ interface WatchLiveMedia : AutoCloseable {
     fun privateOutput(listener: ((com.rumi.hermesvoice.core.live.LivePcmFrame) -> Unit)?) {}
     /** Paired channel selects Phone-local output; explicit legacy peer fixtures retain sink suppression. */
     fun phoneOutput(){privateOutput{}}
+    /** Capture and transmission stop for good on this media; output and events go on. */
+    fun dropMicrophone(){mute(true)}
     /** R32: the setup step [connect] last entered, when the adapter reports its own (the setup observation only). */
     val setupStep:WatchLiveSetupStep? get()=null
 }
@@ -35,7 +40,7 @@ interface WatchLiveMedia : AutoCloseable {
  *  audio device module) on the Watch's OS default internet route as Android chose it, including the Phone-proxied Bluetooth uplink. It never
  *  requests or binds a network, holds no credential and makes no Phone audio; the Phone turns [connect]'s offer into the session. Chosen only
  *  by the Phone's direct open; NEVER a fallback for the paired relay, and a failure is never followed by one. */
-class WatchWebRtcMedia(private val context: Context) : WatchLiveMedia {
+class WatchWebRtcMedia(private val context: Context, private val listenOnly: Boolean = false) : WatchLiveMedia {
     @Volatile private var connectStep: WatchLiveSetupStep? = null
     override val setupStep: WatchLiveSetupStep? get() = connectStep
     private val closed = AtomicBoolean(false)
@@ -49,7 +54,7 @@ class WatchWebRtcMedia(private val context: Context) : WatchLiveMedia {
     @Volatile private var privateSink: ((com.rumi.hermesvoice.core.live.LivePcmFrame) -> Unit)? = null
     private val pcmSequence = java.util.concurrent.atomic.AtomicLong()
     private val remoteSink = AudioTrackSink { buffer,bits,rate,channels,frames,_ ->
-        if (!closed.get() && outputEnabled) privateSink?.let { consume ->
+        if (!closed.get() && outputEnabled && !interrupted) privateSink?.let { consume ->
             com.rumi.hermesvoice.core.live.WatchLivePcm.copy(buffer,bits,rate,channels,frames,pcmSequence.incrementAndGet())?.let { frame ->
                 samples(JavaAudioDeviceModule.AudioSamples(android.media.AudioFormat.ENCODING_PCM_16BIT,channels,rate,frame.pcm),false)
                 consume(frame)
@@ -61,7 +66,7 @@ class WatchWebRtcMedia(private val context: Context) : WatchLiveMedia {
         // decoded PCM must continue to reach its sink even though the Watch ADM writes zeros.
         if (listener != null) module?.setSpeakerMute(true)
         privateSink = listener
-        module?.setSpeakerMute(!outputEnabled || listener != null)
+        module?.setSpeakerMute(!outputEnabled || interrupted || listener != null)
     }
     private fun attachRemote(receiver: RtpReceiver) {
         val track = receiver.track() as? AudioTrack ?: return
@@ -79,10 +84,11 @@ class WatchWebRtcMedia(private val context: Context) : WatchLiveMedia {
     @Volatile private var inputMuted = false
     @Volatile private var silenced = false
     @Volatile private var outputEnabled = false
+    @Volatile private var interrupted = false
     private val lastActivity = java.util.concurrent.atomic.AtomicLong(0)
     override fun observeActivity(listener: (Boolean) -> Unit) { activity = listener }
     private fun samples(samples: JavaAudioDeviceModule.AudioSamples, input: Boolean) {
-        if (closed.get() || (input && inputMuted) || (!input && !outputEnabled) || samples.audioFormat != android.media.AudioFormat.ENCODING_PCM_16BIT) return
+        if (closed.get() || interrupted || (input && inputMuted) || (!input && !outputEnabled) || samples.audioFormat != android.media.AudioFormat.ENCODING_PCM_16BIT) return
         val data = samples.data
         if (data.size < 2) return
         var energy = 0L
@@ -92,7 +98,7 @@ class WatchWebRtcMedia(private val context: Context) : WatchLiveMedia {
         if (now - previous >= 250 && lastActivity.compareAndSet(previous, now)) activity?.invoke(input)
     }
 
-    override suspend fun connect(signal: suspend (String) -> String, event: (String) -> Unit) = withTimeout(60_000) {
+    override suspend fun connect(signal: suspend (String) -> String, event: (String) -> Unit) = withTimeout(LiveLifetime.CONNECT_MS) {
         connectStep = WatchLiveSetupStep.DIRECT_NETWORK
         check(!closed.get()); deliver = event
         // The OS default network exactly as Android chose it (Bluetooth via the Phone, Wi-Fi or LTE: any transport), validated for internet.
@@ -105,21 +111,27 @@ class WatchWebRtcMedia(private val context: Context) : WatchLiveMedia {
         PeerConnectionFactory.initialize(PeerConnectionFactory.InitializationOptions.builder(context.applicationContext)
             .setEnableInternalTracer(false).setInjectableLogger({ _, _, _ -> }, Logging.Severity.LS_VERBOSE).createInitializationOptions())
         check(!closed.get())
-        module = JavaAudioDeviceModule.builder(context.applicationContext)
+        val builder = JavaAudioDeviceModule.builder(context.applicationContext)
             .setAudioSource(MediaRecorder.AudioSource.VOICE_COMMUNICATION)
             .setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
                 .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build())
             .setUseHardwareAcousticEchoCanceler(JavaAudioDeviceModule.isBuiltInAcousticEchoCancelerSupported())
             .setUseHardwareNoiseSuppressor(JavaAudioDeviceModule.isBuiltInNoiseSuppressorSupported())
             .setAudioRecordStateCallback(object : JavaAudioDeviceModule.AudioRecordStateCallback {
-                override fun onWebRtcAudioRecordStart() { if (!closed.get()) microphone?.invoke(true) }
+                override fun onWebRtcAudioRecordStart() { if (!closed.get()) microphone?.invoke(!interrupted && !inputMuted && !silenced) }
                 override fun onWebRtcAudioRecordStop() { if (!closed.get()) microphone?.invoke(false) }
             })
             .setSamplesReadyCallback { samples(it, true) }
             .setPlaybackSamplesReadyCallback { samples(it, false) }
-            .setEnableVolumeLogger(false).setStopRecordingOnMute(true).createAudioDeviceModule()
+            .setEnableVolumeLogger(false).setStopRecordingOnMute(true)
+        // Output only: zero PCM through the pinned external input, so this peer never creates an AudioRecord.
+        val silence = com.rumi.hermesvoice.core.live.LiveSilence()
+        if (listenOnly) builder.setSampleRate(48000).setInputSampleRate(48000).setUseStereoInput(false).setUseStereoOutput(false)
+            .setAudioBufferCallback { buffer, _, _, _, _, _ -> silence.fill(buffer) }
+        module = builder.createAudioDeviceModule()
+        if (listenOnly) { inputMuted = true; micDropped = true; module!!.setAudioRecordEnabled(false) }
         module!!.setSpeakerMute(true) // controller positively confirms the output route before unmute.
-        module!!.setMicrophoneMute(inputMuted) // a Mute received before media admission is the real capture state from the start.
+        module!!.setMicrophoneMute(inputMuted || interrupted) // user Mute and OS interruption both gate admission
         factory = PeerConnectionFactory.builder().setAudioDeviceModule(module).createPeerConnectionFactory()
         val config = PeerConnection.RTCConfiguration(emptyList()).apply { sdpSemantics = PeerConnection.SdpSemantics.UNIFIED_PLAN }
         peer = factory!!.createPeerConnection(config, object : PeerConnection.Observer {
@@ -144,7 +156,7 @@ class WatchWebRtcMedia(private val context: Context) : WatchLiveMedia {
             mandatory.add(MediaConstraints.KeyValuePair("googNoiseSuppression", "true"))
         })
         input = factory!!.createAudioTrack("hermes-live-input", source)
-        input!!.setEnabled(!inputMuted)
+        input!!.setEnabled(!inputMuted && !interrupted)
         peer!!.addTrack(input, listOf("hermes-live"))
         data = peer!!.createDataChannel("oai-events", DataChannel.Init()).also { channel ->
             channel.registerObserver(object : DataChannel.Observer {
@@ -163,12 +175,16 @@ class WatchWebRtcMedia(private val context: Context) : WatchLiveMedia {
             override fun onCreateFailure(error: String) { offer.completeExceptionally(IllegalStateException("WebRTC offer failed")) }
         }, MediaConstraints())
         setDescription(local = true, offer.await())
-        withTimeout(12_000) { ice.await() }
+        withTimeout(LiveLifetime.ICE_MS) { ice.await() }
         check(!closed.get())
         val local = peer!!.localDescription.description
+        connectStep = WatchLiveSetupStep.ANSWER
         val answer = signal(local) // ONCE; never retry creation after uncertainty.
+        connectStep = WatchLiveSetupStep.DIRECT_ANSWER_RECEIVED
         check(!closed.get())
+        connectStep = WatchLiveSetupStep.DIRECT_REMOTE_DESCRIPTION
         setDescription(local = false, SessionDescription(SessionDescription.Type.ANSWER, answer))
+        connectStep = WatchLiveSetupStep.DIRECT_REMOTE_DESCRIPTION_APPLIED
         // WebRTC starts at negotiation. No WebSocket-only session.start is sent.
     }
     private suspend fun setDescription(local: Boolean, sdp: SessionDescription) {
@@ -187,13 +203,24 @@ class WatchWebRtcMedia(private val context: Context) : WatchLiveMedia {
         return !closed.get() && channel.state() == DataChannel.State.OPEN && channel.bufferedAmount() < 65536 &&
             channel.send(DataChannel.Buffer(ByteBuffer.wrap(json.toByteArray(Charsets.UTF_8)), false))
     }
+    private var micDropped = false
+    override fun dropMicrophone() { mute(true); micDropped = true }
     override fun mute(muted: Boolean) {
-        if (silenced && !muted) return // B: nothing reopens this peer's capture after its Stop, not even a state already on its way.
+        if ((silenced || micDropped) && !muted) return // B: nothing reopens this peer's capture after its Stop, not even a state already on its way.
         inputMuted = muted
-        input?.setEnabled(!muted)
-        module?.setMicrophoneMute(muted) // stopRecordingOnMute closes the native capture path too.
+        input?.setEnabled(!muted && !interrupted)
+        module?.setMicrophoneMute(muted || interrupted) // stopRecordingOnMute closes the native capture path too.
     }
-    override fun output(enabled: Boolean) { outputEnabled = enabled; module?.setSpeakerMute(!enabled || privateSink != null) }
+    override fun output(enabled: Boolean) { outputEnabled = enabled; module?.setSpeakerMute(!enabled || interrupted || privateSink != null); peer?.setAudioPlayout(enabled && !interrupted && !silenced) }
+    override fun focusPaused(paused: Boolean) {
+        if (closed.get() || silenced || interrupted == paused) return
+        interrupted = paused
+        input?.setEnabled(!inputMuted && !paused && !micDropped)
+        module?.setMicrophoneMute(inputMuted || paused || micDropped)
+        module?.setSpeakerMute(paused || !outputEnabled || privateSink != null)
+        peer?.setAudioPlayout(!paused && outputEnabled)
+        if (paused) microphone?.invoke(false)
+    }
     override fun silence() { silenced = true; outputEnabled = false; mute(true); module?.setSpeakerMute(true); peer?.setAudioPlayout(false); peer?.setAudioRecording(false) }
     override fun close() {
         if (!closed.compareAndSet(false, true)) return

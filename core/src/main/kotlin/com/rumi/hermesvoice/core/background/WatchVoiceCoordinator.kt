@@ -399,6 +399,12 @@ class WatchVoiceCoordinator(
         sync()
     }
 
+    /** A later reply holds this Watch's speaker with no microphone: the open window stops listening; an episode under way goes on. */
+    fun onPlaybackBusy() {
+        presence.onPlaybackBusy()
+        sync()
+    }
+
     fun onIdle() {
         if (disarmPending && !host.recordingActive()) {
             disarmPending = false

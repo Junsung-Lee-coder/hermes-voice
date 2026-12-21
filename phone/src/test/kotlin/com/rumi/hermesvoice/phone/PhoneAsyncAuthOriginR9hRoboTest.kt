@@ -32,11 +32,9 @@ class PhoneAsyncAuthOriginR9hRoboTest : PhoneNavRoboBase() {
     private val ref=AttachmentRef(RefKind.FILE,"/synthetic/r9h.txt","r9h.txt")
     private fun listJob(m: PhoneViewModel)=PhoneViewModel::class.java.getDeclaredField("listJob").also { it.isAccessible=true }.get(m) as? Job
     private fun viewerJob(m: PhoneViewModel)=PhoneViewModel::class.java.getDeclaredField("viewerJob").also { it.isAccessible=true }.get(m) as? Job
-    private fun sendJob(m: PhoneViewModel): Job {
-        val before=app.appScope.coroutineContext[Job]!!.children.toSet()
-        m.setDraft("synthetic r9h text");m.send()
-        return app.appScope.coroutineContext[Job]!!.children.single { it !in before }
-    }
+    /** R102 (Native88 C01): the completion of this send's own exact request by causal identity ([exactSendOf]: its request id until the
+     * application's send custody releases it), not "the only new application-scope child", which other concurrent work can break. */
+    private fun sendJob(m: PhoneViewModel): Job = exactSendOf(app, m, "synthetic r9h text")
     private fun signInB(m: PhoneViewModel, b: String): HermesBearerSession {
         m.signOut()
         fake.rows.keys.filter { it!=b }.forEach { fake.setCreatedSource(it,"discord") }
@@ -124,6 +122,8 @@ class PhoneAsyncAuthOriginR9hRoboTest : PhoneNavRoboBase() {
         if(!preview && !loss) fake.scripts[a]={ listOf(com.rumi.hermesvoice.core.FakeHermesDashboard.complete("current exact answer")) }
         val job=if(preview) { openStoredAttachmentFixture(fake,m,a,ref);viewerJob(m)!! } else sendJob(m)
         waitFor("current caller completes") { job.isCompleted };settle()
+        // R124 (R121 F14): the exact request's observer must have completed normally (its send really finished), never by a timeout.
+        if(!preview) assertFalse("the exact request completed normally",job.isCancelled)
         assertEquals(1,fake.refreshes)
         if(loss) {
             assertNull(app.tokens.load());assertFalse("genuine current auth loss still invalidates",m.state.value.signedIn)

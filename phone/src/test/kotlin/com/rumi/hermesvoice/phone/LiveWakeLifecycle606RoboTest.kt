@@ -36,9 +36,6 @@ class LiveWakeLifecycle606RoboTest:PhoneRoboBase(){
         shadowOf(app.getSystemService(PowerManager::class.java)).setIsInteractive(true)
         app.settings.saveWatchSettings(WatchSettings(wakeLocation=WakeLocation.BOTH,wakePatterns="루미",phoneLiveEnabled=true,
             phoneBackgroundWakeEnabled=true,phoneBackgroundWakeScreenOffEnabled=true,liveIdleSeconds=2))
-        // The actual coordinator uses wall time by default. Bind its lease clock to the Android
-        // clock driven below, not a different fake clock whose expiry never reaches production.
-        WakeAdmission::class.java.getDeclaredField("clock").apply{isAccessible=true}.set(admission,{SystemClock.elapsedRealtime()})
         app.live.monotonicMs={SystemClock.elapsedRealtime()}
         app.live.routeFactory={object:LiveRoute{override fun open()=true;override fun valid()=true;override fun close(){}}}
         app.live.transportFactory={object:LiveTransport{

@@ -2,12 +2,14 @@ package com.rumi.hermesvoice.core
 
 import com.rumi.hermesvoice.core.auth.*
 import com.rumi.hermesvoice.core.net.*
+import com.rumi.hermesvoice.core.live.LiveStartupBudget
 import com.rumi.hermesvoice.core.settings.WatchSettings
 import kotlinx.coroutines.runBlocking
 import okhttp3.OkHttpClient
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import org.json.JSONObject
+import org.json.JSONArray
 import org.junit.Test
 import org.junit.Assert.*
 
@@ -26,16 +28,28 @@ class LiveContractTest {
         val server=MockWebServer(); server.start()
         try {
             val tokens=InMemoryHermesTokenStore(); tokens.save(HermesBearerSession("synthetic-at","synthetic-rt",null,"basic","test"))
-            val client=HermesDashboardClient(HermesDashboardEndpoint.parse(server.url("/").toString()),OkHttpClient(),tokens)
+            val counts = mutableListOf<LivePostHistoryCounts>()
+            val client = HermesDashboardClient(HermesDashboardEndpoint.parse(server.url("/").toString()),
+                OkHttpClient(), tokens, livePostHistoryCounts = { counts.add(it) })
+            val history = JSONArray()
+                .put(LiveStartupBudget.message("developer", "Synthetic prompt"))
+                .put(LiveStartupBudget.message("user", "파란 사과"))
+                .put(LiveStartupBudget.message("assistant", "황금 열쇠"))
+                .put(LiveStartupBudget.message("assistant", "황금　열쇠"))
             val offer="v=0\r\no=synthetic\r\n"; val answer="v=0\r\na=synthetic\r\n"
             server.enqueue(MockResponse().setHeader("Content-Type","application/json").setBody(JSONObject().put("ok",true).put("session",JSONObject().put("id","p"))
                 .put("transport",JSONObject().put("type","webrtc").put("sdp",answer)).toString()))
-            assertEquals("p" to answer, client.createLiveSession(offer))
+            val created = client.createLiveSession(offer, history)
+            assertEquals("p", created.id)
+            assertEquals(answer, created.sdp)
+            assertEquals(com.rumi.hermesvoice.core.live.LiveDialect.FRAMELESS, created.dialect)
             val request=server.takeRequest()
             assertEquals("/api/audio/voice-live/session", request.requestUrl!!.encodedPath)
             assertEquals("Bearer synthetic-at",request.getHeader("Authorization"))
             val j=JSONObject(request.body.readUtf8()); assertEquals(offer,j.getString("sdp"))
             assertEquals(setOf("sdp","history"),j.keySet())
+            assertEquals(history.toString(), j.getJSONArray("history").toString())
+            assertEquals(listOf(LivePostHistoryCounts(1, 1, 2, 1)), counts)
         } finally { server.shutdown() }
     }
     @Test fun noAuthOrMalformedAnswerDoesNotInventAConnectionOrRetry() = runBlocking {

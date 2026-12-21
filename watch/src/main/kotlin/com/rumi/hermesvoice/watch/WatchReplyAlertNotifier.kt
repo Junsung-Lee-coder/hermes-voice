@@ -95,6 +95,52 @@ class WatchReplyAlertNotifier(private val context: Context) : ReplyAlertPort {
         return channel == null || channel.importance != NotificationManager.IMPORTANCE_NONE
     }
 
+    internal fun dismissProactive(): Boolean =
+        runCatching {
+            val manager = context.getSystemService(NotificationManager::class.java) ?: return false
+            for (posted in manager.activeNotifications)
+                if (posted.id == NOTIFICATION_ID && posted.tag?.endsWith("#proactive") == true)
+                    manager.cancel(posted.tag, posted.id)
+            true
+        }.getOrDefault(false)
+
+    internal fun canShowProactive(quiet: Boolean): Boolean = runCatching {
+        context.getSystemService(NotificationManager::class.java)?.let { allowed(it, quiet) } == true
+    }.getOrDefault(false)
+
+    internal fun hasProactive(identity: String): Boolean? = runCatching {
+        context.getSystemService(NotificationManager::class.java)?.activeNotifications?.any {
+            it.id == NOTIFICATION_ID && it.tag == identity
+        }
+    }.getOrNull()
+
+    internal enum class ProactiveResult { POSTED, REFUSED, UNKNOWN }
+
+    internal fun showProactive(identity: String, text: String, quiet: Boolean): Boolean =
+        postProactive(identity, text, quiet) == ProactiveResult.POSTED
+
+    internal fun postProactive(identity: String, text: String, quiet: Boolean): ProactiveResult {
+        val manager = context.getSystemService(NotificationManager::class.java) ?: return ProactiveResult.REFUSED
+        var attempted = false
+        return try {
+            val channel = if (quiet) ReplyAlertContent.QUIET_CHANNEL_ID else ReplyAlertContent.CHANNEL_ID
+            val publicVersion = NotificationCompat.Builder(context, channel).setSmallIcon(R.drawable.ic_stat_voice)
+                .setContentTitle(ReplyAlertContent.PUBLIC_TITLE).setContentText(ReplyAlertContent.PUBLIC_BODY).build()
+            val builder = NotificationCompat.Builder(context, channel).setSmallIcon(R.drawable.ic_stat_voice)
+                .setContentTitle("Hermes message").setContentText(text)
+                .setStyle(NotificationCompat.BigTextStyle().bigText(text)).setLocalOnly(true).setOnlyAlertOnce(true)
+                .setVisibility(NotificationCompat.VISIBILITY_PRIVATE).setPublicVersion(publicVersion)
+                .setCategory(NotificationCompat.CATEGORY_MESSAGE)
+                .setPriority(if (quiet) NotificationCompat.PRIORITY_LOW else NotificationCompat.PRIORITY_DEFAULT)
+            if (quiet) builder.setSilent(true)
+            val notification = builder.build()
+            if (!allowed(manager, quiet)) return ProactiveResult.REFUSED
+            attempted = true
+            manager.notify(identity, NOTIFICATION_ID, notification)
+            ProactiveResult.POSTED
+        } catch (_: RuntimeException) { if (attempted) ProactiveResult.UNKNOWN else ProactiveResult.REFUSED }
+    }
+
     private fun build(alert: ReplyAlert, quiet: Boolean): Notification {
         val channelId = if (quiet) ReplyAlertContent.QUIET_CHANNEL_ID else ReplyAlertContent.CHANNEL_ID
         val open = PendingIntent.getActivity(context, alert.identity.hashCode(), openIntent(context, alert),

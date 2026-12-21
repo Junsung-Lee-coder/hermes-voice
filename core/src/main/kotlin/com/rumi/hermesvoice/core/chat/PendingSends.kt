@@ -37,7 +37,8 @@ object PendingSends {
      * and a send without text takes one still-unclaimed row that holds only attachment references after the text sends have taken
      * theirs. A row never claims by text alone: rows at or before the baseline, other roles and other conversations are ignored.
      */
-    fun reconcile(list: List<PendingSend>, sessionId: String, history: List<HistoryMessage>): List<PendingSend> {
+    fun reconcile(list: List<PendingSend>, sessionId: String, history: List<HistoryMessage>,
+                  inFlight: Set<Long> = emptySet()): List<PendingSend> {
         val rows = history.filter { it.role == "user" }.sortedBy { it.rowId }
         if (rows.isEmpty()) return list
         val claimed = HashSet<Long>()
@@ -53,7 +54,10 @@ object PendingSends {
                         else row.text.isNotBlank() && normalise(withoutReferences(row.text)).isEmpty()
                 } ?: continue
                 claimed += row.rowId
-                resolved += pending.send.id
+                // Keep an active submit's projection until its acceptance is observed.
+                // Once accepted, the canonical user row replaces it even while the
+                // application still owns the outstanding assistant reply.
+                if (pending.delivered || pending.send.id !in inFlight) resolved += pending.send.id
             }
         }
         return if (resolved.isEmpty()) list else list.filterNot { it.send.sessionId == sessionId && it.send.id in resolved }

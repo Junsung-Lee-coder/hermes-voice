@@ -1,5 +1,6 @@
 package com.rumi.hermesvoice.core
 
+import com.rumi.hermesvoice.core.sessions.RouterKind
 import com.rumi.hermesvoice.core.sessions.AppSources
 import com.rumi.hermesvoice.core.sessions.OwnedRole
 import com.rumi.hermesvoice.core.sessions.OwnedSession
@@ -76,7 +77,7 @@ class RouterModelAndNewSessionTest {
     }
 
     private fun createsOf(h: CoreHarness, source: String) =
-        h.fake.rpcLog.toList().filter { it.optString("method") == "session.create" && it.getJSONObject("params").optString("source") == source }
+        h.fake.rpcLog.toList().filter { it.optString("method") == "session.create" && it.getJSONObject("params").getBoolean("hidden") == (source == AppSources.ROUTER) }
             .map { it.getJSONObject("params") }
 
     private fun configSets(h: CoreHarness) = h.fake.rpcLog.toList().filter { it.optString("method") == "config.set" }.map { it.getJSONObject("params") }
@@ -92,9 +93,9 @@ class RouterModelAndNewSessionTest {
             val router = createsOf(h, AppSources.ROUTER).single()
             assertEquals("gpt-5.6-luna", router.optString("model"))
             assertEquals("openai-codex", router.optString("provider"))
-            assertEquals("low", router.optString("reasoning_effort"))
+            assertEquals("low", router.optString("reasoning"))
             val recipient = createsOf(h, AppSources.CONVERSATION).single()
-            assertFalse("a recipient never gets the router's model", recipient.has("model") || recipient.has("reasoning_effort") || recipient.has("provider"))
+            assertFalse("a recipient never gets the router's model", recipient.has("model") || recipient.has("reasoning") || recipient.has("provider"))
             val routerId = h.registry.router()!!.storedSessionId
             val made = h.registry.all().single { it.role == OwnedRole.CONVERSATION }.storedSessionId
             assertEquals(luna, h.fake.turnModels.first { it.first == routerId }.second)
@@ -109,9 +110,9 @@ class RouterModelAndNewSessionTest {
     @Test
     fun `an existing router is switched once, session-scoped, read back, and never touches the profile's config`() {
         CoreHarness().use { h ->
-            val old = h.fake.addStoredSession(AppSources.ROUTER, "Hermes Voice router", hidden = true) { listOf(FakeHermesDashboard.complete(create)) }
+            val old = h.fake.addStoredSession(AppSources.CANONICAL_ROUTER, "Hermes Voice router", hidden = true) { listOf(FakeHermesDashboard.complete(create)) }
             h.registry.put(OwnedSession(old, OwnedRole.ROUTER, "Hermes Voice router", "", "", archived = false, createdAtMs = 1,
-                contract = RoutingContract.VERSION))
+                contract = RoutingContract.VERSION, locallyCreated = true, routerKind = RouterKind.GUI))
             val turn = phoneTurn(h, "rm-0002")
             assertTrue("${turn.outcome}", turn.outcome is VoiceTurnOutcome.Completed)
             assertEquals("the existing router is kept, not replaced", old, h.registry.router()!!.storedSessionId)
@@ -134,9 +135,9 @@ class RouterModelAndNewSessionTest {
         for (behaviour in listOf("error", "confirm", "deferred")) {
             CoreHarness().use { h ->
                 h.fake.modelSwitchBehavior = { behaviour }
-                val old = h.fake.addStoredSession(AppSources.ROUTER, "Hermes Voice router", hidden = true) { listOf(FakeHermesDashboard.complete(create)) }
+                val old = h.fake.addStoredSession(AppSources.CANONICAL_ROUTER, "Hermes Voice router", hidden = true) { listOf(FakeHermesDashboard.complete(create)) }
                 h.registry.put(OwnedSession(old, OwnedRole.ROUTER, "Hermes Voice router", "", "", archived = false, createdAtMs = 1,
-                    contract = RoutingContract.VERSION))
+                    contract = RoutingContract.VERSION, locallyCreated = true, routerKind = RouterKind.GUI))
                 val turn = phoneTurn(h, "rm-fail-$behaviour")
                 val outcome = turn.outcome
                 assertTrue("$behaviour: $outcome", outcome is VoiceTurnOutcome.NotDelivered && outcome.reason.contains("router model"))
@@ -150,9 +151,9 @@ class RouterModelAndNewSessionTest {
     @Test
     fun `a switch cut off by a dropped connection fails visibly, and the next request reconnects and switches once`() {
         CoreHarness().use { h ->
-            val old = h.fake.addStoredSession(AppSources.ROUTER, "Hermes Voice router", hidden = true) { listOf(FakeHermesDashboard.complete(create)) }
+            val old = h.fake.addStoredSession(AppSources.CANONICAL_ROUTER, "Hermes Voice router", hidden = true) { listOf(FakeHermesDashboard.complete(create)) }
             h.registry.put(OwnedSession(old, OwnedRole.ROUTER, "Hermes Voice router", "", "", archived = false, createdAtMs = 1,
-                contract = RoutingContract.VERSION))
+                contract = RoutingContract.VERSION, locallyCreated = true, routerKind = RouterKind.GUI))
             h.fake.modelSwitchBehavior = { "drop" }
             val first = phoneTurn(h, "rm-drop-1").outcome
             assertTrue("$first", first is VoiceTurnOutcome.NotDelivered && first.reason.contains("router model"))
@@ -189,11 +190,13 @@ class RouterModelAndNewSessionTest {
         assertTrue(port.contains("--provider \$provider --reasoning \$reasoningEffort --session"))
         assertFalse("never the reasoning key", port.contains(""".put("key", "reasoning")"""))
         val sessions = root.resolve("core/src/main/kotlin/com/rumi/hermesvoice/core/sessions/AppSessions.kt").readText()
-        assertEquals(1, Regex("conversations\\.ensureRuntime\\(").findAll(sessions).count())
+        assertEquals(2, Regex("conversations\\.ensureRuntime\\(").findAll(sessions).count())
         assertTrue(sessions.contains("conversations.ensureRuntime(router.storedSessionId, spec)"))
-        assertEquals("only the router is created with a runtime", 1,
-            Regex("hidden = (true|false), spec\\)").findAll(sessions).count())
-        assertTrue(sessions.contains("conversations.create(AppSources.ROUTER, \"Hermes Voice router\", RoutingContract.ROUTER_SEED, hidden = true, spec)"))
+        assertTrue(sessions.contains("conversations.ensureRuntime(result.storedSessionId, spec)"))
+        assertTrue(sessions.contains("conversations.createRouter(request, routerRuntime, fallback = false"))
+        assertTrue(sessions.lineSequence().filter { it.contains("conversations.create(") }.all {
+            it.contains("AppSources.CONVERSATION") && !it.contains("routerRuntime")
+        })
     }
 
     // ── B: a turn that fails before it starts ──────────────────────────────────────────────────

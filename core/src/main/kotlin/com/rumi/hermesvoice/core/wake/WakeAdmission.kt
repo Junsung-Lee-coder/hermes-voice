@@ -2,8 +2,15 @@ package com.rumi.hermesvoice.core.wake
 
 import com.rumi.hermesvoice.core.VoiceOrigin
 import com.rumi.hermesvoice.core.settings.WatchSettings
+import java.io.Closeable
 import java.nio.charset.StandardCharsets
+import java.security.MessageDigest
 import org.json.JSONObject
+
+/** Short correlation tag for wake diagnostics, shared by the coordinator and its callers. */
+fun wakeDiagnosticTag(id: String?): String = if (id.isNullOrEmpty()) "-" else
+    MessageDigest.getInstance("SHA-256").digest(id.toByteArray(StandardCharsets.UTF_8)).take(4)
+        .joinToString("") { (it.toInt() and 0xff).toString(16).padStart(2, '0') }
 
 /** A device's request to own the current wake episode. [nodeId] is filled in by the Phone from the transport, never by the claimant. */
 data class WakeClaim(
@@ -80,14 +87,29 @@ interface WakeEpochStore {
  *   same spoken phrase. A window opened afterwards is a new episode. No time window is involved.
  */
 class WakeAdmission(
+    /** Local monotonic milliseconds for lease and accepted-alone intervals. */
     private val clock: () -> Long,
     private val settings: () -> WatchSettings,
     private val ttlMs: Long = WakeContract.CLAIM_TTL_MS,
     private val epochs: WakeEpochStore? = null,
     /** Told of each admitted wake request, outside the lock: e.g. to let the other device close a window that can no longer answer. */
     private val onAnswered: (WakeEpisode) -> Unit = {},
+    /** Metadata-only diagnostic sink, invoked in lease decision order under the lock. */
+    private val diagnostic: ((String) -> Unit)? = null,
+    /** Wall time for log correlation only. No lease deadline is persisted or sent to a device. */
+    private val wallClock: () -> Long = System::currentTimeMillis,
 ) {
-    private class Lease(val claim: WakeClaim, var expiresAtMs: Long)
+    /** The capability for one Live start on one lease. Revocation also releases its base claim. */
+    class LiveStartHold internal constructor(private val finish: (LiveStartHold, Boolean) -> Unit) : Closeable {
+        override fun close() = finish(this, false)
+        fun revoke() = finish(this, true)
+    }
+
+    private class Lease(val claim: WakeClaim, var expiresAtMs: Long) {
+        var startHold: LiveStartHold? = null
+        var startHeldUntilMs: Long? = null
+        fun effectiveExpiry(): Long = maxOf(expiresAtMs, startHeldUntilMs ?: expiresAtMs)
+    }
 
     private val lock = Any()
     private var lease: Lease? = null
@@ -110,15 +132,24 @@ class WakeAdmission(
 
     private fun decide(claim: WakeClaim): ClaimVerdict {
         val current = settings()
-        if (!current.mayListen(claim.origin)) return ClaimVerdict.NOT_LISTENING
-        if (current.revision != claim.settingsRevision) return ClaimVerdict.STALE_SETTINGS
+        if (!current.mayListen(claim.origin)) return ClaimVerdict.NOT_LISTENING.also {
+            trace("claim_refused", it.name, claim.origin, claim.nodeId, claim.claimId)
+        }
+        if (current.revision != claim.settingsRevision) return ClaimVerdict.STALE_SETTINGS.also {
+            trace("claim_refused", it.name, claim.origin, claim.nodeId, claim.claimId)
+        }
         val now = clock()
         expire(now)
         val held = lease
         if (held != null) {
-            if (!sameDevice(held.claim, claim.origin, claim.nodeId)) return ClaimVerdict.HELD_BY_OTHER
+            if (!sameDevice(held.claim, claim.origin, claim.nodeId)) return ClaimVerdict.HELD_BY_OTHER.also {
+                trace("claim_refused", it.name, claim.origin, claim.nodeId, claim.claimId, now = now)
+            }
             if (held.claim.claimId == claim.claimId) {
+                val previousExpiry = held.effectiveExpiry()
                 held.expiresAtMs = now + ttlMs
+                trace("claim_refresh", ClaimVerdict.GRANTED.name, claim.origin, claim.nodeId, claim.claimId,
+                    now = now, beforeExpiresAtMs = previousExpiry)
                 return ClaimVerdict.GRANTED
             }
             // The same device started a new episode: its own earlier claim is revoked.
@@ -127,10 +158,14 @@ class WakeAdmission(
             // Its window was listening when a request was admitted: the phrase it heard has been answered.
             val last = lastAnswered
             val byOther = last != null && claim.epoch == last.epoch - 1 && !(last.origin == claim.origin && last.nodeId == claim.nodeId)
-            return if (byOther) ClaimVerdict.HELD_BY_OTHER else ClaimVerdict.STALE_WINDOW
+            return (if (byOther) ClaimVerdict.HELD_BY_OTHER else ClaimVerdict.STALE_WINDOW).also {
+                trace("claim_refused", it.name, claim.origin, claim.nodeId, claim.claimId, now = now)
+            }
         }
         lease = Lease(claim, now + ttlMs)
         acceptedAlone.remove(claim.origin)
+        trace(if (held == null) "claim_grant" else "claim_replace", ClaimVerdict.GRANTED.name,
+            claim.origin, claim.nodeId, claim.claimId, before = held, now = now)
         return ClaimVerdict.GRANTED
     }
 
@@ -139,6 +174,11 @@ class WakeAdmission(
      * When "Listen on" starts selecting both devices, each device the previous settings listened on may hold a request it accepted alone.
      */
     fun settingsChanged(before: WatchSettings, after: WatchSettings): Unit = synchronized(lock) {
+        lease?.takeIf { it.startHeldUntilMs != null && it.claim.settingsRevision != after.revision }?.let { held ->
+            val now = clock()
+            dropStaleHold(held, after.revision, now)
+            expire(now)
+        }
         if (!after.arbitrationRequired) return acceptedAlone.clear()
         if (before.revision <= 0 || before.arbitrationRequired) return
         val until = clock() + WakeContract.ACCEPTED_ALONE_GRACE_MS
@@ -149,9 +189,46 @@ class WakeAdmission(
         val now = clock()
         expire(now)
         val held = lease?.takeIf { it.claim.claimId == claimId && sameDevice(it.claim, origin, nodeId) }
-            ?: return if (lastAnswered?.let { it.claimId == claimId && it.origin == origin && it.nodeId == nodeId } == true) ClaimVerdict.USED else ClaimVerdict.EXPIRED
+            ?: return (if (lastAnswered?.let { it.claimId == claimId && it.origin == origin && it.nodeId == nodeId } == true) ClaimVerdict.USED else ClaimVerdict.EXPIRED).also {
+                trace("renew", it.name, origin, nodeId, claimId, now = now)
+            }
+        val previousExpiry = held.effectiveExpiry()
         held.expiresAtMs = now + ttlMs
+        trace("renew", ClaimVerdict.GRANTED.name, origin, nodeId, claimId, now = now,
+            beforeExpiresAtMs = previousExpiry)
         ClaimVerdict.GRANTED
+    }
+
+    /**
+     * Protect an already-held claim during the Phone's Live start, including OS admission.
+     * A missing, expired or replaced claim cannot be revived. Renewals still maintain their own
+     * ordinary TTL; a second start cannot extend this hold. Close only removes the extra time
+     * from this exact lease, even if it was consumed or replaced while the start was running.
+     */
+    fun holdForLiveStart(claimId: String, origin: VoiceOrigin, nodeId: String): LiveStartHold? = synchronized(lock) {
+        val now = clock()
+        expire(now)
+        val held = lease?.takeIf { it.claim.claimId == claimId && sameDevice(it.claim, origin, nodeId) }
+            ?: return null
+        if (held.startHold != null || held.claim.settingsRevision != settings().revision) return null
+        val previousExpiry = held.effectiveExpiry()
+        held.startHeldUntilMs = now + WakeContract.LIVE_START_HOLD_MS
+        LiveStartHold { handle, revoke ->
+            synchronized(lock) {
+                if (lease === held && held.startHold === handle) {
+                    val beforeExpiry = held.effectiveExpiry()
+                    held.startHold = null
+                    held.startHeldUntilMs = null
+                    if (revoke) lease = null
+                    trace(if (revoke) "release" else "start_hold_release", "RELEASED",
+                        origin, nodeId, claimId, before = held, beforeExpiresAtMs = beforeExpiry)
+                    expire(clock())
+                }
+            }
+        }.also {
+            held.startHold = it
+            trace("start_hold", "HELD", origin, nodeId, claimId, now = now, beforeExpiresAtMs = previousExpiry)
+        }
     }
 
     /**
@@ -159,39 +236,67 @@ class WakeAdmission(
      * A release for any other claim id is ignored.
      */
     fun release(claimId: String, origin: VoiceOrigin, nodeId: String) = synchronized(lock) {
+        val held = lease
         if (lease?.claim?.let { it.claimId == claimId && sameDevice(it, origin, nodeId) } == true) lease = null
+        trace("release", if (held !== lease) "RELEASED" else "IGNORED", origin, nodeId, claimId, before = held)
     }
 
     /**
      * Admits a turn: null when it may proceed, else the refusal reason. A wake-phrase turn in Both,
      * or carrying a claim, uses up its device's claim and counts as an answered episode; every other turn is admitted untouched.
+     * Only the Live start presenting its exact hold may consume past ordinary expiry.
      */
-    fun admitTurn(wakeTurn: Boolean, origin: VoiceOrigin, nodeId: String, claimId: String?, expectedSettingsRevision: Long? = null): String? {
+    fun admitTurn(wakeTurn: Boolean, origin: VoiceOrigin, nodeId: String, claimId: String?,
+                  expectedSettingsRevision: Long? = null, liveStartHold: LiveStartHold? = null): String? {
         val episode = synchronized(lock) {
-            if (!wakeTurn) return null
+            if (!wakeTurn) {
+                trace("admitTurn", "GRANTED_NON_WAKE", origin, nodeId, claimId)
+                return null
+            }
             // Live has not accepted the wake until its asynchronous OS admission returns. Legacy
             // captures retain their existing accepted-before-settings-change contract (null).
             if (expectedSettingsRevision != null) {
                 val current = settings()
                 if (current.revision != expectedSettingsRevision ||
-                    ((claimId != null || current.arbitrationRequired) && !current.mayListen(origin))) return "wake_settings_changed"
+                    ((claimId != null || current.arbitrationRequired) && !current.mayListen(origin))) return "wake_settings_changed".also {
+                    trace("admitTurn", it, origin, nodeId, claimId)
+                }
             }
-            if (claimId == null && !required()) return null
+            if (claimId == null && !required()) {
+                trace("admitTurn", "GRANTED_CLAIMLESS", origin, nodeId, claimId)
+                return null
+            }
             val now = clock()
             expire(now)
             if (claimId == null) {
                 val until = acceptedAlone.remove(origin)
-                if (until == null || now >= until) return "wake_claim_missing"
+                if (until == null || now >= until) return "wake_claim_missing".also {
+                    trace("admitTurn", it, origin, nodeId, claimId, now = now)
+                }
                 answered += 1
                 epochs?.save(answered)
-                return@synchronized WakeEpisode(answered, "", origin, nodeId).also { lastAnswered = it }
+                return@synchronized WakeEpisode(answered, "", origin, nodeId).also {
+                    lastAnswered = it
+                    trace("admitTurn", "GRANTED_GRACE", origin, nodeId, claimId, now = now)
+                }
             }
-            val held = lease?.takeIf { it.claim.claimId == claimId && sameDevice(it.claim, origin, nodeId) } ?: return "wake_claim_invalid"
-            if (expectedSettingsRevision != null && held.claim.settingsRevision != expectedSettingsRevision) return "wake_settings_changed"
+            val held = lease?.takeIf {
+                it.claim.claimId == claimId && sameDevice(it.claim, origin, nodeId) &&
+                    (liveStartHold == null || it.startHold === liveStartHold) &&
+                    (now < it.expiresAtMs || (liveStartHold != null && now < it.effectiveExpiry()))
+            } ?: return "wake_claim_invalid".also {
+                trace("admitTurn", it, origin, nodeId, claimId, now = now)
+            }
+            if (expectedSettingsRevision != null && held.claim.settingsRevision != expectedSettingsRevision) return "wake_settings_changed".also {
+                trace("admitTurn", it, origin, nodeId, claimId, now = now)
+            }
             lease = null
             answered += 1
             epochs?.save(answered)
-            WakeEpisode(answered, held.claim.claimId, origin, nodeId).also { lastAnswered = it }
+            WakeEpisode(answered, held.claim.claimId, origin, nodeId).also {
+                lastAnswered = it
+                trace("admitTurn", "GRANTED", origin, nodeId, claimId, before = held, now = now)
+            }
         }
         onAnswered(episode)
         return null
@@ -203,9 +308,41 @@ class WakeAdmission(
         lease?.claim?.origin
     }
 
+    private fun dropStaleHold(held: Lease, revision: Long, now: Long) {
+        if (held.startHeldUntilMs == null || held.claim.settingsRevision == revision) return
+        val beforeExpiry = held.effectiveExpiry()
+        // Keep the handle identity so a named cancellation can still release this base lease.
+        held.startHeldUntilMs = null
+        trace("start_hold_release", "STALE_SETTINGS", held.claim.origin, held.claim.nodeId, held.claim.claimId,
+            now = now, beforeExpiresAtMs = beforeExpiry)
+    }
+
     private fun expire(now: Long) {
         val held = lease ?: return
-        if (now >= held.expiresAtMs) lease = null
+        // Settings are published before their saved callback takes this lock.
+        if (held.startHeldUntilMs != null) dropStaleHold(held, settings().revision, now)
+        if (now >= held.effectiveExpiry()) {
+            lease = null
+            trace("expire", "EXPIRED", held.claim.origin, held.claim.nodeId, held.claim.claimId,
+                before = held, now = now)
+        }
+    }
+
+    /** Called under the existing lock. Read a diagnostic-only clock sample on paths that never consult the lease clock. */
+    private fun trace(op: String, result: String, origin: VoiceOrigin, nodeId: String, claimId: String?,
+                      before: Lease? = lease, now: Long? = null,
+                      beforeExpiresAtMs: Long? = before?.effectiveExpiry()) {
+        val sink = diagnostic ?: return
+        runCatching {
+            val wall = wallClock()
+            val mono = now ?: clock()
+            val after = lease
+            sink("wake_admission op=$op result=$result origin=$origin node=${wakeDiagnosticTag(nodeId)} " +
+                "claim_tag=${wakeDiagnosticTag(claimId)} coord=${System.identityHashCode(this)} " +
+                "holder_before=${wakeDiagnosticTag(before?.claim?.claimId)} holder_after=${wakeDiagnosticTag(after?.claim?.claimId)} " +
+                "ttl_before_ms=${beforeExpiresAtMs?.minus(mono) ?: "-"} ttl_after_ms=${after?.effectiveExpiry()?.minus(mono) ?: "-"} " +
+                "wall_ms=$wall mono_ms=$mono")
+        }
     }
 
     private fun sameDevice(claim: WakeClaim, origin: VoiceOrigin, nodeId: String) = claim.origin == origin && claim.nodeId == nodeId

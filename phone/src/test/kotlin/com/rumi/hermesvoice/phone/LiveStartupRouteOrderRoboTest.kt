@@ -25,6 +25,7 @@ class LiveStartupRouteOrderRoboTest : PhoneRoboBase() {
     private val steps = java.util.Collections.synchronizedList(ArrayList<String>())
     private val routes = ArrayList<Route>(); private val media = ArrayList<Media>()
     private var startsSession = true
+    private var holdConnect = true
     private val held = CountDownLatch(1); private val release = CountDownLatch(1)
     private inner class Route(val lost: () -> Unit) : LiveRoute {
         var closed = false; var observedAtClose = -1
@@ -35,7 +36,7 @@ class LiveStartupRouteOrderRoboTest : PhoneRoboBase() {
     private inner class Media : LiveTransport {
         var silenced = false
         override suspend fun connect(history: JSONArray, event: (String) -> Unit) {
-            if (startsSession) event("{\"type\":\"session.started\",\"session\":{\"id\":\"route-order\"}}") else awaitCancellation()
+            if (startsSession) event("{\"type\":\"session.started\",\"session\":{\"id\":\"route-order\"}}") else if (holdConnect) awaitCancellation()
         }
         override fun send(json: String) = true
         override fun mute(muted: Boolean) {}
@@ -92,6 +93,7 @@ class LiveStartupRouteOrderRoboTest : PhoneRoboBase() {
     @Test fun logoutWhileCatalogIsHeldOpensNoLateRouteOrMedia() =
         endWhileCatalogHeld({ app.tokens.clear(); app.invalidateSessionTitles() }, "Sign-in or connection scope changed")
     @Test fun catalogFailureEndsWithItsCatalogObservationAndReleasesWhateverRouteItAcquired() {
+        startsSession = false // R144: unstarted setup failure stays terminal, unlike started media's catalogue preparation.
         fake.failListFromOffset = 0
         assertTrue(app.live.start()); assertTrue(await { !app.live.active })
         assertTrue("at most the call's one route, released", routes.size <= 1 && routes.all { it.closed })
@@ -99,6 +101,31 @@ class LiveStartupRouteOrderRoboTest : PhoneRoboBase() {
         assertTrue(app.live.state.value.status, app.live.state.value.status.startsWith("Live conversation catalog could not be verified"))
         assertEquals(1, liveSetupEvents().size); assertEquals("live_catalog", liveSetupEvents().single().stage?.wire)
     }
+    @Test fun connectedTransportGets45SecondsForProviderStart() {
+        startsSession = false
+        holdConnect = false
+        assertTrue(app.live.start())
+        assertTrue(await { media.size == 1 })
+        idle(44_000)
+        assertTrue(app.live.active)
+        idle(1_000)
+        assertFalse(app.live.active)
+        assertTrue(media.single().silenced)
+        assertEquals("timeout", liveSetupEvents().single().fail?.wire)
+    }
+
+    @Test fun stalledConnectIsBoundedByWholeSetup() {
+        startsSession = false
+        assertTrue(app.live.start())
+        assertTrue(await { media.size == 1 })
+        idle(239_000)
+        assertTrue(app.live.active)
+        idle(1_000)
+        assertFalse(app.live.active)
+        assertTrue(media.single().silenced)
+        assertEquals("timeout", liveSetupEvents().single().fail?.wire)
+    }
+
     @Test fun currentPreReadyRouteLossIsObservedOnceAsUnknownSetupBeforeEndAndNeverReacquires() {
         startsSession = false
         assertTrue(app.live.start()); assertTrue("media setup reached with the route held", await { media.size == 1 })
@@ -112,7 +139,7 @@ class LiveStartupRouteOrderRoboTest : PhoneRoboBase() {
         assertEquals("phone", e.origin?.wire); assertEquals("unknown", e.fail?.wire); assertEquals("unknown", e.cause?.wire)
         assertEquals("live_input", e.stage?.wire); assertNull(e.status); assertNull(e.ref)
         assertEquals("observed before the call released its route", 1, route.observedAtClose)
-        idle(61_000); settle()
+        idle(241_000); settle()
         assertEquals("the cancelled media setup and the setup deadline add nothing", 1, liveSetupEvents().size)
         assertEquals("never reacquired", 1, routes.size); assertEquals(1, media.size)
     }

@@ -10,7 +10,7 @@ import com.rumi.hermesvoice.core.SpokenRole
  */
 sealed class RecipientEvent {
     data class Interim(val text: String) : RecipientEvent()
-    data class Complete(val text: String, val status: String?, val finalRowId: Long? = null) : RecipientEvent()
+    data class Complete(val text: String, val status: String?, val finalRowId: Long? = null, val messageUid: String = "") : RecipientEvent()
 
     /** What Hermes is doing right now (a tool or status line), already a bounded display label: shown, never a response and never spoken. */
     data class Activity(val label: String) : RecipientEvent()
@@ -37,6 +37,13 @@ class RecipientResponseTracker(private val settings: ResponsePlaybackSettings) {
         is RecipientEvent.Interim -> onInterim(event.text)
         is RecipientEvent.Complete -> onComplete(event.text)
         is RecipientEvent.Activity -> null
+    }
+
+    /** A Live owner leaves the interim in text, so it cannot stand in for a later final. */
+    internal fun interimLeftInText(text: String) {
+        val key = normalize(text)
+        spokenNonFinal.remove(key)
+        if (lastInterim == key) lastInterimSpoken = false
     }
 
     private fun onInterim(raw: String): ResponseDecision? {

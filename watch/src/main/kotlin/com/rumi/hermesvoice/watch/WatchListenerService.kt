@@ -40,7 +40,8 @@ class WatchListenerService : WearableListenerService() {
                 val input = client.getInputStream(channel).await()
                 val bytes = withContext(Dispatchers.IO) { BoundedRead.readAtMost(input, BoundedRead.FRAME_LIMIT) } ?: error("too large")
                 PlayRequest.fromFrame(LinkFrame.decode(bytes)).also {
-                    check(WatchLinkPaths.playPath(it.turnId, it.sequence) == channel.path) { "path mismatch" }
+                    check(WatchLinkPaths.playPath(it.turnId, it.sequence, it.proactiveBodyScope, it.proactiveGeneration) == channel.path ||
+                        WatchLinkPaths.playPath(it.turnId, it.sequence) == channel.path) { "path mismatch" }
                 }
             }
             runCatching { client.close(channel).await() }
@@ -48,7 +49,11 @@ class WatchListenerService : WearableListenerService() {
                 // Tell the Phone so it does not wait for the ack timeout.
                 val parts = channel.path.removePrefix(WatchLinkPaths.PLAY_PREFIX).split('/')
                 val seq = parts.getOrNull(1)?.toIntOrNull()
-                if (parts.size == 2 && seq != null && WatchLinkPaths.isValidTurnId(parts[0])) {
+                val body = parts.getOrNull(2)?.takeIf { it.matches(Regex("[a-f0-9]{64}")) }
+                val generation = parts.getOrNull(3)?.toLongOrNull()?.takeIf { it >= 0 }
+                if (parts.size == 4 && seq != null && seq >= 0 && WatchLinkPaths.isValidTurnId(parts[0]) && body != null && generation != null) {
+                    app.refuseScopedFrame(channel.nodeId, parts[0], seq, body, generation)
+                } else if (parts.size == 2 && seq != null && WatchLinkPaths.isValidTurnId(parts[0])) {
                     runCatching {
                         Wearable.getMessageClient(context).sendMessage(channel.nodeId, WatchLinkPaths.PLAYED,
                             PlayedAck(parts[0], seq, false, "bad audio frame").encode()).await()
@@ -64,14 +69,16 @@ class WatchListenerService : WearableListenerService() {
             WatchLinkPaths.LIVE_STATUS -> app.scope.launch { app.live.onStatus(event.sourceNodeId, event.data) }
             "/hv/v1/finals/intake" -> app.onSessionFinals(event.sourceNodeId, event.data)
             "/hv/v1/finals/receipt_ack" -> app.onSessionFinalReceipt(event.sourceNodeId, event.data)
+            WatchLinkPaths.VOICE_SELECTION_CHECK -> app.scope.launch { app.confirmVoiceSelection(event.sourceNodeId, event.data) }
             WatchLinkPaths.STATE -> TurnStateMessage.decode(event.data)?.let { state ->
                 // The Phone node is needed only to acknowledge a "not sent" end to it.
                 val source = if (state.terminal && WatchTalkState.isRetainedFailure(state.detail)) event.sourceNodeId else null
                 app.scope.launch { app.onPhoneState(state, source) }
             }
-            WatchLinkPaths.STOP -> TurnStateMessage.decode(event.data)?.let { app.scope.launch { app.stopPlayback("stopped", it.turnId) } }
+            WatchLinkPaths.STOP -> TurnStateMessage.decode(event.data)?.let { app.scope.launch { app.stopFromPhone(event.sourceNodeId, it) } }
             WatchLinkPaths.DIAG_REQUEST -> app.onDiagRequest(event.sourceNodeId, event.data, DiagWire.SCHEMA)
             WatchLinkPaths.DIAG_REQUEST_V2 -> app.onDiagRequest(event.sourceNodeId, event.data, DiagWireV2.SCHEMA)
+            WatchLinkPaths.DIAG_REQUEST_V3 -> app.onDiagRequest(event.sourceNodeId, event.data, DiagWireV2.SCHEMA_3)
             WatchLinkPaths.WAKE_VERDICT -> {
                 val source = event.sourceNodeId
                 val data = event.data
@@ -81,6 +88,9 @@ class WatchListenerService : WearableListenerService() {
                 val source = event.sourceNodeId
                 val data = event.data
                 app.scope.launch { app.onNavigation(source, data) }
+            }
+            WatchLinkPaths.PROACTIVE -> {
+                app.scope.launch { app.onProactiveAlert(event.sourceNodeId, event.data) }
             }
             WatchLinkPaths.REPLY -> {
                 val data = event.data
@@ -106,6 +116,10 @@ class WatchListenerService : WearableListenerService() {
             when (event.dataItem.uri.path) {
                 WatchLinkPaths.SETTINGS -> app.scope.launch { app.applySettings(json) }
                 WatchLinkPaths.WAKE_EPOCH -> app.scope.launch { app.applyWakeEpoch(json) }
+                WatchLinkPaths.LIVE_ACCOUNT -> {
+                    val node = event.dataItem.uri.host ?: return@forEach
+                    app.scope.launch { app.applyLiveAccountFrom(node, json) }
+                }
             }
         }
     }

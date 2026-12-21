@@ -126,9 +126,12 @@ class PhoneWatchFinalFailureRoboTest : PhoneRoboBase() {
         failFinally(400, SttCode.INPUT_REJECTED)
         val begun = System.nanoTime()
         uploadFrom(origin, turnId(4))
-        assertTrue("the failure was recorded as owed [elapsedMs=${(System.nanoTime() - begun) / 1_000_000}; sent=${sent.size}; prompts=${fake.rawPrompts.size}; " +
-            "transcribeLog=${fake.timeline.toList().filter { it.startsWith("transcribe") }}; scriptedLeft=${fake.transcribeStatuses.size}; " +
-            "files=${java.io.File(app.dataDir, "shared_prefs").list().orEmpty().toList()}]", await { storedText().contains(turnId(4)) })
+        val failureStored = await { storedText().contains(turnId(4)) }
+        if (!failureStored) {
+            assertTrue("the failure was recorded as owed [postAwaitElapsedMs=${(System.nanoTime() - begun) / 1_000_000}; sent=${sent.size}; prompts=${fake.rawPrompts.size}; " +
+                "transcribeLog=${fake.timeline.toList().filter { it.startsWith("transcribe") }}; scriptedLeft=${fake.transcribeStatuses.size}; " +
+                "files=${java.io.File(app.dataDir, "shared_prefs").list().orEmpty().toList()}]", failureStored)
+        }
         assertTrue("nothing could be sent while away", sent.isEmpty())
 
         reachable = true

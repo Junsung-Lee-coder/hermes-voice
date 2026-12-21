@@ -1,5 +1,6 @@
 package com.rumi.hermesvoice.phone
 
+
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
@@ -27,6 +28,7 @@ import com.rumi.hermesvoice.core.wake.WakeDeviceController
 import com.rumi.hermesvoice.core.wake.WakeDevicePort
 import com.rumi.hermesvoice.core.wake.WakeRecognizerPort
 import com.rumi.hermesvoice.core.wake.WakeTimerPort
+import com.rumi.hermesvoice.phone.live.LiveStartTiming
 
 /**
  * Android adapter for the Phone's foreground-only wake phrase, the Phone twin of the Watch's
@@ -103,7 +105,12 @@ class PhoneWakeController(
     /** Cancels and destroys the recognizer; its late callbacks are ignored from here on ([guard]). */
     private fun destroyRecognizer(): Boolean {
         guard.close()
-        val released = runCatching { recognizer?.cancel(); recognizer?.destroy() }.isSuccess
+        val released = runCatching {
+            recognizer?.cancel()
+            LiveStartTiming.after("recognizer_cancel_returned")
+            recognizer?.destroy()
+            LiveStartTiming.after("recognizer_destroy_returned")
+        }.isSuccess
         if (released) {
             recognizer = null
             micLease?.close(); micLease = null

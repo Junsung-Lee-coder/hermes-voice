@@ -14,6 +14,7 @@ import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import com.rumi.hermesvoice.core.background.BackgroundText
 import com.rumi.hermesvoice.core.background.WatchVoiceStatus
+import java.util.UUID
 
 /**
  * Keeps the Watch process in the foreground-service state for the background session (started by
@@ -30,6 +31,10 @@ import com.rumi.hermesvoice.core.background.WatchVoiceStatus
  */
 class WatchVoiceService : Service() {
     private var generation = -1L
+    private var microphoneForeground = false
+    private var liveToken: Long? = null
+
+    internal val holdsMicrophone: Boolean get() = running === this && microphoneForeground
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -40,6 +45,12 @@ class WatchVoiceService : Service() {
                 Log.i(TAG, "background stop requested (notification)")
                 voice.stopBackground()
                 if (running !== this) stopSelf()
+            }
+            ACTION_END_LIVE -> {
+                val token = intent.getLongExtra(EXTRA_LIVE_TOKEN, -1)
+                val live = WatchApp.from(this).live
+                if (intent.data == liveActionData(token) && liveToken == token && live.isCurrent(token)) live.hangup()
+                if (running !== this) stopSelf(startId)
             }
             ACTION_START -> {
                 generation = voice.background.generation
@@ -55,6 +66,8 @@ class WatchVoiceService : Service() {
                     microphone && enter(false) -> voice.onMicrophoneRefused(generation)
                     else -> {
                         running = null
+                        microphoneForeground = false
+                        loseLiveMicrophone()
                         stopSelf()
                         voice.onServiceGone(generation)
                     }
@@ -72,7 +85,9 @@ class WatchVoiceService : Service() {
             (if (microphone) ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE else 0)
         val voice = WatchApp.from(this).voice
         val status = voice.coordinator.status.let { if (it.session.running) it else it.copy(session = it.session.copy(running = true, microphone = microphone)) }
-        ServiceCompat.startForeground(this, NOTIFICATION_ID, notification(this, status), type)
+        if (!microphone) loseLiveMicrophone()
+        ServiceCompat.startForeground(this, NOTIFICATION_ID, notification(this, status, liveToken), type)
+        microphoneForeground = microphone
         Log.i(TAG, "background service foreground microphone=$microphone generation=$generation")
         // Only now is the session's service really running with this type (a start request alone is not).
         voice.onServiceEntered(generation, microphone)
@@ -81,21 +96,47 @@ class WatchVoiceService : Service() {
     /** Adds or drops the microphone type. Adding is only ever asked for while the app is on screen. */
     fun retype(microphone: Boolean): Boolean = enter(microphone)
 
-    /** Shows what the session is doing now. */
-    fun refresh(status: WatchVoiceStatus) {
-        if (!status.session.running) return
-        runCatching { getSystemService(NotificationManager::class.java).notify(NOTIFICATION_ID, notification(this, status)) }
+    internal fun holdLiveCall(token: Long): Boolean {
+        val voice = WatchApp.from(this).voice
+        if (!holdsMicrophone || !voice.background.isCurrent(generation) || !voice.background.status.microphone ||
+            !voice.presence.armed || !voice.notificationCapability().shown) return false
+        liveToken = token
+        if (refresh(voice.coordinator.status)) return true
+        liveToken = null
+        return false
     }
+
+    internal fun holdsLiveCall(token: Long): Boolean = holdsMicrophone && liveToken == token &&
+        WatchApp.from(this).voice.notificationCapability().shown
+
+    internal fun liveCallEnded() {
+        liveToken = null
+        if (running === this) refresh(WatchApp.from(this).voice.coordinator.status)
+    }
+
+    private fun loseLiveMicrophone() {
+        val token = liveToken ?: return
+        liveToken = null
+        WatchApp.from(this).live.backgroundMicrophoneLost(token)
+    }
+
+    /** Shows what the session is doing now. */
+    fun refresh(status: WatchVoiceStatus): Boolean = status.session.running &&
+        runCatching { getSystemService(NotificationManager::class.java).notify(NOTIFICATION_ID, notification(this, status, liveToken)) }.isSuccess
 
     /** The user's stop: leave the foreground, remove the notification, end. */
     fun finish() {
         if (running === this) running = null
+        microphoneForeground = false
+        loseLiveMicrophone()
         ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
         stopSelf()
         Log.i(TAG, "background service finished generation=$generation")
     }
 
     override fun onDestroy() {
+        microphoneForeground = false
+        loseLiveMicrophone()
         if (running === this) {
             // Not the user's stop: the session is shown as paused and is not started again by the app.
             running = null
@@ -108,9 +149,14 @@ class WatchVoiceService : Service() {
         private const val TAG = "HermesVoiceWatch"
         private const val ACTION_START = "com.rumi.hermesvoice.watch.action.BACKGROUND_START"
         private const val ACTION_STOP = "com.rumi.hermesvoice.watch.action.BACKGROUND_STOP"
+        private const val ACTION_END_LIVE = "com.rumi.hermesvoice.watch.action.BACKGROUND_END_LIVE"
+        private const val EXTRA_LIVE_TOKEN = "live_generation"
         private const val EXTRA_MICROPHONE = "microphone"
         private const val NOTIFICATION_ID = 41
         const val CHANNEL = "background"
+        private val liveActionEpoch = UUID.randomUUID().toString()
+        private fun liveActionData(token: Long) =
+            android.net.Uri.parse("hermesvoice://watch-background-live/$liveActionEpoch/$token")
 
         /** The running service of the current session (same process, main thread). */
         @Volatile var running: WatchVoiceService? = null
@@ -126,7 +172,7 @@ class WatchVoiceService : Service() {
                 })
         }
 
-        private fun notification(context: Context, status: WatchVoiceStatus): Notification {
+        private fun notification(context: Context, status: WatchVoiceStatus, liveToken: Long? = null): Notification {
             val open = PendingIntent.getActivity(context, 0, Intent(context, WatchActivity::class.java)
                 .setAction(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP), PendingIntent.FLAG_IMMUTABLE)
@@ -135,13 +181,22 @@ class WatchVoiceService : Service() {
             return NotificationCompat.Builder(context, CHANNEL)
                 .setSmallIcon(R.drawable.ic_stat_voice)
                 .setContentTitle("Hermes Voice")
-                .setContentText(BackgroundText.watchNotification(status.session, status.loop) ?: "Stopped")
+                .setContentText(if (liveToken != null) WatchApp.from(context).live.mediaWords()
+                    else BackgroundText.watchNotification(status.session, status.loop) ?: "Stopped")
                 .setOngoing(true)
                 .setOnlyAlertOnce(true)
                 .setCategory(NotificationCompat.CATEGORY_SERVICE)
                 .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
                 .setContentIntent(open)
                 .addAction(0, "Stop", stop)
+                .apply {
+                    if (liveToken != null) {
+                        val end = PendingIntent.getService(context, liveToken.hashCode(), Intent(context, WatchVoiceService::class.java)
+                            .setAction(ACTION_END_LIVE).setData(liveActionData(liveToken))
+                            .putExtra(EXTRA_LIVE_TOKEN, liveToken), PendingIntent.FLAG_IMMUTABLE)
+                        addAction(0, "End Live", end)
+                    }
+                }
                 .build()
         }
     }

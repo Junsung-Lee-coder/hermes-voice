@@ -99,7 +99,7 @@ class WatchLiveDuplexRoboTest {
         assertEquals("a fresh media identity must reach the actual admission boundary",1,refusedAdmissions)
         assertTrue(peers.isEmpty());assertTrue(live.state.value.status.contains("Android refused"))
     }
-    @Test fun privatePhoneHeadsetAndModeOffStopWatchAudioWithoutPhoneFallback(){
+    @Test fun existingEnd_relayStillHandsOverWatchOutputAndModeOffEndsTheCall(){
         ready();packet("output","true");assertTrue(peers.single().output)
         app.applySettings(WatchSettings(watchLiveEnabled=true,privateAudio=true,revision=101).toJson());live.settingsChanged();idle()
         assertFalse("only Watch output is suppressed",peers.single().output)

@@ -1,5 +1,7 @@
 package com.rumi.hermesvoice.phone
 
+import com.rumi.hermesvoice.phone.live.LiveStartTiming
+
 /** Main-thread resource mutex, separate from response AudioOwnership. Only recognizers are preemptible. */
 class PhoneMicArbiter {
     private class Owner(val recognizer: Boolean, val releaseResource: () -> Boolean)
@@ -18,7 +20,9 @@ class PhoneMicArbiter {
     fun takeManual(): AutoCloseable? {
         val previous = owner
         if (previous != null) {
-            if (!previous.recognizer || !runCatching(previous.releaseResource).getOrDefault(false) || owner != null) return null
+            if (!previous.recognizer || !runCatching(previous.releaseResource).also {
+                    LiveStartTiming.after("mic_recognizer_release_returned")
+                }.getOrDefault(false) || owner != null) return null
         }
         return acquire()
     }

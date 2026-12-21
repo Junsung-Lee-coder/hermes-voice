@@ -57,6 +57,8 @@ class DiagVoiceListener(private val delegate: VoiceTurnListener, private val log
         delegate.onPlayed(cue)
     }
 
+    override fun onSubmitted(route: com.rumi.hermesvoice.core.voice.AssembledRoute) = delegate.onSubmitted(route)
+
     override fun onDelivered(route: com.rumi.hermesvoice.core.voice.AssembledRoute) {
         log.record(DiagCode.REQUEST_DELIVERED, ref = route.turnId, modality = DiagModality.VOICE)
         delegate.onDelivered(route)

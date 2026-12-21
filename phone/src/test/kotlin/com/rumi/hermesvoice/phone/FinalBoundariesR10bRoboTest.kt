@@ -209,11 +209,13 @@ class FinalBoundariesR10bRoboTest : PhoneRoboBase() {
         org.robolectric.util.ReflectionHelpers.setField(app,"headset\$delegate",lazyOf(privatePolicy))
         assertNotNull(privatePolicy.output())
         shadowOf(app).denyPermissions(Manifest.permission.POST_NOTIFICATIONS)
+        // Canonical session creation is empty; model the retained user row before the final at row 2.
+        fake.injectRow(id,"user","private question")
         val msgId=2L
         val reply=FinalReply("private-canonical",id,VoiceOrigin.WATCH,false,false,FinalReplySource.OWN,text="private answer",quiet=true,canonicalRowId=msgId,namespace=ns)
         runBlocking { assertTrue(app.replyAlerts.deliver(reply)) }
-        fake.injectFinalRow(id,"private answer",300.0,"private-uid",reason="")
-        // Address is taken from actual retained server bytes, including the creation seed.
+        fake.injectFinalRow(id,"private answer",1_700_000_001.0,"private-uid",reason="")
+        // Check the announced address against the actual retained server bytes.
         val actual=fake.rows.getValue(id).messages.last().getLong("id")
         assertEquals(msgId,actual)
         runBlocking { withTimeout(8_000) { app.finalRecovery.reconcile() } }

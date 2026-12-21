@@ -16,7 +16,7 @@ class LiveTextChronologyTest {
     @Test fun duplicateEventIdentityDoesNotRepeatDisplayOrRequest() {
         val d=LiveDialogue("c","s"); val raw=delta(true,"alpha 에 작업",0,100,"e")
         d.receive(raw); assertNull("same event is not new activity",d.receive(raw))
-        assertEquals("alpha 에 작업",request(d)!!.text)
+        assertNotNull(request(d));assertEquals("alpha 에 작업",d.routingView("d")!!.lines.single().text)
     }
     @Test fun distinctEventsRetainGenuinelyRepeatedWordsAndSpaces() {
         val d=LiveDialogue("c","s")
@@ -28,7 +28,7 @@ class LiveTextChronologyTest {
         val d=LiveDialogue("c","s")
         d.receive(delta(true,"later",200,300,"late"))
         val event=d.receive(delta(true,"first ",0,100,"first")) as LiveEvent.Transcript
-        assertEquals("first later",event.text);assertEquals("first later",request(d)!!.text)
+        assertEquals("first later",event.text);assertNotNull(request(d));assertEquals("first later",d.routingView("d")!!.lines.single().text)
     }
     @Test fun interleavedSpeakersHaveChronologicalContextWithoutCumulativeDuplication() {
         val d=LiveDialogue("c","s")
@@ -42,8 +42,9 @@ class LiveTextChronologyTest {
     }
     @Test fun identicalTextAtDistinctIntervalsIsNotContentDeduped() {
         val d=LiveDialogue("c","s")
-        d.receive(delta(true,"yes ",0,100,"a"));d.receive(delta(false,"question",100,200,"b"));d.receive(delta(true,"yes ",200,300,"c"))
-        assertEquals("yes yes",request(d)!!.text)
+        d.receive(delta(true,"yes ",0,100,"a"));d.receive(delta(false,"question",100,200,"b"))
+        val event=d.receive(delta(true,"yes ",200,300,"c")) as LiveEvent.Transcript
+        assertEquals("yes yes ",event.text)
     }
     @Test fun malformedOrOverlongDeltaIsRejectedWholeNotUnicodeClipped() {
         val d=LiveDialogue("c","s")

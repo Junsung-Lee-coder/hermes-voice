@@ -117,7 +117,7 @@ class WatchLiveSetupObservationR32RoboTest {
         mockkStatic(ServiceCompat::class)
         every { ServiceCompat.startForeground(any(), any(), any(), any()) } throws ForegroundServiceStartNotAllowedException("synthetic not allowed")
         holdAndOpen()
-        val intent = shadowOf(app).nextStartedService; assertNotNull("the real admission started the Watch Live service", intent)
+        val intent = generateSequence { shadowOf(app).nextStartedService }.firstOrNull { it.hasExtra("generation") }; assertNotNull("the real admission started the Watch Live service", intent)
         Robolectric.buildService(WatchLiveVoiceService::class.java, intent).create().startCommand(0, 1); idle()
         assertEquals("Android refused Watch foreground microphone; allow access and use Talk", media("refused").single().body)
         val e = single()
@@ -182,14 +182,15 @@ class WatchLiveSetupObservationR32RoboTest {
         assertTrue("a refusal after the call started is not a setup failure", setupFailures().isEmpty())
     }
 
-    @Test fun O08_aChannelOpenThatTimesOutIsObservedOnceAtTheChannelStepAsATimeoutAndTheWatchStillDoesNotRefuse() {
+    @Test fun O08_aChannelOpenThatTimesOutIsObservedOnceAtTheChannelStepAndTerminatesItsOwnMedia() {
         app.live.admission = { app.live.admitted(it) }
         var opens = 0; every { channels.openChannel(any(), any()) } answers { opens++; TaskCompletionSource<ChannelClient.Channel>().task }
         holdAndOpen(); assertTrue(await { opens == 1 })
         now += 1200; shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(5_100)); repeat(4) { idle() }
         val e = single()
         assertEquals(21, e.n); assertEquals(DiagStage.LIVE_RELAY, e.stage); assertEquals(DiagFail.TIMEOUT, e.fail); assertEquals(DiagCause.TIMEOUT, e.cause); assertEquals(1200L, e.ms)
-        assertTrue("an elapsed bound stays what it was: no Watch refusal is added", media("refused").isEmpty())
+        assertEquals("R144: the current internal timeout reports its one precise refusal", 1, media("refused").size)
+        assertFalse(app.live.state.value.active || app.live.state.value.pending || app.live.state.value.inputActive)
     }
 
     @Test fun O09_aRelayDownlinkLostWhileTheWatchAwaitsThePhoneAnswerIsObservedAtTheDownlinkStep() {

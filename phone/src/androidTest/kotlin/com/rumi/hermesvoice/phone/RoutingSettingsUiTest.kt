@@ -75,7 +75,7 @@ class RoutingSettingsWriteTest : RoutingSettingsUi() {
         assertFalse(saved().routingEnabled)
         assertTrue(saved().autoNavigateToRouted)
         assertFalse(saved().autoNavigationApplies)
-        Thread.sleep(1_500) // SharedPreferences.apply() writes to disk in the background
+        flushPhoneLabSettings(rule.activity, "write")
         Log.i(TAG, "written routing=false auto_navigate=true pid=${Process.myPid()}")
     }
 }
@@ -97,7 +97,7 @@ class RoutingSettingsRestartTest : RoutingSettingsUi() {
         switch("auto_navigate").assertIsOff()
         assertTrue(saved().routingEnabled)
         assertFalse(saved().autoNavigateToRouted)
-        Thread.sleep(1_500)
+        flushPhoneLabSettings(rule.activity, "restore")
         Log.i(TAG, "read after restart and restored defaults pid=${Process.myPid()}")
     }
 }

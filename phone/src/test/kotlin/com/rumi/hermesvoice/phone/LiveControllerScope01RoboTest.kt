@@ -79,7 +79,8 @@ class LiveControllerScope01RoboTest : PhoneRoboBase() {
         fake.finishHeldTurn(target)
         assertTrue(await { fake.rows.getValue(target).messages.any { it.optString("content") == "late final" } })
         settle(); assertEquals(1, fake.prompts.size)
-        assertFalse(m.sends.any { JSONObject(it).optString("type") == "session.commentary.append" })
+        // The handoff was told while the call was up; nothing about the work reaches the closed call after OFF.
+        assertFalse(m.sends.any { JSONObject(it).optString("type") == "session.commentary.append" && !JSONObject(it).getString("content").startsWith("Hermes accepted") })
         m.event?.invoke("{\"type\":\"session.started\"}"); settle(); assertFalse(app.live.active)
     }
     @Test fun muteChangesActualTransportAndScopeLossFencesLateCallbacks() {

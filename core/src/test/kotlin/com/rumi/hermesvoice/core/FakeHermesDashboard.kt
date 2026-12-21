@@ -9,6 +9,7 @@ import com.rumi.hermesvoice.core.watchlink.*
 
 import java.util.Base64
 import java.util.Collections
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicInteger
 import okhttp3.Response
 import okhttp3.WebSocket
@@ -29,17 +30,19 @@ import org.json.JSONObject
  */
 class FakeHermesDashboard : AutoCloseable {
     val server = MockWebServer()
-    val timeline: MutableList<String> = Collections.synchronizedList(mutableListOf())
-    val prompts: MutableList<Pair<String, String>> = Collections.synchronizedList(mutableListOf())
+    // Request logs are read by tests while HTTP and gateway callbacks append.
+    // Copy-on-write lists give those readers stable snapshot iterators.
+    val timeline: MutableList<String> = CopyOnWriteArrayList()
+    val prompts: MutableList<Pair<String, String>> = CopyOnWriteArrayList()
 
     /**
      * Every prompt exactly as the model would see it (stored id → text). [prompts] holds the same turns with a leading
      * voice marker ([VOICE_MARK]) taken off, so inherited assertions on the user's words stay exact; the marker itself
      * is asserted through this list.
      */
-    val rawPrompts: MutableList<Pair<String, String>> = Collections.synchronizedList(mutableListOf())
-    val wsProtocolHeaders: MutableList<String> = Collections.synchronizedList(mutableListOf())
-    val wsPaths: MutableList<String> = Collections.synchronizedList(mutableListOf())
+    val rawPrompts: MutableList<Pair<String, String>> = CopyOnWriteArrayList()
+    val wsProtocolHeaders: MutableList<String> = CopyOnWriteArrayList()
+    val wsPaths: MutableList<String> = CopyOnWriteArrayList()
 
     @Volatile var accessToken = "AT-1"
     @Volatile var refreshToken = "RT-1"
@@ -64,7 +67,7 @@ class FakeHermesDashboard : AutoCloseable {
     val speakStatuses = java.util.concurrent.ConcurrentLinkedQueue<Int>()
 
     /** Arrival time (monotonic ms) of every `/api/audio/speak` request. */
-    val speakArrivals: MutableList<Long> = java.util.Collections.synchronizedList(mutableListOf())
+    val speakArrivals: MutableList<Long> = CopyOnWriteArrayList()
     @Volatile var transcribeDelayMs = 0L
 
     /** The WAV bytes of the latest /api/audio/transcribe request (what the Phone really uploaded). */
@@ -88,7 +91,10 @@ class FakeHermesDashboard : AutoCloseable {
      */
     @Volatile var beforeAdmission: ((JSONObject) -> Unit)? = null
 
-    /** How `session.create` behaves for given params: "ok", "rpc_error", "wrong_source" or "drop_after_create". */
+    /** Legacy row markers exercise earlier installs in most tests. */
+    var canonicalCreatedSources = false
+
+    /** How `session.create` behaves for given params: "ok", "rpc_error", "permission_denied", "runtime_draining", "wrong_source" or "drop_after_create". */
     @Volatile var createBehavior: (JSONObject) -> String = { "ok" }
 
     /**
@@ -182,7 +188,7 @@ class FakeHermesDashboard : AutoCloseable {
     private val builtAgents: MutableSet<String> = Collections.synchronizedSet(HashSet())
 
     /** Model switches that arrived while the session had no agent (pinned in memory only, as in the source). */
-    val switchesWithoutAgent: MutableList<String> = Collections.synchronizedList(mutableListOf())
+    val switchesWithoutAgent: MutableList<String> = CopyOnWriteArrayList()
 
     /**
      * B35-R1, a FAILED build (SOURCE-MODELLED, not observed live): how many deferred builds of a stored session fail.
@@ -201,7 +207,7 @@ class FakeHermesDashboard : AutoCloseable {
     private val buildsFailed: MutableMap<String, Int> = Collections.synchronizedMap(HashMap())
 
     /** Stored sessions whose failed build config.set restarted (each entry is one restart). */
-    val rebuilds: MutableList<String> = Collections.synchronizedList(mutableListOf())
+    val rebuilds: MutableList<String> = CopyOnWriteArrayList()
 
     /** The live resume's `status` for a stored session (null: omitted), from what the source would report. */
     @Volatile var resumeStatus: (String, String) -> String? = { _, status -> status }
@@ -240,10 +246,10 @@ class FakeHermesDashboard : AutoCloseable {
     @Volatile var modelSwitchErrorText: (String) -> String = { model -> "Model switch to $model failed (provider not authenticated)" }
 
     /** Anything that would have written the profile's config.yaml (a global switch, a sessionless reasoning set). */
-    val globalConfigWrites: MutableList<String> = Collections.synchronizedList(mutableListOf())
+    val globalConfigWrites: MutableList<String> = CopyOnWriteArrayList()
 
     /** The runtime each submitted turn ran on (stored id → model/provider/effort at that moment). */
-    val turnModels: MutableList<Pair<String, Runtime>> = Collections.synchronizedList(mutableListOf())
+    val turnModels: MutableList<Pair<String, Runtime>> = CopyOnWriteArrayList()
 
     /** Stored sessions (the dashboard's state.db rows): id → row fields, plus their transcript. */
     class Row(val id: String, var source: String, var title: String, var archived: Boolean, val hidden: Boolean) {
@@ -251,23 +257,73 @@ class FakeHermesDashboard : AutoCloseable {
 
         /** sessions.created_source: stamped with the source when the row is created and kept when `source` changes; null is an unstamped row. */
         var createdSource: String? = source
+        var toolsets: List<String>? = null
         var parentId: String? = null
         var endReason: String? = null
         var endedAt: Double? = null
         var startedAt: Double = 1_700_000_000.0
     }
-    /** Script for sessions created with a given source (e.g. the router), set before they exist. */
+    // Fixture scripts use app role names. Server provenance is stored separately in createdSource.
+    /** Live routing prompts go to the routing agent's stand-in: they are not work, so [prompts] and [rawPrompts] do not hold them, and per-session turn behaviors do not apply. */
+    val liveRouterPrompts: MutableList<Pair<String, String>> = CopyOnWriteArrayList()
+    @Volatile var liveRouter: (String) -> String = SyntheticRouter::live
+    @Volatile var liveRouterStatus: String = "complete"
+    /** "hold": the routing turn starts and waits for [finishHeldTurn]; "session_limit": refused. */
+    @Volatile var liveRouterBehavior: String = "start_first"
+    /** An old fixture's routing decision without a request carries the transcript. Off: the reply is sent exactly as scripted. */
+    @Volatile var routerRepliesFillRequest = true
+    private fun isLiveRouting(prompt: String) = prompt.startsWith("[Hermes Voice live routing request")
+    private fun turnEvents(stored: String, rawPrompt: String, prompt: String): List<Pair<String, JSONObject?>> {
+        if (isLiveRouting(rawPrompt)) return listOf(complete(liveRouter(rawPrompt), liveRouterStatus))
+        val events = scripts.getValue(stored)(prompt)
+        if (!routerRepliesFillRequest || rows[stored]?.hidden != true) return events
+        return events.map { (type, payload) ->
+            if (type == "message.complete" && payload != null) type to JSONObject(payload.toString()).put("text", SyntheticRouter.routedReply(payload.optString("text"), rawPrompt)) else type to payload
+        }
+    }
+
     val sourceScripts = HashMap<String, (String) -> List<Pair<String, JSONObject?>>>()
+    /** Opt in for title-aware owners. Shared with socket-free RPC fixtures. */
+    @Volatile var enforceTitles = false
+
+    object Titles {
+        private fun number(base: String, title: String): Long? =
+            if (title == base) 1 else if (title.startsWith("$base #")) title.substring(base.length + 2).toLongOrNull() else null
+
+        fun next(rows: Collection<Row>, base: String): String {
+            val highest = rows.mapNotNull { number(base, it.title) }.maxOrNull() ?: return base
+            return "$base #${maxOf(1L, highest) + 1}"
+        }
+
+        fun list(rows: Collection<Row>, params: JSONObject, sessionId: (String) -> String = { it }): JSONObject {
+            val base = params.optString("title")
+            val candidates = if (base.isEmpty()) rows.filter { params.optBoolean("include_hidden") || !it.hidden }
+            // Hermes matches the prefix even when the suffix is not a valid number.
+            else listOfNotNull(rows.reversed().filter { it.title.startsWith("$base #") }
+                .maxByOrNull { it.startedAt } ?: rows.find { it.title == base })
+            return JSONObject().put("sessions", org.json.JSONArray(candidates.map {
+                JSONObject().put("session_id", sessionId(it.id)).put("title", it.title)
+            }))
+        }
+
+        fun rename(rows: Collection<Row>, row: Row, title: String): Boolean {
+            if (rows.any { it.id != row.id && it.title == title }) return false
+            row.title = title
+            return true
+        }
+    }
+
     val rows: MutableMap<String, Row> = Collections.synchronizedMap(LinkedHashMap())
-    val rpcLog: MutableList<JSONObject> = Collections.synchronizedList(mutableListOf())
-    val restLog: MutableList<String> = Collections.synchronizedList(mutableListOf())
+    val rpcLog: MutableList<JSONObject> = CopyOnWriteArrayList()
+    val restLog: MutableList<String> = CopyOnWriteArrayList()
     private val createCounter = AtomicInteger()
+    private val receipts = java.util.concurrent.ConcurrentHashMap<String, String>()
 
     /** Per runtime id: images queued by image.attach_bytes, consumed by the next prompt.submit. */
     val queuedImages = HashMap<String, MutableList<String>>()
-    val notOwnedRefusals: MutableList<String> = Collections.synchronizedList(mutableListOf())
-    val consumedImages: MutableList<Pair<String, List<String>>> = Collections.synchronizedList(mutableListOf())
-    val stagedFiles: MutableList<Pair<String, ByteArray>> = Collections.synchronizedList(mutableListOf())
+    val notOwnedRefusals: MutableList<String> = CopyOnWriteArrayList()
+    val consumedImages: MutableList<Pair<String, List<String>>> = CopyOnWriteArrayList()
+    val stagedFiles: MutableList<Pair<String, ByteArray>> = CopyOnWriteArrayList()
     @Volatile var failFileAttach = false
 
     /**
@@ -304,7 +360,7 @@ class FakeHermesDashboard : AutoCloseable {
     @Volatile var readFault: ((String, Int) -> MockResponse?)? = null
 
     /** Every `GET /api/sessions...` read on arrival: its kind ("list", "detail", "messages", "reconciliation"), its offset and a monotonic millisecond clock. */
-    val readArrivals: MutableList<Triple<String, Int, Long>> = Collections.synchronizedList(mutableListOf())
+    val readArrivals: MutableList<Triple<String, Int, Long>> = CopyOnWriteArrayList()
 
     /** Called with the offset and the archived filter of every `GET /api/sessions`, before the page is built (a test latches the page or changes the rows here). */
     @Volatile var listPageHook: ((Int, String) -> Unit)? = null
@@ -362,7 +418,8 @@ class FakeHermesDashboard : AutoCloseable {
         val tip = rows.getValue(chain.last())
         return rowJson(row).put("id", tip.id).put("title", tip.title).put("message_count", tip.messages.size)
             .put("preview", tip.messages.lastOrNull()?.optString("content").orEmpty()).put("end_reason", JSONObject.NULL)
-            .put("_lineage_root_id", row.id).put("_lineage_ids", org.json.JSONArray(chain)).put("continuation_kind", "compression")
+            .put("_lineage_root_id", row.id).put("_lineage_ids", org.json.JSONArray().apply { chain.forEach { put(it) } })
+            .put("continuation_kind", "compression")
     }
 
     /** Another client (TUI, Desktop, Discord) rewrote the mutable `sessions.source` of a stored row. */
@@ -392,7 +449,7 @@ class FakeHermesDashboard : AutoCloseable {
     val storedFiles = HashMap<String, Pair<String, ByteArray>>()
 
     /** Each stored-file request as `route?path=…`, and the Authorization header it carried. */
-    val storedFileRequests: MutableList<Pair<String, String?>> = Collections.synchronizedList(mutableListOf())
+    val storedFileRequests: MutableList<Pair<String, String?>> = CopyOnWriteArrayList()
 
     /** When set, a stored-file request is answered with this status instead (no body). */
     @Volatile var storedFileStatus: Int? = null
@@ -602,7 +659,7 @@ class FakeHermesDashboard : AutoCloseable {
                 val all = synchronized(row.messages) { row.messages.map { JSONObject(it.toString()) } }
                 val end = (all.size - offset).coerceAtLeast(0)
                 val page = all.subList((end - limit).coerceAtLeast(0), end)
-                json(200, JSONObject().put("session_id", row.id).put("messages", org.json.JSONArray(page))
+                json(200, JSONObject().put("session_id", row.id).put("messages", org.json.JSONArray().apply { page.forEach { put(it) } })
                     .put("pagination", JSONObject().put("limit", limit).put("offset", offset).put("order", "latest")
                         .put("returned", page.size)))
             }
@@ -688,33 +745,61 @@ class FakeHermesDashboard : AutoCloseable {
                 "session.create" -> {
                     val behavior = createBehavior(params)
                     if (behavior == "rpc_error") { fail(5001, "create refused"); return }
-                    val stored = "s${createCounter.incrementAndGet()}"
+                    if (behavior == "permission_denied") {
+                        fail(5001, "create refused", JSONObject().put("reason", behavior))
+                        return
+                    }
+                    val stored = receipts.computeIfAbsent(params.getString("request_id")) { "s${createCounter.incrementAndGet()}" }
                     val runtime = "rt-$stored"
                     runtimeIds[stored] = runtime
-                    val seed = params.optJSONArray("messages")
-                    // methods_session._seed_row: a seeded parentless session is persisted at create time.
-                    if (seed != null && seed.length() > 0) {
-                        rows[stored] = Row(stored, if (behavior == "wrong_source") "someone-else" else params.optString("source"),
-                            params.optString("title"), false, params.optBoolean("hidden"))
-                        for (i in 0 until seed.length()) {
-                            val m = seed.getJSONObject(i)
-                            addMessage(stored, m.getString("role"), m.getString("content"), m.optString("display_kind") == "hidden")
-                        }
+                    val source = when (params.optString("source")) {
+                        "gui" -> if (params.optBoolean("hidden")) "recorder-phone-router" else "recorder-phone"
+                        "tool" -> "recorder-phone-router"
+                        else -> { fail(4001, "invalid_params"); return }
                     }
-                    scripts.putIfAbsent(stored, sourceScripts[params.optString("source")] ?: { listOf(complete("reply from $stored")) })
-                    // methods_session._create_overrides: per-session, never a global config write.
+                    val row = Row(stored, if (behavior == "wrong_source") "someone-else" else source,
+                        "", false, params.optBoolean("hidden"))
+                    if (behavior != "wrong_source") {
+                        val gui = params.getString("source") == "gui"
+                        if (canonicalCreatedSources || (gui && row.hidden))
+                            row.createdSource = if (gui) "desktop" else "tool"
+                    }
+                    row.toolsets = params.optJSONArray("toolsets")?.let { a -> List(a.length()) { a.getString(it) } }
+                    rows.putIfAbsent(stored, row)
+                    scripts.putIfAbsent(stored, sourceScripts[source] ?: { listOf(complete("reply from $stored")) })
                     val override = params.optString("model").takeIf { it.isNotBlank() && !ignoreCreateOverrides }
                     runtimes[stored] = if (override == null) profileDefault
-                        else Runtime(override, params.optString("provider"), params.optString("reasoning_effort"))
+                        else Runtime(override, params.optString("provider"), params.optString("reasoning"))
+                    if (behavior == "runtime_draining") {
+                        fail(5001, "draining after create", JSONObject().put("reason", behavior))
+                        return
+                    }
                     // The server created the session but the answer never arrives (connection lost).
                     // A graceful close frame (1011) instead of the answer (not a TCP reset, not a half-open connection).
                     if (behavior == "drop_after_create") { webSocket.close(1011, "dropped by fixture"); return }
                     sessionSockets[stored] = webSocket to runtime
                     val info = JSONObject().put("model", runtimes.getValue(stored).model)
-                    if (override != null && params.optString("provider").isNotBlank()) info.put("provider", params.optString("provider"))
+                    if (override != null) info.put("provider", params.optString("provider"))
+                        .put("reasoning_effort", params.optString("reasoning"))
                     reply(JSONObject().put("session_id", runtime).put("stored_session_id", stored).put("message_count", 0)
-                        .put("messages", org.json.JSONArray()).put("info", info))
+                        .put("messages", org.json.JSONArray()).put("info", info).put("revision", 0))
                     if (dropAfterCreateReply) webSocket.close(1001, "going away")
+                }
+                "session.list" -> if (enforceTitles) reply(synchronized(rows) {
+                    Titles.list(rows.values, params) { runtimeIds[it] ?: it }
+                })
+                    else fail(4001, "invalid_params")
+                "session.mutate" -> {
+                    val stored = runtimeIds.entries.firstOrNull { it.value == params.optString("session_id") }?.key
+                    val title = params.optJSONObject("payload")?.opt("title") as? String
+                    if (stored == null || title == null || params.optString("operation") != "rename")
+                        fail(4001, "invalid_params")
+                    else if (enforceTitles && !synchronized(rows) { Titles.rename(rows.values, rows.getValue(stored), title) })
+                        fail(-32603, "title held")
+                    else {
+                        if (!enforceTitles) rows.getValue(stored).title = title
+                        reply(JSONObject().put("revision", 1))
+                    }
                 }
                 "config.set" -> {
                     val key = params.optString("key")
@@ -860,6 +945,7 @@ class FakeHermesDashboard : AutoCloseable {
                         .put("message_count", 0).put("messages", org.json.JSONArray())
                         .put("info", info).put("running", false)
                         .put("queued", if (resumeQueued) JSONObject().put("user", "earlier") else JSONObject.NULL)
+                    if (enforceTitles) result.put("revision", 1)
                     resumeStatus(stored, status)?.let { result.put("status", it) }
                     beforeResumeReply?.invoke(result)
                     webSocket.send(JSONObject().put("jsonrpc", "2.0").put("id", id).put("result", result).toString())
@@ -877,13 +963,13 @@ class FakeHermesDashboard : AutoCloseable {
                     }
                     val rawPrompt = params.getString("text")
                     val prompt = voiceWords(rawPrompt)
-                    rawPrompts += stored to rawPrompt
-                    prompts += stored to prompt
+                    val liveRouting = isLiveRouting(rawPrompt)
+                    if (liveRouting) liveRouterPrompts += stored to rawPrompt else { rawPrompts += stored to rawPrompt; prompts += stored to prompt }
                     consumedImages += stored to (queuedImages.remove(runtime) ?: mutableListOf())
                     addMessage(stored, "user", rawPrompt)
                     timeline += "submit:$stored"
                     turnModels += stored to (runtimes[stored] ?: profileDefault)
-                    val behavior = turnBehavior(stored)
+                    val behavior = if (liveRouting) liveRouterBehavior else turnBehavior(stored)
                     if (behavior == "session_limit") {
                         fail(4090, "Hermes is at the active session limit (4/4).")
                         return
@@ -893,7 +979,7 @@ class FakeHermesDashboard : AutoCloseable {
                     if (status == "streaming" && behavior in setOf("start_first", "double_start", "hold")) webSocket.send(event("message.start", runtime, null))
                     val submitReply = JSONObject().put("jsonrpc", "2.0").put("id", id)
                         .put("result", JSONObject().put("status", status))
-                    submitReplyFault?.invoke(submitReply)
+                    if (!liveRouting) submitReplyFault?.invoke(submitReply)
                     webSocket.send(submitReply.toString())
                     when (behavior) {
                         "error_before_start" -> { webSocket.send(event("error", runtime, JSONObject().put("message", "Turn cancelled before the agent was ready"))); return }
@@ -908,8 +994,8 @@ class FakeHermesDashboard : AutoCloseable {
                     // Opt-in asynchronous fixture: acceptance and event emission have independent owners.
                     // Tests release events explicitly through pushLaterTurn; legacy behavior is unchanged.
                     if (behavior == "async_hold") return
-                    if (behavior == "hold") { heldTurns[stored] = HeldTurn(runtime, scripts.getValue(stored)(prompt)); return }
-                    scripts.getValue(stored)(prompt).forEach { (type, payload) ->
+                    if (behavior == "hold") { heldTurns[stored] = HeldTurn(runtime, turnEvents(stored, rawPrompt, prompt)); return }
+                    turnEvents(stored, rawPrompt, prompt).forEach { (type, payload) ->
                         if (type == "message.complete") addMessage(stored, "assistant", payload!!.optString("text"))
                         webSocket.send(event(type, runtime, payload))
                     }
@@ -920,7 +1006,8 @@ class FakeHermesDashboard : AutoCloseable {
                     val (frames, latest, truncated) = synchronized(ringLock) {
                         Triple(rings[runtime].orEmpty().filter { it.getLong("seq") > last }, seqs[runtime] ?: 0L, last < (evictedThrough[runtime] ?: 0L))
                     }
-                    reply(JSONObject().put("events", org.json.JSONArray(frames)).put("latest_seq", latest).put("truncated", truncated)
+                    reply(JSONObject().put("events", org.json.JSONArray().apply { frames.forEach { put(it) } })
+                        .put("latest_seq", latest).put("truncated", truncated)
                         .put("count", frames.size).put("epoch", replayEpoch).put("open_requests", org.json.JSONArray()))
                 }
                 else -> webSocket.send(JSONObject().put("jsonrpc", "2.0").put("id", id)
@@ -948,5 +1035,45 @@ class FakeHermesDashboard : AutoCloseable {
         fun interim(text: String): Pair<String, JSONObject> =
             "message.interim" to JSONObject().put("text", text).put("already_streamed", true)
         fun delta(text: String): Pair<String, JSONObject> = "message.delta" to JSONObject().put("text", text)
+    }
+}
+
+/**
+ * Test stand-ins for the routing agent's model. They exercise the app's contract, not reasoning quality: [SyntheticLiveRouter] names the listed alias the last user line contains,
+ * else the conversation the call follows, else asks; [routedReply] gives an old fixture's decision the transcript as its request.
+ */
+object SyntheticRouter {
+    private const val OPEN = "<<<TRANSCRIPT\n"
+    private const val CLOSE = "\nTRANSCRIPT>>>"
+    fun transcript(prompt: String): String? {
+        val from = prompt.indexOf(OPEN); val to = prompt.lastIndexOf(CLOSE)
+        return if (from < 0 || to < from) null else prompt.substring(from + OPEN.length, to)
+    }
+    fun routedReply(reply: String, prompt: String): String {
+        val json = try {
+            val tokener = org.json.JSONTokener(reply.trim())
+            val value = tokener.nextValue() as? JSONObject ?: return reply
+            if (tokener.nextClean() != 0.toChar()) return reply
+            value
+        } catch (_: Exception) { return reply }
+        if (json.has("request") || !(json.has("destination") || json.optString("action") == "create")) return reply
+        return json.put("request", transcript(prompt) ?: return reply).toString()
+    }
+    /** The contract's parse of an old fixture's reply, with the request a route or create now needs. */
+    fun parse(reply: String, status: String?, allowlist: com.rumi.hermesvoice.core.voice.DestinationAllowlist) =
+        com.rumi.hermesvoice.core.voice.RoutingContract.parse(routedReply(reply, "<<<TRANSCRIPT\nwords\nTRANSCRIPT>>>"), status, allowlist)
+    fun live(prompt: String): String {
+        val ref = Regex("(?m)^reference: (\\S+)$").find(prompt)?.groupValues?.get(1).orEmpty()
+        val lines = prompt.lines()
+        val from = lines.indexOf("<<<CONVERSATION"); val to = lines.indexOf("CONVERSATION>>>")
+        val said = if (from < 0 || to < from) emptyList() else lines.subList(from + 1, to).map { JSONObject(it) }.filter { it.getString("role") == "user" && it.getString("phase") != "earlier" }
+        val last = said.lastOrNull()?.getString("text").orEmpty()
+        val aliases = lines.filter { it.startsWith("{\"alias\":") }.map { JSONObject(it).getString("alias") }
+        val heard = last.lowercase().replace('-', ' ').replace('_', ' ')
+        val named = aliases.filter { heard.contains(it.replace('-', ' ').replace('_', ' ')) }.maxByOrNull { it.length }
+        val alias = named ?: aliases.singleOrNull()?.takeIf { prompt.contains("This call already follows") }
+        val decision = JSONObject().put("ref", ref)
+        return (if (alias == null || last.isBlank()) decision.put("action", "clarify").put("question", "어느 대화로 보낼까요?")
+            else decision.put("action", "route").put("destination", alias).put("request", last.trim())).toString()
     }
 }

@@ -38,9 +38,13 @@ import org.json.JSONObject
  *                                ([com.rumi.hermesvoice.core.wake.WakeAdmission])
  */
 object WatchLinkPaths {
+    const val VOICE_SELECTION_CHECK = "/hv/v1/voice/selection_check"
+    const val VOICE_SELECTION_CONFIRMED = "/hv/v1/voice/selection_confirmed"
     /** Exact-node Live controls/status; never raw PCM or a playback receipt. */
     const val LIVE_CONTROL = "/hv/v1/live/control"
     const val LIVE_STATUS = "/hv/v1/live/status"
+    /** Phone → Watch retained data item: whether the Phone still has an account for Live (see [LiveAccountItem]). */
+    const val LIVE_ACCOUNT = "/hv/v1/live/account"
     const val TURN_PREFIX = "/hv/v1/turn/"
     const val STATE = "/hv/v1/state"
 
@@ -66,11 +70,18 @@ object WatchLinkPaths {
 
     /** Phone → Watch: the newer-schema diagnostics request. An older Watch has no handler for this path and ignores it. */
     const val DIAG_REQUEST_V2 = "/hv/v1/diag/request2"
+    const val DIAG_REQUEST_V3 = "/hv/v1/diag/request3"
     const val DIAG_RESPONSE = "/hv/v1/diag/response"
     const val NAVIGATE = "/hv/v1/navigate"
 
     /** Phone → Watch: a final answer for this Watch arrived without audio; the Watch shows its own alert ([ReplyAlertMessage]). */
     const val REPLY = "/hv/v1/reply"
+
+    /** Phone → Watch: proactive router alert ([ProactiveAlertMessage]). */
+    const val PROACTIVE = "/hv/v1/proactive"
+
+    /** Watch → Phone: durable presentation or refusal of a proactive alert attempt ([ProactiveAlertAck]). */
+    const val PROACTIVE_ACK = "/hv/v1/proactive-ack"
     const val SETTINGS = "/hv/v1/settings"
     const val READER_REQUEST = "/hv/v1/reader/request"
     const val READER_RESPONSE = "/hv/v1/reader/response"
@@ -94,9 +105,11 @@ object WatchLinkPaths {
         return TURN_PREFIX + turnId
     }
 
-    fun playPath(turnId: String, sequence: Int): String {
+    fun playPath(turnId: String, sequence: Int, scope: String? = null, generation: Long? = null): String {
         require(isValidTurnId(turnId) && sequence >= 0) { "invalid play target" }
-        return "$PLAY_PREFIX$turnId/$sequence"
+        if (scope == null) return "$PLAY_PREFIX$turnId/$sequence"
+        require(scope.matches(Regex("[a-f0-9]{64}")) && generation != null && generation >= 0)
+        return "$PLAY_PREFIX$turnId/$sequence/$scope/$generation"
     }
 
     /** The turn id a `/hv/v1/turn/<id>` path names, or null for anything else. */
@@ -180,9 +193,8 @@ class WatchTurnUpload(
     /** The wake claim this wake-phrase turn was made under when both devices listen; else null. */
     val wakeClaimId: String? = null,
     /**
-     * The conversation selected on the Watch when it sent this turn (a stored session id the
-     * Phone's reader gave it), or null. Used only while the Phone's routing is off, and only if it
-     * is one of the Phone's active conversations; optional, so older Phones simply ignore it.
+     * The Watch's selection at capture start, or null. The Phone validates ownership and
+     * confirms the selection with the originating Watch before submitting.
      */
     val target: String? = null,
     /**
@@ -191,15 +203,18 @@ class WatchTurnUpload(
      * never receives a navigation.
      */
     val selectionGeneration: Long? = null,
+    val captureAccount: String? = null,
 ) {
     val recognizedText: String? get() = if (mimeType == MIME_TEXT) String(audio, StandardCharsets.UTF_8).trim() else null
 
     fun toFrame(): LinkFrame = LinkFrame(
-        JSONObject().put("v", 1).put("turn_id", turnId).put("trigger", trigger.name).put("mime", mimeType).put("bytes", audio.size)
+        // Older Phones would route selected uploads with routing enabled. Require a peer that understands direct selection.
+        JSONObject().put("v", if (target == null) 1 else 2).put("turn_id", turnId).put("trigger", trigger.name).put("mime", mimeType).put("bytes", audio.size)
             .apply {
                 if (wakeClaimId != null) put("claim", wakeClaimId)
                 if (target != null) put("target", target)
                 if (selectionGeneration != null) put("sel_gen", selectionGeneration)
+                if (captureAccount != null) put("capture_account", captureAccount)
             },
         audio,
     )
@@ -208,17 +223,19 @@ class WatchTurnUpload(
         const val MIME_WAV = "audio/wav"
         const val MIME_TEXT = "text/plain; charset=utf-8"
         const val MAX_RECOGNIZED_CHARS = com.rumi.hermesvoice.core.wake.WakeContract.MAX_REQUEST_CHARS
+        private val CAPTURE_ACCOUNT = Regex("[a-f0-9]{64}")
 
         fun recognized(turnId: String, text: String, wakeClaimId: String? = null, target: String? = null,
-                       selectionGeneration: Long? = null): WatchTurnUpload =
+                       selectionGeneration: Long? = null, captureAccount: String? = null): WatchTurnUpload =
             WatchTurnUpload(turnId, TurnTrigger.WAKE_PHRASE, MIME_TEXT, text.trim().toByteArray(StandardCharsets.UTF_8), wakeClaimId, target,
-                selectionGeneration)
+                selectionGeneration, captureAccount)
 
         /** Validates the frame against the channel path it arrived on; anything off is rejected. */
         fun fromFrame(path: String, frame: LinkFrame): WatchTurnUpload {
             val pathTurnId = WatchLinkPaths.turnIdFromPath(path) ?: throw LinkProtocolException("not a turn path")
             val header = frame.header
-            if (header.optInt("v") != 1) throw LinkProtocolException("unsupported turn version")
+            val version = header.optInt("v")
+            if (version != 1 && version != 2) throw LinkProtocolException("unsupported turn version")
             if (header.optString("turn_id") != pathTurnId) throw LinkProtocolException("turn id does not match path")
             val mime = header.optString("mime")
             if (mime != MIME_WAV && mime != MIME_TEXT) throw LinkProtocolException("turn payload must be $MIME_WAV or text")
@@ -236,12 +253,18 @@ class WatchTurnUpload(
                 is String -> raw.takeIf(DestinationAllowlist::isValidSessionId) ?: throw LinkProtocolException("bad target")
                 else -> throw LinkProtocolException("bad target")
             }
+            if (version == 2 && target == null) throw LinkProtocolException("missing target")
             val selectionGeneration = when (val raw = header.opt("sel_gen")) {
                 null -> null
                 is Int, is Long -> (raw as Number).toLong().takeIf { it >= 0 } ?: throw LinkProtocolException("bad selection generation")
                 else -> throw LinkProtocolException("bad selection generation")
             }
-            val upload = WatchTurnUpload(pathTurnId, trigger, mime, frame.payload, claim, target, selectionGeneration)
+            val account = when (val raw = header.opt("capture_account")) {
+                null -> null
+                is String -> raw.takeIf { CAPTURE_ACCOUNT.matches(it) } ?: throw LinkProtocolException("bad capture account")
+                else -> throw LinkProtocolException("bad capture account")
+            }
+            val upload = WatchTurnUpload(pathTurnId, trigger, mime, frame.payload, claim, target, selectionGeneration, account)
             if (mime == MIME_WAV) {
                 if (frame.payload.size <= WAV_HEADER_BYTES) throw LinkProtocolException("turn audio is empty")
             } else {
@@ -259,18 +282,27 @@ class WatchTurnUpload(
 }
 
 /** Phone → Watch talk-state projection. [terminal] ends the turn on the Watch UI. */
-data class TurnStateMessage(val turnId: String, val stage: String, val detail: String, val terminal: Boolean, val replay: Boolean = false) {
+data class TurnStateMessage(val turnId: String, val stage: String, val detail: String, val terminal: Boolean, val replay: Boolean = false,
+                            val proactiveBodyScope: String? = null, val proactiveGeneration: Long? = null) {
     /** [replay]: the turn ended because the reply's audio did not play; the Watch may offer to play it again ([ReplayRequest]). */
     fun encode(): ByteArray = JSONObject().put("turn_id", turnId).put("stage", stage).put("detail", detail.take(MAX_DETAIL))
-        .put("terminal", terminal).apply { if (replay) put("replay", true) }.toString().toByteArray(StandardCharsets.UTF_8)
+        .put("terminal", terminal).apply {
+            if (replay) put("replay", true)
+            proactiveBodyScope?.let { put("proactive_scope", it).put("proactive_generation", proactiveGeneration) }
+        }.toString().toByteArray(StandardCharsets.UTF_8)
 
     companion object {
         const val MAX_DETAIL = 280
 
         fun decode(bytes: ByteArray): TurnStateMessage? = runCatching {
             val json = JSONObject(String(bytes, StandardCharsets.UTF_8))
+            val scope = json.optString("proactive_scope").takeIf { it.matches(Regex("[a-f0-9]{64}")) }
+            val generation = json.optLong("proactive_generation", -1).takeIf { it >= 0 }
+            // A malformed scoped STOP must not become an ordinary, unscoped STOP.
+            if (json.has("proactive_scope") || json.has("proactive_generation"))
+                require(scope != null && generation != null)
             TurnStateMessage(json.getString("turn_id"), json.getString("stage"), json.optString("detail").take(MAX_DETAIL),
-                json.optBoolean("terminal"), json.optBoolean("replay"))
+                json.optBoolean("terminal"), json.optBoolean("replay"), scope, generation)
         }.getOrNull()?.takeIf { WatchLinkPaths.isValidTurnId(it.turnId) }
     }
 }
@@ -400,13 +432,24 @@ class PlayRequest(
      * field "defer"; an older Watch ignores it.
      */
     val deferrable: Boolean = false,
+    val proactiveBodyScope: String? = null,
+    val proactiveGeneration: Long? = null,
 ) {
+    init {
+        require((proactiveBodyScope == null && proactiveGeneration == null) ||
+            (proactiveBodyScope?.matches(Regex("[a-f0-9]{64}")) == true && proactiveGeneration != null && proactiveGeneration >= 0))
+    }
+
     /** A recording Watch refuses this utterance instead of playing it over the recording. */
     val refusedWhileRecording: Boolean get() = later || deferrable
 
     fun toFrame(): LinkFrame = LinkFrame(
         JSONObject().put("v", 1).put("turn_id", turnId).put("seq", sequence).put("role", role).put("mime", mimeType)
-            .put("bytes", audio.size).apply { if (later) put("later", true); if (deferrable) put("defer", true) },
+            .put("bytes", audio.size).apply {
+                if (later) put("later", true)
+                if (deferrable) put("defer", true)
+                proactiveBodyScope?.let { put("proactive_scope", it).put("proactive_generation", proactiveGeneration) }
+            },
         audio,
     )
 
@@ -422,15 +465,17 @@ class PlayRequest(
             }
             return PlayRequest(turnId, header.optInt("seq", -1).also { if (it < 0) throw LinkProtocolException("bad seq") },
                 header.optString("role"), mime, frame.payload, later = header.optBoolean("later", false),
-                deferrable = header.optBoolean("defer", false))
+                deferrable = header.optBoolean("defer", false),
+                proactiveBodyScope = if (header.has("proactive_scope")) header.getString("proactive_scope") else null,
+                proactiveGeneration = if (header.has("proactive_generation")) header.getLong("proactive_generation") else null)
         }
     }
 }
 
 /** Watch → Phone: playback of (turnId, seq) finished ([ok]) or failed/was stopped. */
-data class PlayedAck(val turnId: String, val sequence: Int, val ok: Boolean, val error: String = "") {
+data class PlayedAck(val turnId: String, val sequence: Int, val ok: Boolean, val error: String = "", val noEffect: Boolean = false) {
     fun encode(): ByteArray = JSONObject().put("turn_id", turnId).put("seq", sequence).put("ok", ok).put("error", error.take(120))
-        .toString().toByteArray(StandardCharsets.UTF_8)
+        .apply { if (!ok && noEffect) put("no_effect", true) }.toString().toByteArray(StandardCharsets.UTF_8)
 
     companion object {
         /**
@@ -441,7 +486,7 @@ data class PlayedAck(val turnId: String, val sequence: Int, val ok: Boolean, val
 
         fun decode(bytes: ByteArray): PlayedAck? = runCatching {
             val json = JSONObject(String(bytes, StandardCharsets.UTF_8))
-            PlayedAck(json.getString("turn_id"), json.getInt("seq"), json.getBoolean("ok"), json.optString("error"))
+            PlayedAck(json.getString("turn_id"), json.getInt("seq"), json.getBoolean("ok"), json.optString("error"), json.optBoolean("no_effect"))
         }.getOrNull()
     }
 }
@@ -486,5 +531,73 @@ data class ReplyAlertMessage(val identity: String, val sessionId: String) {
             if (json.opt("v") != 1) return@runCatching null
             ReplyAlertMessage(json.opt("identity") as? String ?: return@runCatching null, json.opt("session_id") as? String ?: return@runCatching null)
         }.getOrNull()
+    }
+}
+
+/** A proactive alert is read-only router content, not a selectable Watch conversation. */
+data class ProactiveAlertMessage(val identity: String, val scope: String, val text: String, val quiet: Boolean, val bodyScope: String = scope, val rowId: Long = 0, val attempt: String = "") {
+    init {
+        require(com.rumi.hermesvoice.core.notify.ReplyAlert.isValidIdentity(identity))
+        require(scope.matches(Regex("[a-f0-9]{64}")) && bodyScope.matches(Regex("[a-f0-9]{64}")) && text.isNotBlank() && text.length <= MAX_TEXT)
+        require(attempt.isEmpty() || attempt.matches(Regex("[a-f0-9-]{36}")))
+    }
+
+    fun encode(): ByteArray = JSONObject().put("v", 1).put("identity", identity).put("scope", scope)
+        .put("text", text).put("quiet", quiet).put("body_scope", bodyScope).put("row_id", rowId).put("attempt", attempt).toString().toByteArray(StandardCharsets.UTF_8)
+
+    companion object {
+        const val PATH = WatchLinkPaths.PROACTIVE
+        const val ACK_PATH = WatchLinkPaths.PROACTIVE_ACK
+        const val MAX_TEXT = 16000
+        fun decode(bytes: ByteArray): ProactiveAlertMessage? = runCatching {
+            if (bytes.size > 100_000) return@runCatching null
+            val json = JSONObject(String(bytes, StandardCharsets.UTF_8))
+            if (json.optInt("v") != 1) return@runCatching null
+            ProactiveAlertMessage(json.opt("identity") as? String ?: return@runCatching null,
+                json.opt("scope") as? String ?: return@runCatching null,
+                json.opt("text") as? String ?: return@runCatching null,
+                json.opt("quiet") as? Boolean ?: return@runCatching null,
+                json.opt("body_scope") as? String ?: return@runCatching null, json.optLong("row_id", 0), json.optString("attempt"))
+        }.getOrNull()
+    }
+}
+
+/** Only a durable, attempt-specific decision can transfer Phone custody. */
+data class ProactiveAlertAck(val identity: String, val scope: String, val bodyScope: String,
+                             val attempt: String, val presented: Boolean) {
+    fun encode(): ByteArray = JSONObject().put("v", 1).put("identity", identity).put("scope", scope)
+        .put("body_scope", bodyScope).put("attempt", attempt).put("presented", presented)
+        .toString().toByteArray(StandardCharsets.UTF_8)
+
+    fun matches(message: ProactiveAlertMessage): Boolean = identity == message.identity &&
+        scope == message.scope && bodyScope == message.bodyScope && attempt == message.attempt
+
+    companion object {
+        fun decode(bytes: ByteArray): ProactiveAlertAck? = runCatching {
+            if (bytes.size > 512) return null
+            val json = JSONObject(String(bytes, StandardCharsets.UTF_8))
+            if (json.optInt("v") != 1) return null
+            ProactiveAlertAck(json.getString("identity"), json.getString("scope"), json.getString("body_scope"),
+                json.getString("attempt"), json.get("presented") as? Boolean ?: return null)
+        }.getOrNull()
+    }
+}
+
+/** Retained, so a hidden or unreachable Watch hears it. [seq] only grows: an older item changes nothing. */
+data class LiveAccountItem(val signedIn: Boolean, val seq: Long, val scope: String? = null, val bodyScope: String? = null) {
+    fun authorizes(message: ProactiveAlertMessage): Boolean =
+        signedIn && scope == message.scope && bodyScope == message.bodyScope
+
+    fun toJson(): String = JSONObject().put("v", 1).put("signed_in", signedIn).put("seq", seq)
+        .put("scope", scope).put("body_scope", bodyScope).toString()
+
+    companion object {
+        fun parse(json: String): LiveAccountItem? = runCatching {
+            val parsed = JSONObject(json)
+            if (parsed.optInt("v") != 1) return null
+            LiveAccountItem(parsed.get("signed_in") as? Boolean ?: return null, (parsed.get("seq") as? Number)?.toLong() ?: return null,
+                (parsed.opt("scope") as? String)?.takeIf { it.matches(Regex("[a-f0-9]{64}")) },
+                (parsed.opt("body_scope") as? String)?.takeIf { it.matches(Regex("[a-f0-9]{64}")) })
+        }.getOrNull()?.takeIf { it.seq > 0 }
     }
 }

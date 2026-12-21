@@ -85,7 +85,8 @@ class HoldToTalkUiTest {
                         ReaderSurface.SESSIONS -> SessionsSurface(sessions, null, sessionsFocus, onSelect = { selected += it },
                             onRefresh = {}, onScrollStep = {})
                         ReaderSurface.CHAT -> ChatSurface("Conversation 1", history, chatFocus, onOlder = {}, onRetry = {},
-                            onScrollStep = {}) { TalkStatusLine(talk, wakeListening = false) }
+                            onScrollStep = {}, talkStatus = { TalkStatusLine(talk, wakeListening = false) })
+                        ReaderSurface.FIXED -> Unit
                     }
                     LaunchedEffect(surface) {
                         runCatching { if (surface == ReaderSurface.SESSIONS) sessionsFocus.requestFocus() else chatFocus.requestFocus() }
