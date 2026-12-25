@@ -34,6 +34,7 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.launch
@@ -806,12 +807,11 @@ class VoiceTurnOrchestrator(
                 is VoiceTurnOutcome -> return first
                 else -> error("unexpected preparation result")
             }
-            val delivered = when (val result = send(request, prepared)) {
+            val delivered = when (val result = send(request, prepared) { unreleased = it }) {
                 is Delivered -> result
                 is VoiceTurnOutcome -> return result
                 else -> error("unexpected delivery result")
             }
-            unreleased = delivered.turn
             listener.onDelivered(delivered.route)
             request.listener?.onDelivered(delivered.route)
             if (!delivered.turn.attributable) {
@@ -835,6 +835,8 @@ class VoiceTurnOrchestrator(
         } finally {
             // Stopped or failed before the reply was followed: the destination subscription is released here, once.
             unreleased?.release()
+            // Also when it ended before [respond], which does this itself: its record, if still owed, can then be recovered.
+            acceptedTurns?.idle(request.turnId)
             held[0]?.let { sessionGate.release(it) }
             stoppable.remove(request.turnId, self)
         }
@@ -970,9 +972,9 @@ class VoiceTurnOrchestrator(
 
     /**
      * After the acknowledgement: submits the turn's request at once, even while an earlier request to the same
-     * session is still being answered. Not under [deliveryLock].
+     * session is still being answered. Not under [deliveryLock]. [onTurn] gets the accepted turn at once, to release it however this ends.
      */
-    private suspend fun send(request: VoiceTurnRequest, prepared: Prepared): Any {
+    private suspend fun send(request: VoiceTurnRequest, prepared: Prepared, onTurn: (SubmittedTurn) -> Unit): Any {
         val stage = VoiceTurnStage.DELIVERING
         val route = prepared.route
         try {
@@ -987,6 +989,7 @@ class VoiceTurnOrchestrator(
             }
             val submitted = conversations.submit(route.destination.storedSessionId,
                 if (request.sentByVoice) VoiceTurnPrompt.compose(route.request) else route.request)
+            onTurn(submitted)
             // Receipt at the real submit boundary, not after the journal's awaited IO.
             // Observer errors cannot discard positively accepted work or authorize resend.
             runCatching { listener.onSubmitted(route) }
@@ -1003,6 +1006,7 @@ class VoiceTurnOrchestrator(
                         noticeTitle = com.rumi.hermesvoice.core.notify.ReplyAlertContent.NOTICE_LIMIT_TITLE, namespace = request.namespace)) {}
                 }
                 if (request.turnId in stopRequested) acceptedTurns?.settle(request.turnId)
+                currentCoroutineContext().ensureActive()
             }
             return Delivered(route, submitted, prepared.settings)
         } catch (error: com.rumi.hermesvoice.core.HermesPromptUncertainException) {

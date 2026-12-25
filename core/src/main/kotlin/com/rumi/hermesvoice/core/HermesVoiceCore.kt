@@ -30,6 +30,7 @@ import com.rumi.hermesvoice.core.watchlink.WatchTurnIntake
 import java.io.IOException
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
 import okhttp3.OkHttpClient
 
@@ -210,21 +211,23 @@ class ChatService(
             }
             return ChatSendResult.Accepted(turn.submitStatus)
         }
-        turn.acceptance?.let { acceptance ->
-            val saved = accepted?.begin(com.rumi.hermesvoice.core.net.AcceptedTurn(sendId, if(liveContext==null) com.rumi.hermesvoice.core.net.AcceptedKind.TEXT else com.rumi.hermesvoice.core.net.AcceptedKind.LIVE, storedSessionId, acceptance, System.currentTimeMillis(), sendNamespace, origin, watchNode))
-            if (saved == false) {
-                // The note could not be saved: the live wait below still delivers the reply, but a closed app could not recover it. Never sent again.
-                handOff(com.rumi.hermesvoice.core.notify.FinalReply(com.rumi.hermesvoice.core.notify.ReplyAlert.identityOf(sendId, "limit"), storedSessionId,
-                    origin, heard = false, cancelled = false, source = com.rumi.hermesvoice.core.notify.FinalReplySource.TEXT,
-                    text = com.rumi.hermesvoice.core.notify.ReplyAlertContent.NOTICE_LIMIT_TEXT, quiet = true,
-                    noticeTitle = com.rumi.hermesvoice.core.notify.ReplyAlertContent.NOTICE_LIMIT_TITLE, namespace = sendNamespace, watchNode=watchNode)) {}
-            }
-        }
         var reply: RecipientEvent.Complete? = null
         var replied = false
         val slot = "chat-activity-${java.util.UUID.randomUUID()}"
         activity?.begin(slot, storedSessionId)
         return try {
+            turn.acceptance?.let { acceptance ->
+                val saved = accepted?.begin(com.rumi.hermesvoice.core.net.AcceptedTurn(sendId, if(liveContext==null) com.rumi.hermesvoice.core.net.AcceptedKind.TEXT else com.rumi.hermesvoice.core.net.AcceptedKind.LIVE, storedSessionId, acceptance, System.currentTimeMillis(), sendNamespace, origin, watchNode))
+                if (saved == false) {
+                    // The note could not be saved: the live wait below still delivers the reply, but a closed app could not recover it. Never sent again.
+                    handOff(com.rumi.hermesvoice.core.notify.FinalReply(com.rumi.hermesvoice.core.notify.ReplyAlert.identityOf(sendId, "limit"), storedSessionId,
+                        origin, heard = false, cancelled = false, source = com.rumi.hermesvoice.core.notify.FinalReplySource.TEXT,
+                        text = com.rumi.hermesvoice.core.notify.ReplyAlertContent.NOTICE_LIMIT_TEXT, quiet = true,
+                        noticeTitle = com.rumi.hermesvoice.core.notify.ReplyAlertContent.NOTICE_LIMIT_TITLE, namespace = sendNamespace, watchNode=watchNode)) {}
+                }
+            }
+            // A Stop during the save ends here, before a reply that is already waiting is taken for the user.
+            kotlinx.coroutines.currentCoroutineContext().ensureActive()
             turn.collect(replyTimeoutMs) { event ->
                 probe.trace.stage = com.rumi.hermesvoice.core.diag.DiagStage.RECEIVE
                 when (event) {

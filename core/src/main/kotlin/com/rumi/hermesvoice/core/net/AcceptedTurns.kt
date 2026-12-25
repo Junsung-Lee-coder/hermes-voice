@@ -15,6 +15,7 @@ import java.io.IOException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
@@ -61,15 +62,21 @@ class AcceptedTurnStore(
     private val unsaved = LinkedHashMap<String, AcceptedTurn>()
     private val unsettled = HashSet<String>()
 
-    /** Records the accepted turn. True when the file took it; false when it did not: the turn is then owed by this process only, until a later write succeeds. */
+    /**
+     * Records the accepted turn. True when the file took it; false when it did not: the turn is then owed by this process only, until a later write succeeds.
+     * Hermes already has the request, so a Stop neither skips this nor interrupts it: it returns, and the caller, which now has to call [idle], sees the Stop next.
+     */
     suspend fun begin(turn: AcceptedTurn): Boolean {
         synchronized(this) { live += turn.id }
-        return withContext(Dispatchers.IO) {
-            synchronized(this@AcceptedTurnStore) {
-                unsettled -= turn.id
-                unsaved.remove(turn.id)
-                unsaved[turn.id] = turn
-                write(view().takeLast(max))
+        // Two steps: a single withContext that also changes the dispatcher would still throw on its way back to a cancelled caller.
+        return withContext(NonCancellable) {
+            withContext(Dispatchers.IO) {
+                synchronized(this@AcceptedTurnStore) {
+                    unsettled -= turn.id
+                    unsaved.remove(turn.id)
+                    unsaved[turn.id] = turn
+                    write(view().takeLast(max))
+                }
             }
         }
     }
