@@ -43,9 +43,9 @@ object SettingsHelp {
     fun liveIdle() = HelpTopic("live_idle", "Live idle grace", listOf(
         "Choose every whole second from 1 through 60; default 10 seconds. Phone owns the saved setting and syncs it to Watch. Changing or restoring it never starts a call.",
         "Genuine user speech and Live output keep dialogue active. Silent Hermes work, polling and keepalives do not. Each call also has a 30-minute absolute cap, including setup.",
-        "Hanging up (Talk, End Live, the notification's Stop, Watch's end) closes the microphone and media at once and doesn't cancel work already delegated. The routing agent's handoff and every later reply in the conversation that took the work can reopen Live on the device that delegated it, on a new connection, within the Follow for window. It's told as that conversation's reply. If two devices delegated to one conversation, a later reply goes to the one that delegated last. Replies in other conversations don't reopen it.",
+        "Hanging up (Talk, End Live, the notification's Stop, Watch's end) closes the microphone and media at once and doesn't cancel work already delegated. The routing agent's handoff and every later reply in the conversation that took the work can reopen Live on a new connection, within the Follow for window. It opens on the device of your latest accepted voice or Live request, if Live is on there; otherwise the reply follows Speak later replies or the headset setting. It's told as that conversation's reply, once, on one device. Replies in other conversations don't reopen it.",
         "After automatic idle suspension, a new final answer in the conversation the call was following can also reopen Live, as long as the call has no delegated work still out.",
-        "While Live is on, a notification-backed service keeps the app receiving replies, and a call's end leaves it running. It starts no call or microphone by itself. Reopening needs Android's admission and the audio route at that moment, so it isn't guaranteed. If Live can't reopen or the call ends without speaking a reply, the text stays in the conversation. Live won't retry that reply or send a playback warning. Watch work never opens the Phone microphone.",
+        "While Live is on, a notification-backed service keeps the app receiving replies, and a call's end leaves it running. It starts no call or microphone by itself. Reopening needs Android's admission and the audio route at that moment, so it isn't guaranteed. If Live can't reopen or the call ends without speaking a reply, the text stays in the conversation, with no playback warning. A reply Live never confirmed receiving may be offered again, with at most two automatic connections. Watch work never opens the Phone's built-in microphone.",
         "That device's Live OFF, a headset privacy change, sign-out or an account change take the authority back, and a request not yet sent is reported as not submitted. Navigating, and the background relay's or standby's Stop, don't cancel delegated work.",
     ))
 
@@ -57,19 +57,20 @@ object SettingsHelp {
 
     fun live(device: String) = HelpTopic("${device.lowercase()}_live_enabled", "$device Live", listOf(
         "OFF keeps recording, transcription, Hermes and reply speech unchanged. ON makes this device’s Talk and enabled microphone entrypoints use Live. Changing the setting never starts the microphone. Phone and Watch modes are independent.",
-        "Live sends audio to OpenAI and is billed while connected, including silence and mute. The host keeps the API key. End stops Live audio, not an already submitted Hermes task. Connections are not retried automatically.",
-        "Live uses this account's registered routing agent to normalize the request and choose an eligible conversation, ask a question or find no work. The app rechecks the agent's destination and sends only its normalized request once; the role-labelled transcript remains separate context. Live can discuss small talk and simple questions directly. Only the bound conversation's visible recent messages and arriving replies go to Live; canonical history, alerts and unread remain separate. Live uses no separate TTS. End stops this call's audio; replies from a conversation that took work can still come back, as Live idle grace explains.",
-        if (device == "Watch") "Watch Live uses real Watch microphone/speaker audio. An ordinary call runs on its own WebRTC connection from the Watch, over the Watch's default internet route (Bluetooth through the Phone, Wi-Fi or LTE); the Phone keeps the sign-in and asks for the session. With a private or headset route the call uses the paired Wear channel and the Phone's network instead; a failed direct call never falls back to that relay. Phone Live mode may be OFF, and a Watch call never uses the Phone microphone or input permission unless you chose a verified Phone headset input. No backend key is stored on Watch. A private Phone headset has exclusive output priority: Watch microphone and work continue, while provider audio plays only on that Phone headset. Output admission failure retains input/text and never enables a public speaker. Phone/relay loss stops Live without direct-Watch, Phone-mic or TTS fallback. You don't need to name a conversation or use a set sentence; the routing agent chooses it and Phone rechecks that choice before sending." else "Private headset output needs a positively confirmed Android communication route. If unavailable or disconnected, Live stops without a speaker fallback."
+        "Live sends audio to OpenAI and is billed while connected, including silence and mute. The host keeps the API key. End stops Live audio, not an already submitted Hermes task. A failed Phone call is not retried; a Watch call refreshes an expired sign-in and tries once more.",
+        "With a conversation selected when the call starts, work goes to that conversation in your current words, without the routing agent. With none selected, Live uses this account's registered routing agent to normalize the request and choose an eligible conversation, ask a question or find no work. The app rechecks the agent's destination and sends only its normalized request once; the role-labelled transcript remains separate context. Live can discuss small talk and simple questions directly. Live uses no separate TTS. End stops this call's audio; replies from a conversation that took work can still come back, as Live idle grace explains.",
+        "Besides the call's audio, Live gets a wake request, the bound conversation's visible recent messages and arriving replies, your latest Live text (at most 24 messages from the past 24 hours) and, with no conversation selected, the titles and voice names of your conversations. Debug builds made with profile context also send short excerpts of the profile's SOUL.md, USER.md and MEMORY.md. Canonical history, alerts and unread remain separate.",
+        if (device == "Watch") "Watch Live uses real Watch microphone/speaker audio. An ordinary call runs on its own WebRTC connection from the Watch, over the Watch's default internet route (Bluetooth through the Phone, Wi-Fi or LTE); the Phone keeps the sign-in and asks for the session. With a private or headset route the call uses the paired Wear channel and the Phone's network instead; a failed direct call never falls back to that relay. Phone Live mode may be OFF, and a Watch call never uses the Phone microphone or input permission unless you chose a verified Phone headset input. No backend key is stored on Watch. A private Phone headset has exclusive output priority: Watch microphone and work continue, while provider audio plays only on that Phone headset. Output admission failure retains input/text and never enables a public speaker. Phone/relay loss stops Live without direct-Watch, Phone-mic or TTS fallback. With no conversation selected when the call starts, the routing agent decides where work goes. You don't need to name a conversation or use a set sentence; the routing agent chooses it and Phone rechecks that choice before sending." else "Private headset output needs a positively confirmed Android communication route. If unavailable or disconnected, Live stops without a speaker fallback."
     ))
 
     fun spokenReplies() = HelpTopic(SPOKEN_REPLIES, "Spoken replies", listOf(
         "Live ON uses Live output audio for conversation messages and replies, never separate synthesis. These recording/STT/reply-speech options apply to operations admitted with Live OFF.",
         "With Live OFF, the routing acknowledgement and the final reply always play. They play on whichever device, this phone or the Watch, " +
-            "sent the most recent voice request; text messages don't change that.",
+            "sent the most recent accepted voice or Live request; text messages don't change that.",
         "\"Play first response\" and \"Play middle responses\" choose whether those earlier replies are spoken as well. " +
             "Both are saved on this phone.",
         "With \"Use headset\" on and a headset connected, this phone's answers are spoken through the headset whatever " +
-            "these choices are, including answers to messages you type.",
+            "these choices are, including, unless Phone Live is on, answers to messages you type.",
     ))
 
     fun useHeadset() = HelpTopic(USE_HEADSET, "Use headset", listOf(
@@ -77,7 +78,7 @@ object SettingsHelp {
             "this app neither forces nor blocks it.",
         "On, while a headset is connected to this phone (wired headphones or headset, a USB headset, or a Bluetooth headset), every " +
             "answer that is spoken is spoken only through that headset: answers to a request you spoke on this phone or on the " +
-            "Watch, later replies in that conversation (even with \"Speak later replies\" off), and answers to messages you type. " +
+            "Watch, later replies in that conversation (even with \"Speak later replies\" off), and, unless Phone Live is on, answers to messages you type. " +
             "Nothing is played on the Watch's speaker or on this phone's speaker then, and the Watch is asked to stay silent, " +
             "stopping any answer it was about to play or was playing. It doesn't lengthen how long a conversation is followed. " +
             "With no headset connected nothing changes. Android can't always tell earbuds from a Bluetooth speaker: an audio device " +
@@ -100,7 +101,7 @@ object SettingsHelp {
             "recording that follows it uses the headset microphone.",
         "Headset play/pause: on, with a personal headset output connected and this process alive, a delivered button can start or " +
             "stop Phone recording even with HOME or the screen locked. Android must admit this capture's microphone foreground service " +
-            "first; if it refuses, nothing records. Open a signed-in conversation first. The ongoing recording notification's Stop " +
+            "first; if it refuses, nothing records. You must be signed in and, with voice routing off, have a conversation selected. With Phone Live on, the button starts or ends a Live call instead. The ongoing recording notification's Stop " +
             "ends only that capture (pending starts are cancelled; captured speech is sent). On setting OFF or personal-output/control loss, " +
             "a headset-started capture is discarded, not sent; the on-screen mic's recording stays independent. It never cancels Watch recording or other requests. " +
             "Manual captures end and send after 13 minutes to release microphone and CPU ownership; screen removal alone does not end them.",
@@ -119,7 +120,7 @@ object SettingsHelp {
             "audio focus, headset routing, volume and Do Not Disturb still apply.",
         "This phone also keeps a temporary text copy of answers that did not play (up to 8, for 3 days). " +
             "That copy is stored unencrypted, stays out of backups and device transfers, and is removed when you " +
-            "sign out or change the dashboard or profile. A copy past 3 days is removed the next time the app runs or looks at it, " +
+            "use \"Delete chat messages…\", sign out or change the dashboard or profile. A copy past 3 days is removed the next time the app runs or looks at it, " +
             "not at the exact moment: while the app is not running it stays on the phone. If the phone cannot remove the copy when you sign out " +
             "or change the connection, the app says so, keeps it hidden and unplayable while it runs, and tries again; if the app is closed " +
             "before that works, the app may load the copy again on restart, until it is removed or 3 days have passed.",
@@ -134,11 +135,11 @@ object SettingsHelp {
             "When on, after a voice request has been answered, assistant replies that arrive later in that same conversation within " +
                 "$window are spoken too, for example when a task Hermes started finishes. Hermes doesn't mark which request a later " +
                 "reply belongs to, so this can also speak a reply to something you or someone else sent to that conversation from " +
-                "another Hermes app or the dashboard in that time. Nothing else is spoken: other conversations stay silent.",
+                "another Hermes app or the dashboard in that time. A new message sent to that conversation from this app ends that follow. Nothing else is spoken: other conversations stay silent.",
             "How long: the window is chosen on this phone (1 minute to 3 days, 30 minutes by default). It is read when a voice " +
                 "request has been delivered and applies to that request's follow only: changing it later doesn't shorten or " +
                 "extend a request that is already being followed, only the next ones.",
-            "A later reply plays on the device of your latest voice request. It waits while a voice request is being answered and " +
+            "A later reply plays on the device of your latest voice request or Live request; if that device changed since the request and has Live on, it comes through Live. It waits while a voice request is being answered and " +
                 "while the device it will play on records; a recording started on this phone stops it first (it plays again " +
                 "afterwards). It doesn't wait for the other device: a reply may play on the other device while one records, and " +
                 "nothing keeps the two apart acoustically.",
@@ -181,7 +182,9 @@ object SettingsHelp {
     ))
 
     fun watch() = HelpTopic(WATCH, "Watch", listOf(
-        "Push-to-talk is always available on the Watch and this phone and records until you tap Send (no time limit).",
+        "Push-to-talk is always available on the Watch and this phone. On this phone, tap Talk to start and tap again to send; a recording " +
+            "that reaches 13 minutes ends there and is sent. On the Watch, press and hold still for one second to start, and again to send; a " +
+            "recording that passes about 13 minutes is discarded and nothing is sent. With a device's Live on, the same control starts and ends a Live call.",
         "Watch haptics is saved on this phone and applied by the Watch.",
         "\"Check\" only asks whether the Watch app can be reached now.",
     ))
@@ -198,9 +201,11 @@ object SettingsHelp {
     fun wakePhrase() = HelpTopic(WAKE_PHRASE, "Wake phrase", listOf(
         "\"Listen on\" chooses which device waits for the wake phrase, with its app open or closed. A device it does not select " +
             "never starts listening. A device's own standby switch is an extra condition for listening with its app closed: it " +
-            "never makes a device listen that \"Listen on\" leaves out.",
+            "never makes a device listen that \"Listen on\" leaves out. With its standby off, a selected device listens for " +
+            "5 seconds each time its app is opened.",
         "When both devices may hear you, only one of them takes each phrase, so a request is never sent twice.",
-        "Say the wake phrase, pause for the buzz, then speak: the request is sent when you stop talking (no time limit). Or say the " +
+        "Say the wake phrase, pause for the buzz, then speak: the request is sent when you stop talking. A request that passes about " +
+            "13 minutes is discarded and nothing is sent. Or say the " +
             "request right after the phrase: it's sent only once the speech recognizer has finished hearing it; if it can't, nothing " +
             "is sent and you're asked to repeat.",
         "The microphone: the phone needs its microphone permission (tap Talk once to grant it) and a speech recognizer; the Watch " +
@@ -284,7 +289,7 @@ object SettingsHelp {
     fun diagnostics() = HelpTopic(DIAGNOSTICS, "Share diagnostics", listOf(
         "Each device keeps its own technical events for 24 hours (at most 256) in private app storage, so they survive a restart. " +
             "Only when you tap Share is a small text file prepared and Android's share sheet opened; the app sends nothing itself. " +
-            "\"Clear this phone's log\" and \"Clear this watch's log\" clear only that device's events.",
+            "\"Clear this phone's log\" clears only this phone's events.",
         "It lists the step of a request that ran or failed (preparing, uploading, sending, waiting, receiving, speech, transfer), " +
             "fixed failure categories (such as timeout, connection dropped, sign-in), counts, durations, the app version and a hash " +
             "of the installed app file, the network type (Wi-Fi, mobile, VPN) with whether Android validated it, and which switches are on.",
@@ -296,7 +301,8 @@ object SettingsHelp {
     fun sessionMarker() = HelpTopic(SESSION_MARKER, "Sessions made elsewhere", listOf(
         "Every Hermes session has two labels. \"source\" says which client it is routed through now (discord, tui and so on), and other " +
             "clients can change it. \"created_source\" is written once, when the session is created, and is kept. This app lists and " +
-            "uses the sessions whose created_source is \"recorder-phone\" (the marker); conversations made in this app carry it.",
+            "uses a session in two cases: its created_source is \"recorder-phone\" (the marker), or this app created the conversation itself. " +
+            "Those are stored as \"desktop\", a value other clients share, so the app also needs its own record of having created them.",
         "To use a session that was started elsewhere, such as in Discord, someone with access to the Hermes database sets that session's " +
             "created_source to \"recorder-phone\". After Refresh or the next launch it appears here with its existing history. " +
             "The app creates, copies, renames and sends nothing for that, and the session's source and Discord routing are not touched.",
@@ -304,8 +310,9 @@ object SettingsHelp {
             "the session began, so do it only for sessions you mean to use here and keep a backup. Taking the marker off hides the " +
             "session again: the next send or voice request to it is refused and it leaves the voice destinations. A turn the app already " +
             "accepted is not cancelled. A change of \"source\" neither hides a marked session nor makes an unmarked one usable.",
-        "Only created_source decides. A session whose created_source is empty or different is not listed or usable, even if its source is " +
-            "\"recorder-phone\" or it was made earlier in this app, and an older server without that field shows no conversation. Such " +
+        "\"source\" never decides. A session whose created_source is empty is not listed or usable, even if its source is " +
+            "\"recorder-phone\" or it was made earlier in this app, and an older server without that field shows no conversation. If this " +
+            "app's record is gone, for example after its data was cleared, conversations made in it are no longer listed. Such " +
             "sessions need the marker set by hand once. For a session that Hermes compressed, set it on the original (root) session. " +
             "At most 100 conversations are active; marked sessions beyond that are counted but not added until you archive one, and a " +
             "session whose marker was taken off keeps its place and voice name until the marker comes back. The phone reads the " +
