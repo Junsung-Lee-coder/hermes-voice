@@ -16,7 +16,7 @@
 
 Hermes Voice is an experimental Android app with a Wear OS companion. The Phone signs in to a compatible [Hermes](#what-the-dashboard-must-provide) dashboard and shows the conversations the app creates, plus existing Hermes sessions that were marked for it. The Watch records on the watch itself, reads those conversations and plays replies. It relies on the paired Phone to relay its requests and never connects to Hermes directly.
 
-This source is **version 97** (Phone `0.1.72-live-dev`, Watch `0.1.65-live-dev`).
+This source is **version 98** (Phone `0.1.73-live-dev`, Watch `0.1.66-live-dev`).
 
 ## Features
 
@@ -111,7 +111,7 @@ While it applies:
 - **Cues.** One private ding marks the start of a recording and two mark its stop. A newly connected headset also gets one. They play only on the headset and are not part of the recorded request.
 - **Watch recording continues independently.** The Watch can still record and submit its own requests. Its answers are played on the headset.
 
-If the headset disconnects during a recording started with its button, that recording is discarded and not sent. Any Phone recording is stopped and sent after 13 minutes.
+If the headset disconnects during a recording started with its button, that recording is discarded and not sent. A Phone recording started with **Talk** or the headset button is stopped and sent after 13 minutes. A wake-phrase recording on the Phone that passes about 13 minutes is discarded and not sent.
 
 Whether buttons work with the screen off or the app in the background depends on Android admitting the microphone foreground service and on the device's power policy, and another media app can take over the media button. No specific headset model is promised.
 
@@ -169,7 +169,7 @@ adb exec-out run-as com.rumi.hermesvoice cat no_backup/field-trace/trace-0.jsonl
 
 | Item | Version |
 | --- | --- |
-| App | `versionCode` 97; Phone `0.1.72-live-dev`, Watch `0.1.65-live-dev` |
+| App | `versionCode` 98; Phone `0.1.73-live-dev`, Watch `0.1.66-live-dev` |
 | JDK | 17 |
 | Kotlin | 1.9.22 |
 | Android Gradle Plugin | 8.13.2 |
