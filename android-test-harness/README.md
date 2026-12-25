@@ -1,32 +1,46 @@
 # Android test harness (not part of the shipped product)
 
-Everything under `core/src/test`, `phone/src/test` and `watch/src/test` is delivered in this checkout. Nothing is hidden in an overlay.
+The test sources are in this repository under `core/src/test`, `phone/src/test` and `watch/src/test`.
 
 ## What runs without this directory
 
 `:core:test` is **self-sufficient**. `core/build.gradle.kts` already declares its test dependencies, so on a machine with JDK 17,
 Gradle 8.13 and network access to `google()`/`mavenCentral()`:
 
-    gradle :core:test
+```sh
+gradle :core:test
+```
 
-runs the whole core test tree (pure JVM: orchestrator, clients over MockWebServer, Markdown, diagnostics, ...). This is the
-"standalone delivered core source" check. It uses the delivered `core/build.gradle.kts` byte for byte.
+runs the whole core test tree (pure JVM: orchestrator, clients over MockWebServer, Live logic, Markdown, diagnostics, ...).
+
+Some core tests read the guides (`README.md`, `README.ko.md` and `LIVE.ko.md`) and app source files, so run them from a complete checkout.
 
 ## What needs this directory (Phone and Watch Robolectric tests)
 
 `phone/src/test` and `watch/src/test` render the production Compose/Android classes under Robolectric. The product
 `phone/build.gradle.kts` and `watch/build.gradle.kts` deliberately do not carry Robolectric/Compose-test/mockk dependencies (they would
-not belong in the app). The harness is **appended** to those two files in a scratch copy only:
+not belong in the app). In a **scratch copy** of the repository, append the harness to those two files and put the import it needs on
+their first line:
 
-    cat android-test-harness/phone.append.gradle.kts >> phone/build.gradle.kts
-    cat android-test-harness/watch.append.gradle.kts >> watch/build.gradle.kts
-    mkdir ../robo-home            # Robolectric's android-all jars are fetched here (user.home is redirected to it)
-    gradle :phone:testDebugUnitTest :watch:testDebugUnitTest
+```sh
+cat android-test-harness/phone.append.gradle.kts >> phone/build.gradle.kts
+cat android-test-harness/watch.append.gradle.kts >> watch/build.gradle.kts
+sed -i '1i import java.time.Duration' phone/build.gradle.kts watch/build.gradle.kts
+mkdir -p ../robo-home         # Robolectric's android-all jars are fetched here (user.home is redirected to it)
+gradle :phone:testDebugUnitTest :watch:testDebugUnitTest
+```
 
+* `sed -i` is the GNU form; with BSD/macOS `sed`, add the import line by hand.
 * A scratch `local.properties` with `sdk.dir=` is needed (Android SDK platform 35, build-tools 35.0.0).
-* The appended blocks only add test dependencies, `unitTests` options (resources, a heap, the redirected `user.home`), a
-  `ui-test-manifest` debug dependency and a 30-minute per-test timeout (the module script gets `import java.time.Duration` as its first line). `core` needs no append. They change no assertion, filter or product code.
-* The delivered product `build.gradle.kts` files are never edited in the checkout; build the APKs from the checkout without the appends.
+* The appended blocks only add test dependencies, `unitTests` options (resources, a 1 GB heap, the redirected `user.home`), a
+  `ui-test-manifest` debug dependency and a 30-minute timeout for each test task. `core` needs no append. They change no assertion, filter or product code.
+* Build the APKs from a checkout without the appends.
+
+## Instrumentation tests
+
+`phone/src/androidTest` and `watch/src/androidTest` run on a device or emulator. The Compose tests that need a host activity are built with
+`-Phv.uiFixture=true`, which installs a separate copy of the app. Some end-to-end voice tests (such as `J84LiveE2E` on the Phone and
+`WatchPublicCueLabETest` on the Watch) read speech clips that are not in this repository, so they do not run from a plain checkout.
 
 ## Not covered by any of this
 
