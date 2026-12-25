@@ -17,7 +17,6 @@ import com.rumi.hermesvoice.core.live.LiveLifetime
 import com.rumi.hermesvoice.core.live.LiveWire
 import com.rumi.hermesvoice.core.net.GatewayConversationPort
 import com.rumi.hermesvoice.core.sessions.AppSources
-import com.rumi.hermesvoice.core.sessions.RouterRuntime
 import com.rumi.hermesvoice.core.voice.RoutingContract
 import com.rumi.hermesvoice.phone.PhoneApp
 import java.io.DataInputStream
@@ -196,12 +195,10 @@ class J84DialectProbe {
         try {
             val created = conversations.create(
                 AppSources.ROUTER, "Hermes Voice router", RoutingContract.ROUTER_SEED,
-                hidden = true, runtime = RouterRuntime.LUNA_LOW,
+                hidden = true,
             )
             report.router.put("has_runtime_id", created.runtimeId.isNotBlank())
                 .put("has_stored_id", created.storedSessionId.isNotBlank())
-                .put("model_matches", created.model == RouterRuntime.LUNA_LOW.model)
-                .put("provider_matches", created.provider == RouterRuntime.LUNA_LOW.provider)
             report.createOk = true
         } catch (error: HermesRpcException) {
             report.router.put("code", error.code).put("message", diagnosticMessage(error.message))

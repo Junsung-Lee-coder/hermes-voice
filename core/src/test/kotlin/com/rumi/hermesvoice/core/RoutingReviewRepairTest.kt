@@ -109,7 +109,7 @@ class RoutingReviewRepairTest {
     private fun notDelivered(turn: Turn) = turn.outcome as? VoiceTurnOutcome.NotDelivered ?: throw AssertionError("expected NotDelivered, got ${turn.outcome}")
 
     private val create = """{"action":"create","title":"Garden plans","alias":"garden","description":"Plants and garden work","ack":"Starting a new conversation called Garden plans."}"""
-    private val gardenAck = "Creating a new conversation called Garden plans, alias garden, and sending this there."
+    private val gardenAck = "Sending to new chat Garden plans, alias garden."
 
     // ── P2-1: the acknowledgement of a created conversation ──────────────────────────────────
 
@@ -122,7 +122,7 @@ class RoutingReviewRepairTest {
                 router(h) { """{"action":"create","title":"Car maintenance","alias":"car","description":"Car service","ack":"$modelAck"}""" }
                 val turn = run(h, "a1")
                 val outcome = turn.outcome as VoiceTurnOutcome.Completed
-                assertEquals("Creating a new conversation called Car maintenance, alias car, and sending this there.", turn.played.first().removePrefix("ACK:"))
+                assertEquals("Sending to new chat Car maintenance, alias car.", turn.played.first().removePrefix("ACK:"))
                 assertFalse("the model's sentence is never spoken", spoken(h).any { it.contains(modelAck) })
                 assertEquals("car", outcome.route.destination.alias)
                 assertEquals("Car maintenance", conversations(h).single { it.alias == "car" }.title)
@@ -139,7 +139,7 @@ class RoutingReviewRepairTest {
             val made = conversations(h).single { it.alias != "garden" }
             assertEquals(listOf("Garden plans", "Garden plans"), conversations(h).map { it.title })
             assertTrue(made.alias, Regex("garden-[0-9a-f]{4}").matches(made.alias))
-            assertEquals("ACK:Creating a new conversation called Garden plans, alias ${made.alias}, and sending this there.", turn.played.first())
+            assertEquals("ACK:Sending to new chat Garden plans, alias ${made.alias}.", turn.played.first())
             assertEquals(made.storedSessionId, (turn.outcome as VoiceTurnOutcome.Completed).route.destination.storedSessionId)
         }
     }
@@ -151,11 +151,11 @@ class RoutingReviewRepairTest {
             router(h) { """{"action":"create","title":"텃밭 계획","alias":"garden","description":"텃밭"}""" }
             val turn = run(h, "k1")
             assertTrue("${turn.outcome}", turn.outcome is VoiceTurnOutcome.Completed)
-            assertEquals("ACK:새 대화를 만들었습니다. 제목은 텃밭 계획, 별칭은 garden 입니다. 그곳으로 보냅니다.", turn.played.first())
+            assertEquals("ACK:새 대화 텃밭 계획, 별칭 garden에 보냅니다.", turn.played.first())
             router(h) { """{"action":"route","destination":"garden","ack":"텃밭 대화로 보냅니다."}""" }
             assertEquals("ACK:텃밭 대화로 보냅니다.", run(h, "k2").played.first())
         }
-        assertEquals("Creating a new conversation called Bobs list, alias bob, and sending this there.",
+        assertEquals("Sending to new chat Bobs list, alias bob.",
             CreateAck.compose("Bob's \"list\"‮", "bob", "add milk"))
     }
 

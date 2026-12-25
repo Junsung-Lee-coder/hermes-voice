@@ -14,8 +14,6 @@ import com.rumi.hermesvoice.core.net.HermesConversationPort
 import com.rumi.hermesvoice.core.net.HistoryPage
 import com.rumi.hermesvoice.core.net.LiveSubmitAuthority
 import com.rumi.hermesvoice.core.net.OutgoingAttachment
-import com.rumi.hermesvoice.core.net.SessionRuntimeException
-import com.rumi.hermesvoice.core.net.SessionRuntimeSpec
 import com.rumi.hermesvoice.core.net.StoredSession
 import com.rumi.hermesvoice.core.net.StoredSessionPage
 import com.rumi.hermesvoice.core.net.SubmittedTurn
@@ -91,20 +89,6 @@ enum class RouterKind { TOOL, GUI }
 enum class OwnedRole { CONVERSATION, ROUTER }
 
 /**
- * The model the hidden routing session runs on: a fast, inexpensive one at low reasoning, for that
- * session ONLY (never a recipient conversation, a conversation made by hand, or the profile's
- * default). `gpt-5.6-luna` on `openai-codex` is the Luna slug the installed Hermes catalog lists
- * (hermes_cli/codex_models.py, models_catalog_static.py); it is applied through tui_gateway's own
- * per-session mechanisms ([SessionRuntimeSpec]) and checked by reading the session back.
- */
-object RouterRuntime {
-    val LUNA_LOW = SessionRuntimeSpec(model = "gpt-5.6-luna", provider = "openai-codex", reasoningEffort = "low")
-}
-
-/** The routing session's model could not be set or proven: nothing was routed or sent (no fallback to another model). */
-class RouterModelException(val reason: String, message: String) : HermesException(message)
-
-/**
  * The FIRST routing session could not be created (no earlier one to keep): nothing was registered, routed or sent.
  * [reason] is router_create_refused (the gateway answered with an error code), router_create_unknown (no answer: it may
  * still have been created) or router_create_failed; the message is written by the app, never the gateway's own text.
@@ -127,8 +111,6 @@ data class OwnedSession(
     val createdAtMs: Long,
     val contract: Int = 1,
     val retired: Boolean = false,
-    /** For the routing session: the [SessionRuntimeSpec.key] verified on it, "" before that. */
-    val modelSpec: String = "",
     /** The ids this conversation had before the server's own compression edges moved it, newest last. */
     val formerIds: List<String> = emptyList(),
     /** Durable provenance for canonical source labels shared with other clients. */
@@ -137,7 +119,7 @@ data class OwnedSession(
 ) {
     fun toJson(): JSONObject = JSONObject().put("id", storedSessionId).put("role", role.name).put("title", title)
         .put("alias", alias).put("description", description).put("archived", archived).put("created_at_ms", createdAtMs)
-        .put("contract", contract).put("retired", retired).put("model_spec", modelSpec)
+        .put("contract", contract).put("retired", retired)
         .put("locally_created", locallyCreated)
         .also { json ->
             if (role == OwnedRole.ROUTER) json.put("router_kind", routerKind.name)
@@ -161,7 +143,6 @@ data class OwnedSession(
             createdAtMs = json.optLong("created_at_ms"),
             contract = json.optInt("contract", 1),
             retired = json.optBoolean("retired"),
-            modelSpec = json.optString("model_spec"),
             locallyCreated = json.optBoolean("locally_created"),
             routerKind = if (json.has("router_kind")) RouterKind.valueOf(json.getString("router_kind")) else RouterKind.TOOL,
             formerIds = json.optJSONArray("former_ids")?.let { a -> (0 until a.length()).map { a.getString(it) } }.orEmpty(),
@@ -405,9 +386,7 @@ class AppSessionRepository(
     val registry: OwnedSessionRegistry,
     private val clock: () -> Long = System::currentTimeMillis,
     private val io: CoroutineDispatcher = Dispatchers.IO,
-    /** The routing session's own model ([RouterRuntime]); null leaves it on the profile's default. */
-    private val routerRuntime: SessionRuntimeSpec? = RouterRuntime.LUNA_LOW,
-    /** Metadata-only diagnostics (never text or ids): the router model's state. */
+    /** Metadata-only diagnostics (never text or ids): the routing session's creation and kind. */
     private val diagnostic: (String) -> Unit = {},
 ) {
     internal var onConversationCreated: suspend (String) -> Unit = {}
@@ -635,36 +614,13 @@ class AppSessionRepository(
         session
     }
 
-    /** Ensure the active router and prove its pinned runtime before use. */
-    suspend fun ensureRoutingSession(): OwnedSession = lock.withLock {
-        val router = routingSessionLocked()
-        val spec = routerRuntime ?: return@withLock router
-        if (router.modelSpec == spec.key) return@withLock router
-        // Made by an earlier build, or created here without a provable model: switch THIS session only, read back.
-        val switched = try {
-            conversations.ensureRuntime(router.storedSessionId, spec)
-        } catch (error: SessionRuntimeException) {
-            // The detail says whether a switch was sent (then its effect may exist); the request itself never was.
-            diagnostic("router_model=failed reason=${error.reason} stage=${error.stage} write=${error.write}")
-            throw RouterModelException(error.reason, "router model ${spec.model} (${spec.reasoningEffort} reasoning) could not be set on the " +
-                "routing session (${error.reason}): ${error.message}; your request was not sent")
-        } catch (error: HermesRpcException) {
-            diagnostic("router_model=failed reason=rpc_${error.code} write=none")
-            throw RouterModelException("rpc_${error.code}", "router model ${spec.model} could not be set on the routing session " +
-                "(code ${error.code}); your request was not sent")
-        } catch (error: HermesAuthRequiredException) {
-            throw error
-        } catch (error: HermesException) {
-            // A connection that failed some other way: the same visible error, tried again on the next request.
-            diagnostic("router_model=failed reason=${error.javaClass.simpleName}")
-            throw RouterModelException("transport", "router model ${spec.model} could not be set on the routing session " +
-                "(${error.javaClass.simpleName}); your request was not sent")
-        }
-        diagnostic("router_model=${if (switched.switched) "switched" else "already"} spec=${spec.key} build_polls=${switched.polls} setup_ms=${switched.waitedMs}")
-        withContext(io) { registry.update(router.storedSessionId) { it.copy(modelSpec = spec.key) } }
-    }
+    /**
+     * The active routing session, made or replaced here when needed. Its model, reasoning effort and service tier belong
+     * to Hermes and the user: a new one gets Hermes's defaults, and an existing one is used as it is, never read or changed for them.
+     */
+    suspend fun ensureRoutingSession(): OwnedSession = lock.withLock { routingSessionLocked() }
 
-    /** The routing session to use (made or replaced here when needed), before its model is checked. Called with [lock] held. */
+    /** The routing session to use (made or replaced here when needed). Called with [lock] held. */
     private suspend fun routingSessionLocked(): OwnedSession {
         val current = registry.router()
         if (current == null) return firstRouter()
@@ -689,7 +645,7 @@ class AppSessionRepository(
         val created = try {
             withTimeoutOrNull(5_000) {
                 val result = try {
-                    conversations.createRouter(request, routerRuntime, fallback = false, registeredIds = registeredIds)
+                    conversations.createRouter(request, fallback = false, registeredIds = registeredIds)
                 } catch (refused: HermesRpcException) {
                     if (!refused.isPreCommitCreateRefusal()) throw refused
                     saveMarker(key, STOPPED)
@@ -700,10 +656,6 @@ class AppSessionRepository(
                 val row = api.getSession(result.storedSessionId) ?: return@withTimeoutOrNull null
                 if (row.id != result.storedSessionId || !AppSources.accepts(row.createdSource, OwnedRole.ROUTER, true, RouterKind.GUI))
                     return@withTimeoutOrNull null
-                val spec = routerRuntime
-                if (spec != null && !result.matchesRouter(spec)) {
-                    conversations.ensureRuntime(result.storedSessionId, spec)
-                }
                 result
             }
         } catch (cancelled: CancellationException) {
@@ -744,14 +696,14 @@ class AppSessionRepository(
         var fallback = intent.startsWith("tool:")
         val created = try {
             try {
-                conversations.createRouter(intent.removePrefix("tool:"), routerRuntime, fallback, registeredIds)
+                conversations.createRouter(intent.removePrefix("tool:"), fallback, registeredIds)
             } catch (refused: HermesRpcException) {
                 if (fallback || !refused.isPreCommitCreateRefusal()) throw refused
                 val request = newRequest()
                 if (!saveMarker(firstKey, "tool:$request")) throw markerFailure()
                 fallback = true
                 diagnostic("router_kind=tool action=fallback reason=refused")
-                conversations.createRouter(request, routerRuntime, fallback = true, registeredIds = registeredIds)
+                conversations.createRouter(request, fallback = true, registeredIds = registeredIds)
             }
         } catch (cancelled: CancellationException) {
             throw cancelled
@@ -778,15 +730,9 @@ class AppSessionRepository(
         false
     }
 
-    private fun CreatedSession.matchesRouter(spec: SessionRuntimeSpec) =
-        model == spec.model && provider == spec.provider && reasoningEffort == spec.reasoningEffort
-
     private suspend fun registerRouter(created: CreatedSession, kind: RouterKind, current: OwnedSession?): OwnedSession {
-        val spec = routerRuntime
-        // Replacements have also passed the bounded runtime check above.
-        val pinned = spec != null && (current != null || created.matchesRouter(spec))
         val router = OwnedSession(created.storedSessionId, OwnedRole.ROUTER, LEGACY_ROUTER_TITLE, "", "",
-            archived = false, createdAtMs = clock(), contract = RoutingContract.VERSION, modelSpec = if (pinned) spec!!.key else "", locallyCreated = true, routerKind = kind)
+            archived = false, createdAtMs = clock(), contract = RoutingContract.VERSION, locallyCreated = true, routerKind = kind)
         if (current != null && current.routerKind == RouterKind.TOOL) {
             if (!withContext(io) { registry.replaceLegacyRouter(current, router) }) {
                 diagnostic("router_kind=tool action=kept reason=storage")
@@ -797,7 +743,6 @@ class AppSessionRepository(
                 all.map { if (it.role == OwnedRole.ROUTER && !it.retired) it.copy(retired = true) else it } + router
             }
         }
-        if (pinned) diagnostic("router_model=created spec=${spec!!.key}")
         diagnostic("router_kind=${kind.name.lowercase()} action=${if (current == null) "created" else "replaced"} reason=verified")
         return router
     }
@@ -1250,7 +1195,7 @@ class AppSessionRepository(
     suspend fun requireRoutingAlertSource(id: String) {
         val router = registry.router()?.takeIf { it.storedSessionId == id }
             ?: throw SessionNotOwnedException("routing session changed")
-        val row = readWithRetries(ReadOp.DETAIL) { api.getSession(id) }
+        val row = readWithRetries(ReadOp.DETAIL) { api.getSessionCancellable(id) }
         if (row == null || row.id != id || !AppSources.accepts(row.createdSource, OwnedRole.ROUTER, router.locallyCreated, router.routerKind))
             throw SessionNotOwnedException("routing session ownership changed")
     }
@@ -1346,6 +1291,8 @@ class AppSessionRepository(
      * routing session. The voice orchestrator uses this, never the raw port.
      */
     fun guardedPort(): HermesConversationPort = object : HermesConversationPort {
+        override suspend fun prepareConnection() = conversations.prepareConnection()
+
         override suspend fun create(source: String, title: String, seedInstruction: String, hidden: Boolean) =
             throw UnsupportedOperationException("create sessions through AppSessionRepository")
 

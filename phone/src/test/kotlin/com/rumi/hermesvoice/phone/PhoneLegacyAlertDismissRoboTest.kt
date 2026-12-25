@@ -10,7 +10,9 @@ import android.service.notification.StatusBarNotification
 import com.rumi.hermesvoice.core.VoiceOrigin
 import com.rumi.hermesvoice.core.notify.FinalReply
 import com.rumi.hermesvoice.core.notify.FinalReplySource
+import com.rumi.hermesvoice.core.notify.PostedReplyAlert.Companion.sessionTag
 import com.rumi.hermesvoice.core.notify.ReplyAlert
+import com.rumi.hermesvoice.core.notify.ReplyAlertContent
 import com.rumi.hermesvoice.core.notify.ReplyAlertLedger
 import com.rumi.hermesvoice.core.notify.ReplyAlertResult
 import kotlinx.coroutines.runBlocking
@@ -105,11 +107,12 @@ class PhoneLegacyAlertDismissRoboTest : PhoneRoboBase() {
         assertEquals("nothing left for A: a quiet no-op", 0, ReplyAlertNotifier(app).dismissConversation(sessionA))
     }
 
-    /** The app's REAL ledger claims [identity] by showing it once; the posted alert is then replaced by the previous build's form under the same tag. */
+    /** The app's REAL ledger claims [identity] by showing it once; then we simulate the previous build's tag and payload. */
     private fun claimedLegacy(session: String): String {
         val identity = ReplyAlert.identityOf("chat-legacy-${++counter}", "reply")
         val first = FinalReply(identity, session, VoiceOrigin.PHONE, false, false, FinalReplySource.TEXT, text = "old answer")
         assertEquals(ReplyAlertResult.SHOWN_HERE, runBlocking { app.replyAlerts.dispatch(first) })
+        assertEquals(1, ReplyAlertNotifier(app).dismissConversation(session))
         legacy(session, identity)
         assertTrue("the posted alert is now the legacy form", !manager.activeNotifications.single { it.tag == identity }.notification.extras.containsKey("hv_reply_session"))
         return identity
@@ -126,7 +129,8 @@ class PhoneLegacyAlertDismissRoboTest : PhoneRoboBase() {
         val later = ReplyAlert.identityOf("chat-later", "reply")
         val distinct = FinalReply(later, sessionA, VoiceOrigin.PHONE, false, false, FinalReplySource.TEXT, text = "newer answer")
         assertEquals(ReplyAlertResult.SHOWN_HERE, runBlocking { app.replyAlerts.dispatch(distinct) })
-        assertEquals(setOf(legacyB, later), tags())
+        assertEquals(setOf(legacyB, sessionTag(sessionA)), tags())
+        assertEquals(later, replyAlerts().single { it.tag == sessionTag(sessionA) }.replyIdentity)
         app.replyAlerts.onConversationOpened(sessionA)
         assertEquals("the new alert has the extra and is removed by it", setOf(legacyB), tags())
     }
@@ -140,7 +144,7 @@ class PhoneLegacyAlertDismissRoboTest : PhoneRoboBase() {
         custom("blank#reply", intent = legacyContentIntent(sessionA, "blank#reply"), extras = Bundle().apply { putString("hv_reply_session", "") })
         custom("nullvalue#reply", intent = legacyContentIntent(sessionA, "nullvalue#reply"), extras = Bundle().apply { putString("hv_reply_session", null) })
         assertEquals("only the exact extra of A", 1, notifier.dismissConversation(sessionA))
-        assertEquals(setOf("fresh-2#reply", "conflict#reply", "integer#reply", "blank#reply", "nullvalue#reply"), tags())
+        assertEquals(setOf(sessionTag(sessionB), "conflict#reply", "integer#reply", "blank#reply", "nullvalue#reply"), tags())
         assertEquals("B: its own fresh alert and the one whose extra names B, nothing else", 2, notifier.dismissConversation(sessionB))
         assertEquals(setOf("integer#reply", "blank#reply", "nullvalue#reply"), tags())
     }
@@ -210,5 +214,66 @@ class PhoneLegacyAlertDismissRoboTest : PhoneRoboBase() {
         assertEquals("service, wake, other-channel and other-id notifications are untouched", others + (b to 7),
             manager.activeNotifications.map { it.tag to it.id }.toSet())
         assertEquals("the durable ledger is not touched by a dismissal", ledgerBefore, app.localStore.getString(ReplyAlertLedger.KEY))
+    }
+
+    @Test fun L09_onlyAnAcceptedReplacementFoldsBothLegacyFormsIntoItsSession() {
+        val notifier = ReplyAlertNotifier(app)
+        val old = legacy(sessionA, quiet = true)
+        val other = legacy(sessionB)
+        val extras = Bundle().apply { putString(ReplyAlertContent.EXTRA_SESSION_ID, sessionA) }
+        custom("with-extra#reply", intent = null, extras = extras)
+        custom("recording", channel = "recording", intent = null, extras = extras)
+        custom("live", id = 49, intent = null, extras = extras)
+        custom("row#proactive", id = 50, intent = null, extras = extras)
+        val before = manager.activeNotifications.map { it.tag to it.id }.toSet()
+        val next = ReplyAlert("new#reply", sessionA)
+        shadowOf(app).denyPermissions(Manifest.permission.POST_NOTIFICATIONS)
+        assertTrue(!notifier.show(next))
+        assertEquals(before, manager.activeNotifications.map { it.tag to it.id }.toSet())
+
+        shadowOf(app).grantPermissions(Manifest.permission.POST_NOTIFICATIONS)
+        assertTrue(notifier.show(next))
+        val kept = before - setOf(old to 7, "with-extra#reply" to 7)
+        assertEquals(kept + (sessionTag(sessionA) to 7), manager.activeNotifications.map { it.tag to it.id }.toSet())
+        assertEquals(next.identity, manager.activeNotifications.single { it.tag == sessionTag(sessionA) }.replyIdentity)
+        assertEquals(0, notifier.cancel(ReplyAlert(old, sessionA)))
+        assertEquals(1, notifier.dismissConversation(sessionA))
+        assertEquals(kept, manager.activeNotifications.map { it.tag to it.id }.toSet())
+        assertEquals(1, notifier.cancel(ReplyAlert(other, sessionB)))
+        assertEquals(kept - (other to 7), manager.activeNotifications.map { it.tag to it.id }.toSet())
+    }
+
+    @Test fun L10_startupAndSessionReplacementCleanIndependentStacksInEitherOrder() {
+        val notifier = ReplyAlertNotifier(app)
+        val other = ReplyAlert("b#reply", sessionB)
+        assertTrue(notifier.show(other))
+        assertTrue(notifier.showRequestNotice("live-a", ReplyAlertNotifier.NOT_SUBMITTED, false))
+        assertTrue(notifier.showProactive("new#proactive", "Message", true))
+        custom("old#proactive", id = 49, intent = null)
+        custom("live-a#proactive", id = 49, intent = null)
+        custom("live-a", id = 48, intent = null)
+        custom("live", id = 49, intent = null)
+        custom("live-service", channel = "hermes_service", id = 49, intent = null)
+        manager.notify("live-old-request", 49, Notification.Builder(app, ReplyAlertContent.CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_stat_voice).setContentText(ReplyAlertNotifier.ROUTING_UNKNOWN).build())
+        fun keys() = manager.activeNotifications.map { it.tag to it.id }.toSet()
+        val protected = keys()
+        repeat(2) { pass ->
+            legacy(sessionA, quiet = true)
+            legacy(sessionA)
+            manager.notify("live-a", 49, Notification.Builder(app, ReplyAlertContent.CHANNEL_ID)
+                .setSmallIcon(R.drawable.ic_stat_voice).setContentText("2 Live updates saved here, not spoken").build())
+            manager.notify("live-a-unplayed-12", 49, Notification.Builder(app, ReplyAlertContent.QUIET_CHANNEL_ID)
+                .setSmallIcon(R.drawable.ic_stat_voice).setContentText("A reply is saved in its conversation").build())
+            val next = ReplyAlert("a-$pass#reply", sessionA)
+            if (pass == 0) notifier.cancelLegacyUnspoken()
+            assertTrue(notifier.show(next))
+            ReplyAlertNotifier(app).cancelLegacyUnspoken()
+            assertEquals(protected + (sessionTag(sessionA) to 7), keys())
+            assertEquals(other.identity, replyAlerts().single { it.tag == sessionTag(sessionB) }.replyIdentity)
+            assertEquals(next.identity, replyAlerts().single { it.tag == sessionTag(sessionA) }.replyIdentity)
+        }
+        assertEquals(1, notifier.dismissConversation(sessionA))
+        assertEquals(protected, keys())
     }
 }

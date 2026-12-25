@@ -606,16 +606,10 @@ class J92ReviewCustodyRoboTest : R37InputCustodyFixture() {
             assertTrue("bind catch-up saved the first recovered page", newRow in numbers(saved(a, watch), "owed"))
             newRow
         } else oldRow
-        val logBase = ShadowLog.getLogsForTag("HermesVoiceHandoff").size
         historyUnavailable()
         app.live.end(kind = "hangup", confirmed = true)
-        assertTrue("unread canonical debt stays eligible or gets its retained alert", await(15_000) {
-            val retained = expectedRow in numbers(saved(a, watch), "owed")
-            val alerted = app.getSystemService(NotificationManager::class.java).activeNotifications.any {
-                it.tag == "live-${(a + "|" + device(watch) + "|" + node(watch)).hashCode()}"
-            }
-            retained && (app.live.active || (alerted && ShadowLog.getLogsForTag("HermesVoiceHandoff").drop(logBase)
-                .any { it.msg == "followup_result device=${device(watch)} mode=text played=false reason=reopen" }))
+        assertTrue("the unread canonical debt still gets its first delivery", await(15_000) {
+            expectedRow in numbers(saved(a, watch), "owed") && app.live.active
         })
         assertTrue(app.outputHandoff.told(receipt(a, uid)))
         assertEquals(1, total(answer))
@@ -634,7 +628,6 @@ class J92ReviewCustodyRoboTest : R37InputCustodyFixture() {
     private fun refusal(watch: Boolean, initial: Boolean, historyTerminal: Boolean = false) {
         val a: String
         val refused: Media?
-        val seq: Long
         if (initial) {
             a = conversation("alpha")
             heldWork(a, watch)
@@ -648,11 +641,10 @@ class J92ReviewCustodyRoboTest : R37InputCustodyFixture() {
             fake.finishHeldTurn(a, uid, 1_800_000_000.0)
             fixture(await(20_000) { app.live.state.value.endReason == "resume_refused" }, "initial refusal did not reach bind")
             refused = media.lastOrNull()
-            seq = requireNotNull(notice(a, watch, answer))
         } else {
             a = unbound(watch)
             refused = media.last()
-            seq = requireNotNull(notice(a, watch, answer))
+            assertNotNull(notice(a, watch, answer))
             val before = refused.bodies(answer)
             if (historyTerminal) fake.messagesHook = { _, _, _ -> 403 }
             else fake.rows.getValue(a).archived = true
@@ -664,19 +656,20 @@ class J92ReviewCustodyRoboTest : R37InputCustodyFixture() {
         idle(8_000); settle()
         assertFalse("a rejected destination cannot settle on late output", app.outputHandoff.told(receipt(a, uid)))
         assertEquals(sent, refused?.bodies(answer) ?: 0)
-        assertEquals(seq, notice(a, watch, answer))
-        assertTrue(saved(a, watch)?.optBoolean("refused") == true)
+        assertNull(notice(a, watch, answer))
         assertFalse(saved(a, watch)?.has("destination_refused") == true)
-        assertEquals(0, saved(a, watch)?.getJSONArray("silent_attempts")?.length())
+        assertFalse(saved(a, watch)?.has("refused") == true)
+        assertEquals(0, saved(a, watch)?.getJSONArray("silent_attempts")?.length() ?: 0)
+        assertFalse(app.getSystemService(NotificationManager::class.java).activeNotifications.any { it.id == 49 })
         assertFalse(app.live.active)
-        // A positive user-directed recovery uses the same saved item, without a
-        // destination quarantine flag on another lease or a second submission.
+        // A later manual call cannot replay the rejected report.
         fake.readFault = null
         fake.rows.getValue(a).archived = false
         historyRecovered()
         silentWords = null
         val resumed = ready(watch)
-        assertTrue(await(15_000) { resumed.told(answer) == 1 && app.outputHandoff.told(receipt(a, uid)) })
+        settle(); assertEquals(0, resumed.told(answer))
+        assertFalse(app.outputHandoff.told(receipt(a, uid)))
         assertNull(notice(a, watch, answer))
         assertEquals(1, fake.rawPrompts.size)
     }
@@ -690,10 +683,10 @@ class J92ReviewCustodyRoboTest : R37InputCustodyFixture() {
     private fun transferredRefusal(originWatch: Boolean) {
         val receiver = !originWatch
         val a = unbound(originWatch, destinationWatch = receiver)
-        val seq = requireNotNull(notice(a, originWatch, answer))
+        assertNotNull(notice(a, originWatch, answer))
         fake.rows.getValue(a).archived = true
-        fixture(await(12_000) { app.live.state.value.endReason == "resume_refused" && saved(a, originWatch)?.optBoolean("refused") == true },
-            "transferred lease did not retain its original refused report")
+        fixture(await(12_000) { app.live.state.value.endReason == "resume_refused" && notice(a, originWatch, answer) == null },
+            "transferred refusal did not settle as text")
         historyRecovered()
         silentWords = null
         val b = conversation("beta")
@@ -703,31 +696,34 @@ class J92ReviewCustodyRoboTest : R37InputCustodyFixture() {
         row(b, "refused-destination-barrier", "refused-destination-barrier")
         assertTrue(await(15_000) { manual.told("refused-destination-barrier") == 1 && app.outputHandoff.told(receipt(b, "refused-destination-barrier")) })
         assertEquals(0, manual.told(answer))
-        assertEquals(seq, notice(a, originWatch, answer))
+        assertNull(notice(a, originWatch, answer))
         assertFalse(app.outputHandoff.told(receipt(a, uid)))
         hangup(receiver)
         fake.rows.getValue(a).archived = false
         val recovered = ready(receiver)
-        assertTrue(await(15_000) { recovered.told(answer) == 1 && app.outputHandoff.told(receipt(a, uid), app.outputHandoff.outputDevice(device(receiver), node(receiver))) })
+        settle(); assertEquals(0, recovered.told(answer))
+        assertFalse(app.outputHandoff.told(receipt(a, uid), app.outputHandoff.outputDevice(device(receiver), node(receiver))))
         assertNull(notice(a, originWatch, answer))
         assertEquals(1, fake.rawPrompts.size)
     }
-    @Test fun refusedWatchOriginNoticeRecoversOnPhoneTalk() = transferredRefusal(true)
-    @Test fun refusedPhoneOriginNoticeRecoversOnWatchTalk() = transferredRefusal(false)
+    @Test fun refusedWatchOriginNoticeStaysSilentOnPhoneTalk() = transferredRefusal(true)
+    @Test fun refusedPhoneOriginNoticeStaysSilentOnWatchTalk() = transferredRefusal(false)
 
     private fun authRecovery(watch: Boolean) {
         val a = unbound(watch)
         val old = media.last()
-        val seq = requireNotNull(notice(a, watch, answer))
+        assertNotNull(notice(a, watch, answer))
         val scope = app.bodyScope()
         fake.refreshAccepted = true
         fake.readFault = { kind, _ -> if (kind == "messages") MockResponse().setResponseCode(401) else null }
         fixture(await(15_000) { app.live.state.value.endReason == "auth" && !app.live.active }, "same-account history refusal did not quarantine")
+        assertFalse(app.live.state.value.endFailed)
+        assertTrue(app.live.state.value.status.isBlank())
         assertEquals(scope, app.bodyScope())
         assertNotNull(app.tokens.load())
         old.speak(answer); settle()
         assertFalse(app.outputHandoff.told(receipt(a, uid)))
-        assertEquals(seq, notice(a, watch, answer))
+        assertNull(notice(a, watch, answer))
         fake.readFault = null
         historyRecovered()
         val b = conversation("beta")
@@ -737,13 +733,14 @@ class J92ReviewCustodyRoboTest : R37InputCustodyFixture() {
         assertEquals(0, manual.told(answer))
         silentWords = null
         hangup(watch)
-        assertTrue(await(20_000) { media.last() !== manual && app.outputHandoff.told(receipt(a, uid)) })
-        assertEquals(2, total(answer))
+        app.live.onForeground(); settle()
+        assertSame(manual, media.last()); assertFalse(app.outputHandoff.told(receipt(a, uid)))
+        assertEquals(1, total(answer))
         assertNull(notice(a, watch, answer))
         assertEquals(1, fake.rawPrompts.size)
     }
-    @Test fun phoneAuthRevalidationReleasesOwedNotice() = authRecovery(false)
-    @Test fun watchAuthRevalidationReleasesOwedNotice() = authRecovery(true)
+    @Test fun phoneAuthRevalidationDoesNotRepeatOfferedNotice() = authRecovery(false)
+    @Test fun watchAuthRevalidationDoesNotRepeatOfferedNotice() = authRecovery(true)
 
     private fun transientDetail(watch: Boolean) {
         val a = unbound(watch, silent = false)
@@ -865,28 +862,18 @@ class J92ReviewCustodyRoboTest : R37InputCustodyFixture() {
         ackPacket = { true }
         old.event?.invoke(JSONObject().put("type", "error").put("error", JSONObject()
             .put("type", "invalid_request_error").put("client_event_id", middle.getString("event_id"))).toString())
-        fixture(await(20_000) { media.size == 3 && media.last().told("rejected-middle-") == 1 },
-            "explicit rejection did not preserve and retry the original report")
-        val retry = media.last()
-        assertEquals(0, old.told("rejected-last"))
-        assertEquals(seq, notice(a, watch, "rejected-first-"))
-        assertFalse("a rejected middle piece must prevent settlement despite prefix speech", app.outputHandoff.told(receipt(a, uid)))
-        val attempts = saved(a, watch)!!.getJSONArray("silent_attempts")
-        assertTrue((0 until attempts.length()).any { attempts.getJSONArray(it).let { entry -> entry.getLong(0) == -seq && entry.getInt(1) == 1 } })
-        val notices = saved(a, watch)!!.getJSONArray("notices")
-        val body = (0 until notices.length()).map { notices.getJSONObject(it) }.single { it.getLong("seq") == seq }.getString("text")
-        val expected = LiveWire.append("commentary", null, body).map { JSONObject(it).getString("content") }
+        fixture(await(20_000) { !app.live.active && notice(a, watch, "rejected-first-") == null },
+            "rejection did not settle the interrupted report as text")
         allowLast.set(true)
-        assertTrue(await(15_000) { app.outputHandoff.told(receipt(a, uid)) && notice(a, watch, "rejected-first-") == null })
-        val actual = synchronized(retry.sends) { retry.sends.map { JSONObject(it) }.filter { Media.commentary(it) }
-            .map { Media.content(it) }.filter { it in expected } }
-        assertEquals(expected, actual)
+        app.live.onForeground(); settle()
+        assertSame(old, media.last())
+        assertEquals(1, total("rejected-middle-"))
         assertEquals(0, old.told("rejected-last"))
-        assertSame(retry, media.last())
+        assertFalse("prefix speech cannot settle a rejected report as heard", app.outputHandoff.told(receipt(a, uid)))
         assertEquals(1, fake.rawPrompts.size)
     }
-    @Test fun phoneRejectedMultipartPiecePreservesReportForRetry() = rejectedMultipart(false, expiredFirst = false)
-    @Test fun watchRejectedMultipartPieceAfterExpiryPreservesReportForRetry() = rejectedMultipart(true, expiredFirst = true)
+    @Test fun phoneRejectedMultipartPieceStaysTextOnly() = rejectedMultipart(false, expiredFirst = false)
+    @Test fun watchRejectedMultipartPieceAfterExpiryStaysTextOnly() = rejectedMultipart(true, expiredFirst = true)
 
     private fun spokenBeforeBind(watch: Boolean) {
         val a = unbound(watch, silent = false)
@@ -906,7 +893,7 @@ class J92ReviewCustodyRoboTest : R37InputCustodyFixture() {
     private fun longRetryAfter(watch: Boolean) {
         val a = unbound(watch)
         val m = media.last()
-        val seq = requireNotNull(notice(a, watch, answer))
+        assertNotNull(notice(a, watch, answer))
         val next = "Nothing was submitted. retry-after-following-status"
         assertTrue(app.live.follow.notice(key(a, watch), "", "earlier-call", next, next))
         val failures = AtomicInteger()
@@ -916,19 +903,18 @@ class J92ReviewCustodyRoboTest : R37InputCustodyFixture() {
                 MockResponse().setResponseCode(429).setHeader("Retry-After", "60")
             } else null
         }
-        fixture(await(12_000) { failures.get() > 0 && app.live.state.value.endReason == "resume_refused" }, "long Retry-After did not preserve the generation's debt")
+        fixture(await(12_000) { failures.get() > 0 && notice(a, watch, answer) == null },
+            "long Retry-After did not settle the offered report")
         val before = m.bodies(answer)
+        assertTrue("the separate queued status still gets its first offer", await(15_000) { total(next) == 1 })
         idle(8_000); settle()
-        assertFalse(app.live.active)
-        assertEquals(2, media.size)
         assertEquals(before, m.bodies(answer))
-        assertEquals(seq, notice(a, watch, answer))
-        assertNotNull(notice(a, watch, next))
-        assertEquals(0, saved(a, watch)!!.getJSONArray("silent_attempts").length())
+        assertEquals(1, total(answer))
+        assertNull(notice(a, watch, answer))
         assertFalse(app.outputHandoff.told(receipt(a, uid)))
     }
-    @Test fun phoneLongRetryAfterRetainsSilentAndUnofferedNotices() = longRetryAfter(false)
-    @Test fun watchLongRetryAfterRetainsSilentAndUnofferedNotices() = longRetryAfter(true)
+    @Test fun phoneLongRetryAfterPreservesOnlyUnofferedStatus() = longRetryAfter(false)
+    @Test fun watchLongRetryAfterPreservesOnlyUnofferedStatus() = longRetryAfter(true)
 
     private fun shortRetryAfter(watch: Boolean) {
         val a = unbound(watch)
@@ -994,7 +980,7 @@ class J92ReviewCustodyRoboTest : R37InputCustodyFixture() {
     private fun staleRetry(watch: Boolean, scopeChange: Boolean) {
         val a = unbound(watch)
         val old = media.last()
-        val seq = requireNotNull(notice(a, watch, answer))
+        assertNotNull(notice(a, watch, answer))
         val identity = receipt(a, uid)
         val release = holdRetry(a)
         if (scopeChange) {
@@ -1027,15 +1013,15 @@ class J92ReviewCustodyRoboTest : R37InputCustodyFixture() {
             assertEquals(0, next.bodies(answer))
         } else {
             app.live.end(kind = "hangup", confirmed = true)
-            fixture(await(20_000) { media.size == 3 && total(answer) == 2 }, "second generation did not retain exact notice")
-            assertEquals(seq, notice(a, watch, answer))
+            assertNull(notice(a, watch, answer))
+            val next = ready(watch)
             release.countDown()
             old.speak(answer); settle()
             assertFalse(app.outputHandoff.told(identity))
             assertNull(app.live.state.value.boundSessionId)
-            media.last().speak(answer)
-            assertTrue(await { app.outputHandoff.told(identity) })
-            barrier(a, watch, expectedOffers = 2)
+            assertSame(next, media.last())
+            assertEquals(0, next.bodies(answer))
+            assertEquals(1, total(answer))
         }
     }
     @Test fun oldPhoneRetryCannotBindOrSettleRestartedCall() = staleRetry(false, false)

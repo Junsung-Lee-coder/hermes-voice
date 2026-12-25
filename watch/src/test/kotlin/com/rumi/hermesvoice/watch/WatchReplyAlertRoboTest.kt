@@ -19,6 +19,9 @@ import com.google.android.gms.wearable.MessageClient
 import com.google.android.gms.wearable.MessageEvent
 import com.google.android.gms.wearable.Node
 import com.google.android.gms.wearable.Wearable
+import com.rumi.hermesvoice.core.notify.PostedReplyAlert.Companion.sessionTag
+import com.rumi.hermesvoice.core.notify.ReplyAlert
+import com.rumi.hermesvoice.core.notify.ReplyAlertContent
 import com.rumi.hermesvoice.core.watchlink.WatchLinkPaths
 import io.mockk.every
 import io.mockk.mockk
@@ -143,7 +146,10 @@ class WatchReplyAlertRoboTest {
     @Test fun W01_theReplyMessageShowsOneLocalOnlyGenericAlertThroughTheRealListener() {
         deliver(alert("turn-1#later2"))
         val shown = posted().single()
-        assertEquals("turn-1#later2", shown.tag)
+        assertEquals(sessionTag(work), shown.tag)
+        assertEquals(7, shown.id)
+        assertEquals("turn-1#later2", shown.replyIdentity)
+        assertEquals(work, shown.notification.extras.getString(Wire.EXTRA_SESSION_ID))
         val n = shown.notification
         assertEquals(Wire.CHANNEL_ID, n.channelId)
         assertEquals(Wire.TITLE, n.extras.getString(Notification.EXTRA_TITLE))
@@ -161,19 +167,28 @@ class WatchReplyAlertRoboTest {
         assertEquals(NotificationManager.IMPORTANCE_DEFAULT, channel.importance)
     }
 
-    @Test fun W02_theSameIdentityTwiceIsOneAlert_aDifferentIdentityIsAnother_evenForTheSameConversation() {
+    @Test fun W02_newAnswersReplaceOnlyTheirOwnSessionAndAnOlderDuplicateCannotBringItBack() {
         deliver(alert("turn-1#later2"))
         deliver(alert("turn-1#later2"))
         assertEquals(1, posted().size)
+        val first = posted().single()
         deliver(alert("turn-1#later3"))
+        val next = posted().single()
+        assertEquals(first.key, next.key)
+        assertEquals("turn-1#later3", next.replyIdentity)
+        assertTrue(first.notification.contentIntent != next.notification.contentIntent)
+        assertEquals("turn-1#later3".hashCode(), shadowOf(next.notification.contentIntent).requestCode)
+        assertEquals("turn-1#later3", tapIntent(next.notification).data?.getQueryParameter("r"))
+        deliver(alert("turn-1#later2"))
         deliver(alert("turn-9#final", other))
-        assertEquals(setOf("turn-1#later2", "turn-1#later3", "turn-9#final"), posted().map { it.tag }.toSet())
+        assertEquals(setOf(sessionTag(work), sessionTag(other)), posted().map { it.tag }.toSet())
+        assertEquals(setOf("turn-1#later3", "turn-9#final"), posted().map { it.replyIdentity }.toSet())
     }
 
     @Test fun W03_anAlertAlreadyHandledStaysHandledAcrossTheStoredLedger() {
         deliver(alert("turn-5#final"))
-        val tag = posted().single().tag
-        assertTrue("the identity is durably claimed", app.localStore.getString(Wire.LEDGER_KEY).orEmpty().split(' ').contains(tag))
+        val identity = checkNotNull(posted().single().replyIdentity)
+        assertTrue("the identity is durably claimed", app.localStore.getString(Wire.LEDGER_KEY).orEmpty().split(' ').contains(identity))
         manager.cancelAll()
         deliver(alert("turn-5#final"))
         assertTrue(posted().isEmpty())
@@ -189,7 +204,7 @@ class WatchReplyAlertRoboTest {
         assertTrue(posted().isEmpty())
         shadowOf(manager).setNotificationsEnabled(true)
         deliver(alert("turn-4#final"))
-        assertEquals("the app still works afterwards", listOf("turn-4#final"), posted().map { it.tag })
+        assertEquals("the app still works afterwards", listOf("turn-4#final"), posted().map { it.replyIdentity })
     }
 
     @Test fun W05_aDisabledChannelShowsNothing() {
@@ -217,7 +232,7 @@ class WatchReplyAlertRoboTest {
         assertTrue(shadowOf(n.contentIntent).isActivity)
         assertTrue(shadowOf(n.contentIntent).flags and android.app.PendingIntent.FLAG_IMMUTABLE != 0)
         deliver(alert("turn-1#later3", work))
-        val second = posted().first { it.tag == "turn-1#later3" }.notification
+        val second = posted().first { it.replyIdentity == "turn-1#later3" }.notification
         assertEquals(work, tapIntent(second).getStringExtra(Wire.EXTRA_SESSION_ID))
         assertTrue("distinct pending intents", tapIntent(second).data != intent.data)
     }
@@ -252,5 +267,33 @@ class WatchReplyAlertRoboTest {
             tapWarm(intent)
             assertNull(app.reader.value.selectedSessionId)
         }
+    }
+
+    @Test fun W11_channelChangesReplaceInPlaceAndOnlyTheCurrentIdentityCanRevoke() {
+        val notifier = WatchReplyAlertNotifier(app)
+        val first = ReplyAlert("turn-1#final", work)
+        val second = ReplyAlert("turn-2#final", work)
+        val third = ReplyAlert("turn-3#final", work)
+        assertTrue(notifier.show(first))
+        val key = posted().single().key
+        assertTrue(notifier.show(second, null, quiet = true))
+        val quiet = posted().single()
+        assertEquals(key, quiet.key)
+        assertEquals(second.identity, quiet.replyIdentity)
+        assertEquals(ReplyAlertContent.QUIET_CHANNEL_ID, quiet.notification.channelId)
+        assertNull(quiet.notification.sound)
+        assertNull(quiet.notification.vibrate)
+        assertTrue(notifier.show(third))
+        val normal = posted().single()
+        assertEquals(key, normal.key)
+        assertEquals(third.identity, normal.replyIdentity)
+        assertEquals(Wire.CHANNEL_ID, normal.notification.channelId)
+        assertTrue(normal.notification.flags and Notification.FLAG_LOCAL_ONLY != 0)
+        assertEquals(0, normal.notification.flags and Notification.FLAG_ONLY_ALERT_ONCE)
+        val fresh = WatchReplyAlertNotifier(app)
+        assertEquals(0, fresh.cancel(second))
+        assertEquals(third.identity, posted().single().replyIdentity)
+        assertEquals(1, fresh.cancel(third))
+        assertTrue(posted().isEmpty())
     }
 }

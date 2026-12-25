@@ -170,6 +170,30 @@ class PhoneHeadsetSinkTest {
     }
 
     @Test
+    fun `the private sink traces the reason of each failed attempt without cue content`() {
+        val bound = cue(Gear.a2dp).copy(origin = VoiceOrigin.WATCH, text = "sensitive")
+        val rows = capturePhoneTrace {
+            shadowOf(audio).setNextFocusRequestResponse(AudioManager.AUDIOFOCUS_REQUEST_FAILED)
+            assertTrue(start(bound).result().isFailure)
+            shadowOf(audio).setNextFocusRequestResponse(AudioManager.AUDIOFOCUS_REQUEST_GRANTED)
+            val refusing = PhoneSpeakerSink(RuntimeEnvironment.getApplication(), devices,
+                PlayerFactory { FakePlayer(null, accepts = false) })
+            assertTrue(scope.async { runCatching { refusing.play(SpokenAudio(ByteArray(64), "audio/mpeg"), bound) } }.result().isFailure)
+            routedByNext = Gear.speaker.id
+            val run = start(bound)
+            pump("wrong route") { players.lastOrNull()?.onStarted != null }
+            players.last().onStarted!!()
+            assertTrue(run.result().isFailure)
+            devices.disconnectAll()
+            assertTrue(start(bound).result().isFailure)
+        }.filter { it.getString("ev") == "headset_play_failed" }
+        assertEquals(listOf("focus_denied", "route_rejected", "route_mismatch", "headset_lost"), rows.map { it.getString("reason") })
+        assertTrue(rows.all { it.getString("origin") == "watch" && it.getString("role") == "final" })
+        assertEquals(1, rows.map { it.getString("r") }.distinct().size)
+        assertFalse(rows.toString().contains("sensitive") || rows.toString().contains(Gear.a2dp.address))
+    }
+
+    @Test
     fun `a refused routing request never plays`() {
         val refusing = PhoneSpeakerSink(RuntimeEnvironment.getApplication(), devices, PlayerFactory { _: AudioAttributes -> FakePlayer(null, accepts = false).also { players += it } })
         val run = scope.async { runCatching { refusing.playConfirmed(SpokenAudio(ByteArray(64), "audio/mpeg"), cue(Gear.a2dp)) {} } }

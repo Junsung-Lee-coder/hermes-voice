@@ -23,6 +23,8 @@ import io.mockk.unmockkStatic
 import io.mockk.verify
 import com.rumi.hermesvoice.core.FakeHermesDashboard
 import com.rumi.hermesvoice.core.VoiceOrigin
+import com.rumi.hermesvoice.core.diag.DiagCode
+import com.rumi.hermesvoice.core.diag.LiveBound
 import com.rumi.hermesvoice.core.headset.AudioEndpoint
 import com.rumi.hermesvoice.core.headset.HeadsetDevices
 import com.rumi.hermesvoice.core.headset.HeadsetPolicy
@@ -158,6 +160,20 @@ class R10ResidentBoundaryRoboTest : PhoneRoboBase() {
         every { ServiceCompat.startForeground(any(), any(), any(), any()) } answers { if (arg<Int>(3) and ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE != 0) throw SecurityException("synthetic microphone refusal"); Unit }
     }
 
+    @Test fun residentIsLocalAndHasNoActionButLiveRequestNoticeStillBridges() {
+        resident(false)
+        val n = notification()
+        assertTrue(actions(n).isEmpty())
+        assertTrue(n.flags and Notification.FLAG_LOCAL_ONLY != 0)
+        assertTrue(n.flags and Notification.FLAG_ONGOING_EVENT != 0)
+        assertNotNull(n.contentIntent)
+        assertTrue(ReplyAlertNotifier(app).showRequestNotice("fixture", ReplyAlertNotifier.NOT_SUBMITTED, false))
+        val notice = app.getSystemService(NotificationManager::class.java).activeNotifications.single { it.tag == "request-fixture" }.notification
+        assertEquals("Live request", notice.extras.getCharSequence(Notification.EXTRA_TITLE).toString())
+        assertEquals(0, notice.flags and Notification.FLAG_LOCAL_ONLY)
+        assertNotNull(notice.contentIntent)
+    }
+
     // R10-01: Live ON is the resident, also from a hidden caller; the microphone type alone waits for the screen.
     @Test fun R01_hiddenLiveOnAttemptsTheNonMicrophoneResidentAndStartsNoMedia() {
         app.settings.saveWatchSettings(WatchSettings(liveIdleSeconds = 60))
@@ -250,6 +266,37 @@ class R10ResidentBoundaryRoboTest : PhoneRoboBase() {
         service.onStartCommand(Intent(app, PhoneLiveVoiceService::class.java).putExtra("generation", 999_999L).putExtra("output_only", true), 0, 2)
         assertFalse(shadowOf(service).isStoppedBySelf); assertSame(service, PhoneLiveVoiceService.running)
     }
+    @Test fun staleAdmissionCannotClaimTheNextCallsTimeoutAndEachCallRecordsOnce() {
+        conversation("alpha")
+        var token = -1L
+        app.live.admission = { token = it }
+        val rows = capturePhoneTrace {
+            assertTrue(app.live.start())
+            val stale = token
+            app.live.end()
+            assertTrue(app.live.start())
+            assertTrue(app.live.isCurrent(token))
+            assertFalse(app.live.isCurrent(stale))
+            app.live.observeAdmissionFailure(stale, SecurityException())
+            assertTrue(app.diagnostics.log.snapshot().none { it.code == DiagCode.LIVE_SETUP_FAILED })
+            idle(30_001)
+            assertFalse(app.live.active)
+            app.live.observeAdmissionFailure(token, SecurityException())
+            // The callback and the enclosing admission can report the same exception.
+            app.live.admission = {
+                val refusal = SecurityException()
+                app.live.observeAdmissionFailure(it, refusal)
+                throw refusal
+            }
+            assertFalse(app.live.start())
+        }.filter { it.getString("ev") == "live_setup_failed" }
+        val events = app.diagnostics.log.snapshot().filter { it.code == DiagCode.LIVE_SETUP_FAILED }
+        assertEquals(listOf("timeout", "auth"), events.map { it.fail?.wire })
+        assertEquals(listOf("timeout", "auth"), events.map { it.cause?.wire })
+        assertEquals(listOf(LiveBound.PHONE_ADMISSION.id, null), events.map { it.n })
+        assertEquals(listOf("phone_admission", "none"), rows.map { it.getString("bound") })
+        assertTrue(rows.all { it.getString("stage") == "live_input" })
+    }
     @Test fun R09_aRefusedCallAdmissionDoesNotStopTheResident() {
         val service = resident(false)
         conversation("alpha")
@@ -260,6 +307,10 @@ class R10ResidentBoundaryRoboTest : PhoneRoboBase() {
         mockkStatic(ServiceCompat::class)
         every { ServiceCompat.startForeground(any(), any(), any(), any()) } throws SecurityException("synthetic refusal")
         service.onStartCommand(Intent(app, PhoneLiveVoiceService::class.java).putExtra("generation", token), 0, 9)
+        val failure = app.diagnostics.log.snapshot().single { it.code == DiagCode.LIVE_SETUP_FAILED }
+        assertEquals("auth", failure.fail?.wire)
+        assertEquals("auth", failure.cause?.wire)
+        assertNull(failure.n)
         assertFalse("that call failed", app.live.active)
         assertFalse(shadowOf(service).isStoppedBySelf); assertSame(service, PhoneLiveVoiceService.running); assertTrue(service.resident)
     }

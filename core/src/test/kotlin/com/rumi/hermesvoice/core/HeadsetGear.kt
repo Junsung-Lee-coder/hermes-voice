@@ -1,6 +1,7 @@
 package com.rumi.hermesvoice.core
 
 import com.rumi.hermesvoice.core.headset.AudioEndpoint
+import com.rumi.hermesvoice.core.headset.BluetoothHeadset
 import com.rumi.hermesvoice.core.headset.HeadsetDevices
 import java.util.concurrent.CopyOnWriteArrayList
 
@@ -51,3 +52,11 @@ class FakeDevices(outputs: List<AudioEndpoint> = listOf(Gear.speaker), inputs: L
     fun connect(vararg ends: AudioEndpoint, inputs: List<AudioEndpoint> = emptyList()) = set(listOf(Gear.speaker) + ends, inputs)
     fun disconnectAll() = set(listOf(Gear.speaker), emptyList())
 }
+
+/** Supply class evidence without changing the raw device list or callback behavior. */
+fun FakeDevices.withBluetoothClasses(lookup: (String) -> BluetoothHeadset.DeviceClass): HeadsetDevices =
+    object : HeadsetDevices by this {
+        override fun headsetExclusions(endpoints: List<AudioEndpoint>) = endpoints.filter {
+            BluetoothHeadset.classify(it, emptySet(), lookup)?.excluded == true
+        }.toSet()
+    }

@@ -215,7 +215,25 @@ class PhoneOutputHandoffRoboTest : PhoneRoboBase() {
     }
 
     private fun liveAlerts() = app.getSystemService(NotificationManager::class.java).activeNotifications
-        .filter { it.tag?.startsWith("live-") == true }.map { it.tag }.toSet()
+        .filter { it.id == ReplyAlertNotifier.LIVE_NOTICE_ID && it.tag?.endsWith("#proactive") != true }.map { it.tag }.toSet()
+
+    private fun assertSettledAsText(key: LiveDebtKey) {
+        val row = runBlocking { app.wiring().core.sessions.history(requireNotNull(key.session)) }
+            .messages.single { it.messageUid == "earlier-result" }
+        assertEquals("Earlier result", row.text)
+        assertTrue(await {
+            val raw = app.localStore.getString("live_returns_v1").orEmpty()
+            val leases = if (raw.isEmpty()) JSONArray() else JSONObject(raw).getJSONArray("leases")
+            (0 until leases.length()).map { leases.getJSONObject(it) }.any { lease ->
+                val suppressed = lease.getJSONArray("suppressed_rows")
+                lease.optString("session") == key.session && (0 until suppressed.length()).any { suppressed.getLong(it) == row.rowId }
+            }
+        })
+        assertFalse(app.live.state.value.status.contains("saved", ignoreCase = true))
+        assertTrue(liveAlerts().isEmpty())
+        assertTrue(app.live.follow.rowsOwed(key).isEmpty())
+        assertFalse(app.outputHandoff.told(reportIdentity(key)))
+    }
 
     private fun assertNoLiveOutput() {
         assertFalse(app.live.active)
@@ -355,15 +373,45 @@ class PhoneOutputHandoffRoboTest : PhoneRoboBase() {
         assertEquals(1, media.size)
     }
 
-    @Test fun consentOffLeavesWatchWorkAsPhoneTextAndAnAlert() {
+    /** The app is lost while a later reply is being read aloud: after the restart it is text, not read again from its start. */
+    @Test fun aLaterReplyCutOffByAProcessLossIsNotReadAgain() {
+        modes(watchLive = true)
+        val key = debt(conversation("earlier"), watch)
+        val lost = CompletableDeferred<Unit>()
+        var saved: String? = null
+        val done = launchTurn(conversation("new"), phone, "new-turn", "New answer", sink = PlaybackSink { _, cue ->
+            played += cue
+            if (cue.text == "Earlier result" && saved == null) {
+                saved = app.localStore.getString("live_returns_v1")
+                lost.await()
+                throw com.rumi.hermesvoice.core.HermesPlaybackException("lost")
+            }
+        })
+        assertTrue(await { done.isCompleted })
+        answer(key)
+        assertTrue(await { saved != null })
+        // Free the first process's speaker before its state at the loss is restored: the new one could read it aloud.
+        lost.complete(Unit)
+        assertTrue(await { app.live.follow.rowsOwed(key).isEmpty() })
+        val replacement = PhoneLiveVoiceController(app).also { wire(it) }
+        PhoneApp::class.java.getDeclaredField("liveLazy").apply { isAccessible = true }.set(app, lazyOf(replacement))
+        app.localStore.putString("live_returns_v1", saved!!)
+        replacement.restoreReturns(key.scope)
+        app.live.onForeground(); settle()
+        assertSettledAsText(key)
+        assertEquals(1, played.count { it.text == "Earlier result" })
+        assertEquals(1, media.size)
+    }
+
+    @Test fun consentOffLeavesWatchWorkAsPhoneTextOnly() {
         modes(watchLive = true, consent = false)
         val key = debt(conversation("earlier"), watch)
         turn(conversation("new"), phone)
         val before = fake.speakRequests.get()
         answer(key)
-        assertTrue(await { app.live.state.value.status.contains("Late answer saved") })
+        assertSettledAsText(key)
         val manager = app.getSystemService(NotificationManager::class.java)
-        assertTrue(manager.activeNotifications.any { it.tag?.startsWith("live-") == true })
+        assertFalse(manager.activeNotifications.any { it.tag?.startsWith("live-") == true })
         assertEquals(before, fake.speakRequests.get())
         assertEquals(1, media.size)
     }
@@ -530,7 +578,7 @@ class PhoneOutputHandoffRoboTest : PhoneRoboBase() {
         modes(phoneLive = true, watchLive = true)
         val before = fake.speakRequests.get()
         answer(key)
-        assertTrue(await { app.live.state.value.status.contains("Late answer saved") })
+        assertSettledAsText(key)
         assertEquals(before, fake.speakRequests.get())
         assertEquals(1, media.size)
     }
@@ -553,7 +601,7 @@ class PhoneOutputHandoffRoboTest : PhoneRoboBase() {
         connected = false
         turn(conversation("new"),watch)
         answer(key)
-        assertTrue(await { app.live.state.value.status.contains("Late answer saved") })
+        assertSettledAsText(key)
         assertFalse(played.any { it.text == "Earlier result" })
     }
 
@@ -578,12 +626,11 @@ class PhoneOutputHandoffRoboTest : PhoneRoboBase() {
         val key = LiveDebtKey(app.bodyScope()!!, session, phone, null)
         answer(key, "Already owed", "already-owed")
         assertTrue(await { app.live.follow.rowsOwed(key).isNotEmpty() })
-        val owed = app.live.follow.rowsOwed(key)
         PhoneViewModel(app).setLiveMode(phone, false)
         assertEquals("explicit", app.live.state.value.endReason)
         answer(key, "Unrelated final after Live OFF", "unrelated-after-mode")
         settle()
-        assertEquals(owed, app.live.follow.rowsOwed(key))
+        assertTrue(app.live.follow.rowsOwed(key).isEmpty())
         assertEquals(1, media.size)
     }
 
@@ -598,13 +645,12 @@ class PhoneOutputHandoffRoboTest : PhoneRoboBase() {
         val key = LiveDebtKey(app.bodyScope()!!, session, phone, null)
         answer(key, "Already owed at idle", "owed-at-idle")
         assertTrue(await { app.live.follow.rowsOwed(key).isNotEmpty() })
-        val owed = app.live.follow.rowsOwed(key)
         app.live.end(kind = "idle", confirmed = true)
         assertEquals("idle", app.live.state.value.endReason)
         PhoneViewModel(app).setLiveMode(phone, false)
         answer(key, "Unrelated final after idle and OFF", "unrelated-after-idle")
         settle()
-        assertEquals(owed, app.live.follow.rowsOwed(key))
+        assertTrue(app.live.follow.rowsOwed(key).isEmpty())
         assertEquals(1, media.size)
     }
 
@@ -636,7 +682,7 @@ class PhoneOutputHandoffRoboTest : PhoneRoboBase() {
         assertTrue(app.live.follow.rowsOwed(key).isEmpty())
     }
 
-    @Test fun revokingAnAckedSilentOrdinaryReportPostsALiveAlert() {
+    @Test fun revokingAnAckedSilentOrdinaryReportPostsNoAlert() {
         reportSetup(LiveDialect.PUBLIC)
         val session = conversation("offered-ordinary-row")
         startOwner(phone)
@@ -651,13 +697,11 @@ class PhoneOutputHandoffRoboTest : PhoneRoboBase() {
         val leases = JSONObject(requireNotNull(app.localStore.getString("live_returns_v1"))).getJSONArray("leases")
         val lease = (0 until leases.length()).map { leases.getJSONObject(it) }.single { it.optString("session") == session }
         assertEquals(0, lease.getJSONArray("silent_attempts").length())
+        assertEquals(1, lease.getJSONArray("in_flight").length())
         val before = liveAlerts()
         app.live.headsetPolicyChanging()
-        assertTrue(await { (liveAlerts() - before).isNotEmpty() })
-        val newAlerts = liveAlerts() - before
-        val saved = app.getSystemService(NotificationManager::class.java).activeNotifications.single { it.tag in newAlerts }
-        assertTrue(saved.notification.extras.getCharSequence(android.app.Notification.EXTRA_TEXT).toString()
-            .contains("A reply is saved in its conversation"))
+        settle()
+        assertEquals(before, liveAlerts())
         assertFalse(app.live.active)
         assertTrue(app.live.follow.rowsOwed(key).isEmpty())
         assertFalse(app.outputHandoff.told(id))
@@ -665,7 +709,7 @@ class PhoneOutputHandoffRoboTest : PhoneRoboBase() {
         assertEquals(1, media.size)
     }
 
-    @Test fun revokingAnAcceptedWorkRowStillPostsALiveAlert() {
+    @Test fun revokingAnAcceptedWorkRowDoesNotPostALiveAlert() {
         modes(phoneLive = true)
         ackPhone = false
         val session = conversation("accepted-work-row")
@@ -684,12 +728,13 @@ class PhoneOutputHandoffRoboTest : PhoneRoboBase() {
         assertFalse(app.outputHandoff.told(identity))
         val before = liveAlerts()
         app.live.end(kind = "explicit", confirmed = true)
-        assertTrue(await { (liveAlerts() - before).isNotEmpty() })
+        settle()
+        assertEquals(before, liveAlerts())
         assertTrue(app.live.follow.rowsOwed(key).isEmpty())
         assertFalse(app.outputHandoff.told(identity))
     }
 
-    @Test fun expiringAnUnofferedOrdinaryRowStillPostsALiveAlert() {
+    @Test fun expiringAnUnofferedOrdinaryRowDoesNotPostALiveAlert() {
         var now = 1_000L
         app.live.monotonicMs = { now }
         app.settings.laterReplyWindowMinutes = 1
@@ -706,12 +751,13 @@ class PhoneOutputHandoffRoboTest : PhoneRoboBase() {
         val before = liveAlerts()
         now += app.settings.laterReplyWindowMillis + 1
         app.live.end(kind = "hangup", confirmed = true)
-        assertTrue(await { (liveAlerts() - before).isNotEmpty() })
+        settle()
+        assertEquals(before, liveAlerts())
         assertTrue(app.live.follow.rowsOwed(key).isEmpty())
         assertEquals(1, media.size)
     }
 
-    @Test fun settlingOneTurnDebtKeepsTheOtherLiveAlertsForTheSameConversation() {
+    @Test fun separateTurnDebtsForOneConversationSettleWithoutFailureAlerts() {
         modes(phoneLive = true, consent = false)
         ackPhone = false
         val session = conversation("shared-alerts")
@@ -732,13 +778,55 @@ class PhoneOutputHandoffRoboTest : PhoneRoboBase() {
             }
         }
         modes(consent = false)
-        assertTrue(await { liveAlerts().size == 3 })
-        val first = app.live.follow.noticesFor(scope, phone, null, "unused", false).single { it.text == "First turn debt" }
-        val liveTag = "live-${("$session|$phone|null").hashCode()}"
-        assertTrue(liveTag in liveAlerts())
-        app.live.follow.noticeDelivered(first.seq)
-        assertEquals(2, liveAlerts().size)
-        assertTrue(liveTag in liveAlerts())
+        assertTrue(await { !app.live.active })
+        settle()
+        assertTrue(liveAlerts().isEmpty())
+        assertTrue(app.live.follow.noticesFor(scope, phone, null, "unused", true).isEmpty())
+        app.live.onForeground(); settle()
+        assertTrue(liveAlerts().isEmpty())
+        assertEquals(1, media.size)
+    }
+
+    @Test fun aTransientTurnKeepsItsAutomaticLimitAcrossRestartBeforeRowAssignment() {
+        modes(phoneLive = true, consent = false)
+        ackPhone = false
+        val session = conversation("late-row")
+        val request = scopedRequest(watch)
+        val scope = requireNotNull(request.namespace)
+        app.outputHandoff.voiceActivated(phone, null, OutputActivation.TURN, scope)
+        val owner = requireNotNull(app.outputHandoff.current())
+        val reply = AutomaticReply(request, session, null, "late-uid", SpokenRole.FINAL, 1,
+            "transient-final", app.live.clockNow() + 120_000, false)
+        assertEquals(true, runBlocking { app.live.follow.oweTurn(reply, owner) { true } })
+        repeat(2) { index ->
+            assertTrue(await { media.size == index + 1 && app.live.automaticCall && media.last().told(reply.text) == 1 })
+            app.live.end(kind = "provider", confirmed = true)
+        }
+        settle()
+        assertFalse(app.live.active)
+        val store = "live_returns_v1"
+        val saved = requireNotNull(app.localStore.getString(store))
+        assertFalse(saved.contains(reply.text))
+        app.live.end(confirmed = true); settle()
+        val cold = PhoneLiveVoiceController(app).also(::wire)
+        PhoneApp::class.java.getDeclaredField("liveLazy").apply { isAccessible = true }.set(app, lazyOf(cold))
+        app.localStore.putString(store, saved)
+        assertTrue(cold.restoreReturns(scope))
+        assertFalse(requireNotNull(app.localStore.getString(store)).contains(reply.text))
+        fake.injectFinalRow(session, reply.text, 1_800_000_001.0, reply.messageUid)
+        val page = runBlocking { app.wiring().core.sessions.history(session) }
+        val row = page.messages.single { it.messageUid == reply.messageUid }.rowId
+        cold.follow.page(scope, page, cold.clockNow())
+        cold.follow.foreground(); settle()
+        assertFalse(cold.active)
+        assertEquals(2, media.size)
+        val lease = JSONObject(requireNotNull(app.localStore.getString(store))).getJSONArray("leases").getJSONObject(0)
+        assertEquals(row, lease.getJSONArray("updates").getLong(0))
+        val count = lease.getJSONArray("automatic_offers").getJSONArray(0)
+        assertEquals(row, count.getLong(0))
+        assertEquals(2, count.getInt(1))
+        assertFalse(app.outputHandoff.told(app.outputHandoff.identity(scope, session, row, reply.messageUid)))
+        assertTrue(liveAlerts().isEmpty())
     }
 
     @Test fun aDifferentDevicesLiveAppendCannotSuppressASameDeviceOwnFinal() = runBlocking {
@@ -926,19 +1014,20 @@ class PhoneOutputHandoffRoboTest : PhoneRoboBase() {
         assertEquals(1, media.sumOf { it.told("Owed after Live returns") })
     }
 
-    @Test fun ownerChangeDuringAutomaticWatchPlaybackKeepsTheUnacknowledgedRow() {
+    @Test fun ownerChangeDoesNotReplayAnAlreadyOfferedWatchReport() {
         modes(watchLive = true)
         val key = debt(conversation("earlier"),watch)
         ackWatch = false
         answer(key)
         assertTrue(await { media.size == 2 && app.live.automaticCall && app.live.listenOnly && media.last().told("Earlier result") == 1 })
         turn(conversation("new"),phone)
-        assertTrue(await { played.count { it.text == "Earlier result" && it.device == phone } == 1 })
+        assertTrue(await { !app.live.active })
+        assertFalse(played.any { it.text == "Earlier result" })
         assertFalse(app.live.active)
         assertEquals("handoff",app.live.state.value.endReason)
         app.live.onForeground(); settle()
         assertEquals(2, media.size)
-        assertEquals(1, played.count { it.text == "Earlier result" })
+        assertEquals(0, played.count { it.text == "Earlier result" })
     }
 
     private var reportClock = 10_000L
@@ -1008,7 +1097,7 @@ class PhoneOutputHandoffRoboTest : PhoneRoboBase() {
 
     /** Watch debt survives a process replacement, then the Phone turn wins ownership.
      * The first automatic Phone generation fails before Started, exactly as in turn_e2e. */
-    private fun restoredWatchNoticeAfterRefusedPhoneSetup(routing: Boolean = false): LiveDebtKey {
+    private fun restoredWatchNotice(routing: Boolean = false, refuse: Boolean = false): LiveDebtKey {
         reportSetup(LiveDialect.FRAMELESS)
         val session = conversation("original-watch-routing")
         assertTrue(startWatchLive(node))
@@ -1040,16 +1129,18 @@ class PhoneOutputHandoffRoboTest : PhoneRoboBase() {
         }
         PhoneApp::class.java.getDeclaredField("liveLazy").apply { isAccessible = true }.set(app, lazyOf(replacement))
         app.localStore.putString("live_returns_v1", saved)
-        refuseNextPhoneSetup = true
+        refuseNextPhoneSetup = refuse
         assertTrue(replacement.restoreReturns(key.scope))
-        assertTrue(await {
-            logCount("followup_result device=PHONE mode=text played=false reason=reopen") == 1 &&
-                !app.live.active && savedNoticeLease(key, words)?.optBoolean("refused") == true
-        })
+        if (refuse) {
+            assertTrue(await {
+                logCount("followup_result device=PHONE mode=text played=false reason=reopen") == 1 &&
+                    !app.live.active && savedNoticeLease(key, words) == null
+            })
+            assertEquals(1, media.count { it.device == phone && it.refuseSetup })
+            assertEquals(0, logCount(phoneContext))
+            assertEquals(0, logCount(phoneAck))
+        }
         assertEquals(phone, app.outputHandoff.current()?.device)
-        assertEquals(1, media.count { it.device == phone && it.refuseSetup })
-        assertEquals(0, logCount(phoneContext))
-        assertEquals(0, logCount(phoneAck))
         return key
     }
 
@@ -1066,8 +1157,8 @@ class PhoneOutputHandoffRoboTest : PhoneRoboBase() {
         return media.last()
     }
 
-    @Test fun j92WatchAcceptanceNoticeAfterPhoneSetupRefusalSettlesOnlyOnOutput() {
-        val key = restoredWatchNoticeAfterRefusedPhoneSetup()
+    @Test fun j92RestoredWatchAcceptanceNoticeSettlesOnlyOnOutput() {
+        val key = restoredWatchNotice()
         val current = reopenAcceptanceNotice(key)
         current.outputActivity()
         assertTrue(await { logCount(phoneSpoken) == 1 && savedNoticeLease(key) == null })
@@ -1082,8 +1173,8 @@ class PhoneOutputHandoffRoboTest : PhoneRoboBase() {
         assertEquals(1, media.sumOf { it.reportPackets(acceptanceNotice).size })
     }
 
-    @Test fun j92WatchAcceptanceNoticeAfterPhoneSetupRefusalRetriesOnceThenSpeaks() {
-        val key = restoredWatchNoticeAfterRefusedPhoneSetup()
+    @Test fun j92RestoredWatchAcceptanceNoticeRetriesOnceThenSpeaks() {
+        val key = restoredWatchNotice()
         val current = reopenAcceptanceNotice(key)
         advanceReport(5_499)
         assertTrue(current.stimuli().isEmpty())
@@ -1103,53 +1194,48 @@ class PhoneOutputHandoffRoboTest : PhoneRoboBase() {
         assertEquals(0, logCount(phoneAck))
     }
 
-    @Test fun j92WatchAcceptanceNoticeAfterPhoneSetupRefusalSurvivesSilenceUntilBoundedTextFallback() {
-        val key = restoredWatchNoticeAfterRefusedPhoneSetup()
+    @Test fun j92RestoredWatchAcceptanceNoticeSettlesAfterOneSilentCall() {
+        val key = restoredWatchNotice()
         val first = reopenAcceptanceNotice(key)
         advanceReport(5_500)
         assertEquals(1, first.stimuli().size)
         app.live.end(kind = "hangup", confirmed = true)
-        assertTrue(await {
-            media.last() !== first && app.live.automaticCall && app.live.state.value.boundSessionId == key.session &&
-                media.last().reportPackets(acceptanceNotice).size == 1 && logCount(phoneContext) == 2
-        })
-        val owed = requireNotNull(savedNoticeLease(key))
-        assertEquals(1, owed.getJSONArray("silent_attempts").getJSONArray(0).getInt(1))
-        first.model(acceptanceSummary)
-        settle()
-        assertEquals(0, logCount(phoneSpoken))
-        advanceReport(5_500)
-        assertEquals(1, media.last().stimuli().size)
-        app.live.end(kind = "hangup", confirmed = true)
         assertTrue(await { !app.live.active && logCount(phoneFallback) == 1 && savedNoticeLease(key) == null })
-        assertTrue(liveAlerts().any { "-unplayed-" in it })
-        assertEquals(2, logCount(phoneSilent))
+        first.model(acceptanceSummary)
+        app.live.onForeground(); settle()
+        assertSame(first, media.last())
+        assertTrue(liveAlerts().isEmpty())
+        assertEquals(1, logCount(phoneSilent))
         assertEquals(0, logCount(phoneAck))
         assertEquals(0, logCount(phoneSpoken))
-        app.live.onForeground()
-        settle()
         assertFalse(app.live.active)
-        assertEquals(2, media.sumOf { it.reportPackets(acceptanceNotice).size })
+        assertEquals(1, media.sumOf { it.reportPackets(acceptanceNotice).size })
     }
 
-    @Test fun j92RefusedWatchNoticeOnManualPhoneCallNeedsItsOwnOutput() {
-        val key = restoredWatchNoticeAfterRefusedPhoneSetup(routing = true)
+    @Test fun refusedRestoredWatchNoticeNeverReturnsOnPhoneTalk() {
+        val key = restoredWatchNotice(refuse = true)
+        app.live.onForeground(); settle()
+        assertFalse(app.live.active)
         assertTrue(app.live.start())
-        assertTrue(await { app.live.state.value.ready && media.last().reportPackets(routingNotice).size == 1 &&
-            logCount(phoneContext) == 1 })
-        val current = media.last()
-        assertFalse(app.live.automaticCall)
-        assertEquals(1, logCount("followup_notice device=PHONE kind=routing_restart delayed=true"))
-        current.model("An unrelated conversational answer")
-        current.outputActivity()
-        settle()
-        assertNotNull(savedNoticeLease(key, routingNotice))
-        assertEquals(0, logCount(phoneSpoken))
+        assertTrue(await { app.live.state.value.ready })
         advanceReport(5_500)
-        assertEquals(1, current.stimuli().size)
-        current.model("An earlier request is not known to have been submitted")
-        assertTrue(await { savedNoticeLease(key, routingNotice) == null && logCount(phoneSpoken) == 1 })
+        assertNull(savedNoticeLease(key))
+        assertTrue(liveAlerts().isEmpty())
+        assertEquals(0, media.sumOf { it.reportPackets(acceptanceNotice).size })
         assertEquals(0, logCount(phoneAck))
+        assertEquals(0, logCount(phoneSpoken))
+    }
+
+    @Test fun aRefusedRoutingRestartStillReportsSubmissionUncertaintyWithoutAPlaybackWarning() {
+        val key = restoredWatchNotice(routing = true, refuse = true)
+        val posted = app.getSystemService(NotificationManager::class.java).activeNotifications
+        assertTrue(posted.any { it.id == ReplyAlertNotifier.LIVE_NOTICE_ID &&
+            it.notification.extras.getCharSequence(android.app.Notification.EXTRA_TEXT).toString() ==
+                "An earlier request is not known to have been submitted" })
+        assertNull(savedNoticeLease(key, routingNotice))
+        assertTrue(app.live.start())
+        assertTrue(await { app.live.state.value.ready })
+        assertEquals(0, media.last().reportPackets(routingNotice).size)
     }
 
     @Test fun restoredLabelledReportsNeedTheirOwnBodyEvenInTheSameConversation() {
@@ -1169,7 +1255,7 @@ class PhoneOutputHandoffRoboTest : PhoneRoboBase() {
             val work = "work-$index"
             app.live.follow.workBegun(key, LiveWork(work, alias, call, false), reportClock, attached = true)
             app.live.follow.workAccepted(work)
-            assertTrue(app.live.follow.workTold(work, null, label + body, "A reply from $alias is saved in that conversation",
+            assertTrue(app.live.follow.workTold(work, null, label + body, null,
                 delegation = work, currentText = body))
         }
         app.live.checkLifetime()
@@ -1254,7 +1340,7 @@ class PhoneOutputHandoffRoboTest : PhoneRoboBase() {
         assertFalse(app.live.active)
         for ((index, body) in bodies.withIndex()) {
             assertTrue(app.live.follow.workTold("late-work-$index", null,
-                "A reply from conversation \"$alias\": $body", "A reply from $alias is saved in that conversation"))
+                "A reply from conversation \"$alias\": $body", null))
         }
         val seqs = app.live.follow.noticesFor(key.scope, phone, null, call, false).map { it.seq }
         assertEquals(bodies.size, seqs.size)
@@ -1558,7 +1644,7 @@ class PhoneOutputHandoffRoboTest : PhoneRoboBase() {
         shadowOf(Looper.getMainLooper()).idle()
         assertTrue(app.live.state.value.output.contains("Here is an update."))
         assertTrue(app.live.follow.workTold("spanning-work", null,
-            "A reply from conversation \"$alias\": $body", "A reply from $alias is saved in that conversation", messageUid = uid))
+            "A reply from conversation \"$alias\": $body", null, messageUid = uid))
         app.live.checkLifetime()
         assertTrue(await { current.reportPackets(body).size == 1 && logCount(phoneContext) == 1 })
         val identity = requireNotNull(app.outputHandoff.identity(key.scope, session, null, uid))
@@ -1910,12 +1996,13 @@ class PhoneOutputHandoffRoboTest : PhoneRoboBase() {
         assertEquals(call, app.live.callIdentity())
         assertEquals(2, media.size)
         advanceReport(60_000)
-        assertTrue(await { media.size == 3 && app.live.state.value.boundSessionId == key.session &&
-            media.last().reportPackets("Yes.").size == 1 })
+        assertTrue(await { !app.live.active })
+        assertEquals(2, media.size)
         assertEquals(1, logCount(phoneSilent))
-        assertEquals(listOf(seqs.last()), pendingReports(key))
-        media.last().model("Yes.")
-        assertTrue(await { pendingReports(key).isEmpty() && logCount(phoneSpoken) == 2 })
+        assertTrue(pendingReports(key).isEmpty())
+        current.model("Yes."); settle()
+        assertEquals(1, logCount(phoneSpoken))
+        assertTrue(liveAlerts().isEmpty())
     }
 
     @Test fun earlierSpokenSymbolTailCannotWitnessSymbolReport() {
@@ -2124,7 +2211,7 @@ class PhoneOutputHandoffRoboTest : PhoneRoboBase() {
         assertEquals(0, logCount(phoneSpoken))
     }
 
-    @Test fun j92RefusedWatchRowOnManualPhoneCallKeepsOriginalIdentity() {
+    @Test fun j92RefusedWatchRowIsNeverReadOnManualPhoneCall() {
         reportSetup(LiveDialect.FRAMELESS)
         val key = debt(conversation("earlier-watch-result"), watch)
         turn(conversation("new-phone-turn"), phone)
@@ -2135,20 +2222,19 @@ class PhoneOutputHandoffRoboTest : PhoneRoboBase() {
             !app.live.active && logCount("followup_result device=PHONE mode=text played=false reason=reopen") == 1
         })
         assertFalse(app.outputHandoff.told(id))
-        assertTrue(app.live.follow.rowsOwed(key).isNotEmpty())
+        assertSettledAsText(key)
         assertTrue(app.live.start())
-        assertTrue(await { media.last().reportPackets("Earlier result").size == 1 && logCount(phoneContext) == 1 })
-        assertNotNull(savedNoticeLease(key, "Earlier result"))
+        assertTrue(await { app.live.state.value.ready })
+        advanceReport(5_500)
+        assertEquals(0, media.last().reportPackets("Earlier result").size)
+        assertNull(savedNoticeLease(key, "Earlier result"))
         assertFalse(app.outputHandoff.told(id))
-        val packet = media.last().reportPackets("Earlier result").single()
-        media.last().model(packet.getJSONArray("content").getJSONObject(0).getString("text"))
-        assertTrue(await { app.outputHandoff.told(id, OutputOwner(phone)) && savedNoticeLease(key, "Earlier result") == null })
-        assertEquals(1, logCount(phoneSpoken))
+        assertEquals(0, logCount(phoneSpoken))
         assertEquals(0, logCount(phoneAck))
         app.live.end(kind = "hangup", confirmed = true)
         app.live.onForeground()
         settle()
-        assertEquals(1, media.sumOf { it.reportPackets("Earlier result").size })
+        assertEquals(0, media.sumOf { it.reportPackets("Earlier result").size })
     }
 
     @Test fun j92ReconciledCompletionOnItsStillOpenCallNeedsOutput() {
@@ -2274,7 +2360,7 @@ class PhoneOutputHandoffRoboTest : PhoneRoboBase() {
         assertEquals(1, logCount("followup_result device=PHONE mode=live played=true reason=spoken"))
     }
 
-    @Test fun j92FramelessSilentAutomaticCallsKeepOriginalDebtThenTextFallback() {
+    @Test fun j92FramelessSilentAutomaticCallSettlesOnceAsText() {
         reportSetup(LiveDialect.FRAMELESS)
         val key = reportOn(watch)
         val id = reportIdentity(key)
@@ -2286,25 +2372,16 @@ class PhoneOutputHandoffRoboTest : PhoneRoboBase() {
         assertFalse(app.outputHandoff.told(id))
         val count = media.size
         advanceReport(60_000)
-        assertTrue(await { media.size == count + 1 && app.live.state.value.boundSessionId == key.session &&
-            media.last().reportPackets("Earlier result").size == 1 })
-        assertFalse(app.outputHandoff.told(id))
-        assertTrue(app.live.follow.rowsOwed(key).isNotEmpty())
-        first.model("Earlier result") // retired media must not settle the second call
+        assertTrue(await { !app.live.active })
+        first.model("Earlier result")
         settle()
         assertFalse(app.outputHandoff.told(id))
-        advanceReport(5_500)
-        assertEquals(1, media.last().stimuli().size)
-        advanceReport(60_000)
-        assertTrue(await { !app.live.active && app.live.state.value.status.contains("Late answer saved") })
-        assertFalse(app.outputHandoff.told(id))
-        assertEquals(2, logCount("followup_result device=WATCH mode=live played=false reason=no_output"))
+        assertEquals(1, logCount("followup_result device=WATCH mode=live played=false reason=no_output"))
         assertEquals(1, logCount("followup_result device=WATCH mode=text played=false reason=no_output"))
         assertEquals(0, played.count { it.text == "Earlier result" })
-        app.live.onForeground()
-        settle()
-        assertEquals(count + 1, media.size)
-        assertTrue(app.live.follow.rowsOwed(key).isEmpty())
+        app.live.onForeground(); settle()
+        assertEquals(count, media.size)
+        assertSettledAsText(key)
     }
 
     private fun nextReportOnOpenCall(key: LiveDebtKey): Media {
@@ -2352,24 +2429,25 @@ class PhoneOutputHandoffRoboTest : PhoneRoboBase() {
         val id = reportIdentity(key)
         modes(phoneLive = false, watchLive = true)
         turn(conversation("new"), phone)
-        assertTrue(await { played.count { it.text == "Earlier result" && it.device == phone } == 1 })
+        assertTrue(await { !app.live.active })
+        assertFalse(played.any { it.text == "Earlier result" })
         advanceReport(5_500)
         current.model("Earlier result")
         settle()
         assertTrue(current.stimuli().isEmpty())
-        assertTrue(app.outputHandoff.told(id))
+        assertFalse(app.outputHandoff.told(id))
         assertEquals(0, logCount("followup_result device=WATCH mode=live played=true reason=spoken"))
     }
 
-    @Test fun freshReadersRestoreTheOwnerAndTheOriginalDebts() {
+    @Test fun freshReadersRestoreTheOwnerWithoutReplayingRefusedDebts() {
         modes(watchLive = true, consent = false)
         val key = debt(conversation("earlier"),watch)
         turn(conversation("new"),phone)
         answer(key)
-        assertTrue(await { app.live.state.value.status.contains("Late answer saved") })
+        assertSettledAsText(key)
         val restored = PhoneLiveFollow(app,app.live)
         assertTrue(restored.restore(key.scope))
-        assertTrue(restored.rowsOwed(key).isNotEmpty())
+        assertTrue(restored.rowsOwed(key).isEmpty())
         assertEquals(phone, OutputOwners(app.localStore,app::bodyScope).current()?.device)
     }
 }

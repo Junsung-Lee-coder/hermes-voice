@@ -33,10 +33,9 @@ class PhoneLiveVoiceService:Service(){
     private fun residentNotification():Notification {
         getSystemService(NotificationManager::class.java).createNotificationChannel(NotificationChannel("live_call","Live voice call",NotificationManager.IMPORTANCE_LOW))
         val open=PendingIntent.getActivity(this,48,Intent(this,MainActivity::class.java),PendingIntent.FLAG_IMMUTABLE)
-        val off=PendingIntent.getService(this,47,Intent(this,PhoneLiveVoiceService::class.java).setAction(ACTION_RESIDENT_OFF),PendingIntent.FLAG_IMMUTABLE)
         return NotificationCompat.Builder(this,"live_call").setSmallIcon(R.drawable.ic_stat_voice)
             .setContentTitle("Hermes Voice · Live on").setContentText("Ready for replies from your conversations · no call or microphone until one is needed")
-            .setOngoing(true).setOnlyAlertOnce(true).setContentIntent(open).addAction(0,"Live OFF",off).setCategory(NotificationCompat.CATEGORY_SERVICE).build()
+            .setOngoing(true).setLocalOnly(true).setOnlyAlertOnce(true).setContentIntent(open).setCategory(NotificationCompat.CATEGORY_SERVICE).build()
     }
     /** What the foreground service last entered with. A resident refresh only adds to it, and keeps the words of a call that is up. */
     private var heldTypes=0
@@ -183,7 +182,10 @@ class PhoneLiveVoiceService:Service(){
             if(inputOnly)live.watchInputAdmitted(incomingToken,request,false)
             else if(outputOnly)live.watchOutputAdmitted(incomingToken,false)
             // An opt-in microphone refused to an automatic late reply: the reply still plays, once, with no microphone.
-            else if(!live.downgradeLateMicrophone(incomingToken))live.end(if(relay)"Android refused the Phone paired Live relay; open Phone and check foreground access" else if(live.listenOnly)"Android refused Live playback" else "Android refused the Live foreground microphone",kind="failure")
+            else if(!live.downgradeLateMicrophone(incomingToken)){
+                live.observeAdmissionFailure(incomingToken,error)
+                live.end(if(relay)"Android refused the Phone paired Live relay; open Phone and check foreground access" else if(live.listenOnly)"Android refused Live playback" else "Android refused the Live foreground microphone",kind="failure")
+            }
             stopUnlessOwned(startId)
         }
         return START_NOT_STICKY

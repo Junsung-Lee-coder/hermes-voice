@@ -66,4 +66,38 @@ class LiveLifetimeTest {
         capped.holdReportIdle(10_000)
         assertEquals("cap", capped.expired(6_000))
     }
+    @Test fun historyScanHoldIsOneWindowPerCallAndTheReplyGetsTheOrdinaryGraceOnArrival() {
+        val endless = LiveLifetime(0)
+        assertTrue("a hold began", endless.holdScanIdle(1_000))
+        assertFalse("further pages neither begin another", endless.holdScanIdle(20_000))
+        assertNull("nor move its end", endless.expired(30_999))
+        assertEquals("idle", endless.expired(31_000))
+
+        val arrived = LiveLifetime(0)
+        arrived.holdScanIdle(1_000)
+        assertNull(arrived.expired(19_999))
+        assertTrue("the hold ended", arrived.releaseScanIdle(20_000))
+        assertNull(arrived.expired(29_999))
+        assertEquals("idle", arrived.expired(30_000))
+
+        val again = LiveLifetime(0)
+        again.holdScanIdle(1_000)
+        again.releaseScanIdle(25_000)
+        assertTrue(again.holdScanIdle(26_000))
+        assertNull(again.expired(34_999))
+        assertEquals("a second scan has only what is left of the same window", "idle", again.expired(35_000))
+    }
+    @Test fun historyScanReleaseWithoutAHoldIsNoActivityAndNeverRevivesOrOutlastsTheCap() {
+        val plain = LiveLifetime(0)
+        assertFalse(plain.releaseScanIdle(9_000))
+        assertEquals("a finished poll is not dialogue", "idle", plain.expired(10_000))
+        val late = LiveLifetime(0)
+        late.holdScanIdle(1_000)
+        assertTrue(late.releaseScanIdle(31_000))
+        assertEquals("arriving after the window changes nothing", "idle", late.expired(31_000))
+        val capped = LiveLifetime(0, idleMs = 1_000, capMs = 6_000)
+        capped.holdScanIdle(500)
+        assertNull(capped.expired(5_999))
+        assertEquals("cap", capped.expired(6_000))
+    }
 }

@@ -49,7 +49,13 @@ enum class DiagCause(val wire: String) {
     QUEUED_UNATTRIBUTABLE("queued_unattributable"),
 
     /** The reply of an accepted turn cannot be told apart from another turn's (lost ordering or an earlier unproven queue), so the app stopped waiting for it. */
-    REPLY_UNRECOVERABLE("reply_unrecoverable");
+    REPLY_UNRECOVERABLE("reply_unrecoverable"),
+
+    /**
+     * The Hermes server answered, but its gateway could not take the connection (close code 4513): it is starting, restarting or an update
+     * holds it. The server refuses before any frame is passed on, so the network is fine and nothing of the request reached Hermes.
+     */
+    GATEWAY_UNAVAILABLE("gateway_unavailable");
 
     companion object {
         private val byWire = values().associateBy { it.wire }
@@ -106,7 +112,7 @@ object DiagClassify {
         DiagCause.TIMEOUT -> DiagFail.TIMEOUT
         DiagCause.AUTH -> DiagFail.AUTH
         DiagCause.CANCELLED -> DiagFail.CANCELLED
-        DiagCause.NO_NETWORK, DiagCause.DNS, DiagCause.CONNECT, DiagCause.DISCONNECT -> DiagFail.DISCONNECTED
+        DiagCause.NO_NETWORK, DiagCause.DNS, DiagCause.CONNECT, DiagCause.DISCONNECT, DiagCause.GATEWAY_UNAVAILABLE -> DiagFail.DISCONNECTED
         DiagCause.TLS -> DiagFail.IO
         DiagCause.REJECTED, DiagCause.LOCAL -> DiagFail.REFUSED
         DiagCause.UNKNOWN -> DiagFail.UNKNOWN
@@ -147,6 +153,8 @@ object DiagClassify {
         is HermesGatewayClosedException -> when (error.closeCode) {
             4401 -> DiagClassified(DiagFail.AUTH, DiagCause.AUTH, 4401)
             4403 -> DiagClassified(DiagFail.REFUSED, DiagCause.REJECTED, 4403)
+            HermesGatewayClosedException.GATEWAY_UNAVAILABLE ->
+                DiagClassified(DiagFail.DISCONNECTED, DiagCause.GATEWAY_UNAVAILABLE, HermesGatewayClosedException.GATEWAY_UNAVAILABLE)
             else -> DiagClassified(DiagFail.DISCONNECTED, DiagCause.DISCONNECT, clampStatus(error.closeCode))
         }
         is HermesQueuedAttributionException -> DiagClassified(DiagFail.PROTOCOL, DiagCause.QUEUED_UNATTRIBUTABLE, null)
@@ -170,8 +178,16 @@ object DiagClassify {
  * The stage a request has reached, carried in the coroutine context so a deep layer can mark where it is without changing any
  * signature or exception. Absent (the common case for voice and tests): marking does nothing.
  */
-class DiagTrace(initial: DiagStage = DiagStage.PREPARE) : AbstractCoroutineContextElement(Key) {
+class DiagTrace(initial: DiagStage = DiagStage.PREPARE, val live: LiveObservation? = null) : AbstractCoroutineContextElement(Key) {
+    // Peer callbacks are observations only. A failed state can explain an existing setup exit, never initiate one.
+    @Volatile var peerFailed = false
+    @Volatile var expired = LiveBound.NONE
     @Volatile var stage: DiagStage = initial
+        set(value) {
+            field = value
+            live?.stage(value)
+        }
+    init { live?.stage(initial) }
     @Volatile var attachments: Int = 0
 
     companion object Key : CoroutineContext.Key<DiagTrace>

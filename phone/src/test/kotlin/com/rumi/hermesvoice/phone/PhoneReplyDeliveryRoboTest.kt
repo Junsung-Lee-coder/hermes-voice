@@ -61,7 +61,7 @@ class PhoneReplyDeliveryRoboTest : PhoneRoboBase() {
         it.notification.channelId == "reply_arrival" || it.notification.channelId == "reply_arrival_quiet"
     }
 
-    private fun tags() = alerts().map { it.tag }.toSet()
+    private fun identities() = alerts().map { it.replyIdentity }.toSet()
 
     private fun showing(intent: android.content.Intent? = null) {
         controller = Robolectric.buildActivity(MainActivity::class.java, intent ?: android.content.Intent(app, MainActivity::class.java)).setup()
@@ -110,7 +110,7 @@ class PhoneReplyDeliveryRoboTest : PhoneRoboBase() {
         fake.dropGateway()
         assertTrue("detached accepted failure must not disappear", await(20_000) { alerts().isNotEmpty() })
         val notice = alerts().single()
-        assertTrue(notice.tag.endsWith("#notice"))
+        assertTrue(notice.replyIdentity?.endsWith("#notice") == true)
         assertEquals(com.rumi.hermesvoice.core.net.AcceptedTurnReconciler.NOTICE_TITLE,
             notice.notification.extras.getString(android.app.Notification.EXTRA_TITLE))
         assertTrue(notice.notification.extras.getCharSequence(android.app.Notification.EXTRA_TEXT).toString().startsWith("Your message reached Hermes"))
@@ -127,11 +127,11 @@ class PhoneReplyDeliveryRoboTest : PhoneRoboBase() {
         assertTrue(await { model.state.value.history.any { it.text == "Done." } })
         val old = model.state.value.history.toList()
         val identity = arrive(work, "Done.", "chat-distinct-equal")
-        assertTrue("unchanged old equal text is not positive display of this final", await(20_000) { identity in tags() })
+        assertTrue("unchanged old equal text is not positive display of this final", await(20_000) { identity in identities() })
         assertEquals(old, model.state.value.history)
         arrive(work, "Done.", "chat-distinct-equal")
         settle()
-        assertEquals(setOf(identity), tags())
+        assertEquals(setOf(identity), identities())
         // A genuinely new row is merged, retaining the old row. A conservative alert is still
         // allowed when the protocol cannot bind the final identity to this row.
         fake.injectRow(work, "assistant", "Done.")
@@ -150,7 +150,7 @@ class PhoneReplyDeliveryRoboTest : PhoneRoboBase() {
         settle()
         shadowOf(app).grantPermissions(Manifest.permission.POST_NOTIFICATIONS)
         val identity = arrive(work, "Done.", "chat-equal-refused")
-        assertTrue("a refused stale-equal final must not be falsely consumed as displayed", await(20_000) { identity in tags() })
+        assertTrue("a refused stale-equal final must not be falsely consumed as displayed", await(20_000) { identity in identities() })
     }
 
     // ── a text request waiting when its screen goes away ─────────────────────────────────────
@@ -164,9 +164,9 @@ class PhoneReplyDeliveryRoboTest : PhoneRoboBase() {
         assertTrue("accepted by the server", await { fake.heldTurns.containsKey(work) })
         closeScreen()
         fake.finishHeldTurn(work)
-        assertTrue("the answer alerts: ${tags()}", await(20_000) { tags().size == 1 })
+        assertTrue("the answer alerts: ${identities()}", await(20_000) { identities().size == 1 })
         settle()
-        assertEquals(1, tags().size)
+        assertEquals(1, identities().size)
         assertEquals("the request is never sent again", listOf("go"), prompts())
     }
 
@@ -187,7 +187,7 @@ class PhoneReplyDeliveryRoboTest : PhoneRoboBase() {
         assertTrue("the waiting request is released", await { second.state.value.pendingSends.isEmpty() && second.state.value.sendsInFlight == 0 })
         settle()
         // R10 every-final policy: actual display still clears waiting/read state, not the alert obligation.
-        assertEquals("the displayed final still posts exactly one alert", 1, tags().size)
+        assertEquals("the displayed final still posts exactly one alert", 1, identities().size)
         assertEquals(listOf("go"), prompts())
     }
 
@@ -205,9 +205,9 @@ class PhoneReplyDeliveryRoboTest : PhoneRoboBase() {
         fake.finishHeldTurn(work)
         app.settings.profile = profile
         app.wiring()
-        assertTrue("the reconciled answer alerts: ${tags()}", await(20_000) { tags().size == 1 })
+        assertTrue("the reconciled answer alerts: ${identities()}", await(20_000) { identities().size == 1 })
         settle()
-        assertEquals(1, tags().size)
+        assertEquals(1, identities().size)
         assertEquals(listOf("go"), prompts())
     }
 
@@ -223,7 +223,7 @@ class PhoneReplyDeliveryRoboTest : PhoneRoboBase() {
         arrive(work, "Arrived answer.")
         assertTrue("the visible history shows the arrival", await { model.state.value.history.any { it.text == "Arrived answer." } })
         settle()
-        assertEquals("R10 every-final policy also alerts while the actual reader is visible", 1, tags().size)
+        assertEquals("R10 every-final policy also alerts while the actual reader is visible", 1, identities().size)
         assertTrue("older rows stay and the older cursor is kept", model.state.value.hasOlder && model.state.value.history.size >= before)
     }
 
@@ -234,7 +234,7 @@ class PhoneReplyDeliveryRoboTest : PhoneRoboBase() {
         fake.messagesHook = { session, _, _ -> if (session == work && failing.get()) 503 else 0 }
         fake.injectRow(work, "assistant", "Arrived answer.")
         val identity = arrive(work, "Arrived answer.")
-        assertTrue("the alert is not lost: ${tags()}", await(20_000) { identity in tags() })
+        assertTrue("the alert is not lost: ${identities()}", await(20_000) { identity in identities() })
         assertTrue("the stale history did not pretend to show it", model.state.value.history.none { it.text == "Arrived answer." })
     }
 
@@ -242,7 +242,7 @@ class PhoneReplyDeliveryRoboTest : PhoneRoboBase() {
         val work = conversation("work")
         shownWork(work)
         val identity = arrive(work, "Not stored anywhere yet.")
-        assertTrue("the alert is not lost: ${tags()}", await(20_000) { identity in tags() })
+        assertTrue("the alert is not lost: ${identities()}", await(20_000) { identity in identities() })
     }
 
     @Test fun R07_ifTheUserLeavesWhileTheReloadIsPendingTheAnswerStillAlerts() {
@@ -262,7 +262,7 @@ class PhoneReplyDeliveryRoboTest : PhoneRoboBase() {
         idle(100)
         holding.set(false)
         release.countDown()
-        assertTrue("the alert is not lost: ${tags()}", await(20_000) { identity in tags() })
+        assertTrue("the alert is not lost: ${identities()}", await(20_000) { identity in identities() })
     }
 
     @Test fun R08_aReplayedAnswerIdentityIsDecidedOnce() {
@@ -277,13 +277,13 @@ class PhoneReplyDeliveryRoboTest : PhoneRoboBase() {
         // R02 policy migration: another in-flight read may already have projected this row
         // before final confirmation captures its local cursor. Without a final-to-row binding,
         // one conservative exact-identity alert is allowed; replay may neither read nor alert again.
-        val decided = tags()
+        val decided = identities()
         val identity = ReplyAlert.identityOf(name, "reply")
         assertTrue("only this exact final may conservatively alert: $decided", decided.isEmpty() || decided == setOf(identity))
         arrive(work, "Arrived answer.", name)
         settle()
         assertEquals("a replayed identity reloads nothing", reads, messageReads(work))
-        assertEquals("replay cannot change the one original decision", decided, tags())
+        assertEquals("replay cannot change the one original decision", decided, identities())
     }
 
     @Test fun R09_anAnswerForAnotherConversationAlertsAndLeavesTheVisibleOneAlone() {
@@ -294,22 +294,22 @@ class PhoneReplyDeliveryRoboTest : PhoneRoboBase() {
         val reads = messageReads(work)
         fake.injectRow(home, "assistant", "Elsewhere.")
         val identity = arrive(home, "Elsewhere.")
-        assertTrue(await { identity in tags() })
+        assertTrue(await { identity in identities() })
         settle()
         assertEquals("the visible conversation was not reloaded for it", reads, messageReads(work))
     }
 
-    @Test fun R10_anAnswerWhileTheAppIsInTheBackgroundAlertsAndAHeardOneDoesNot() {
+    @Test fun R10_aHeardAnswerAlsoReplacesTheBackgroundAlert() {
         val work = conversation("work")
         shownWork(work)
         controller!!.pause().stop()
         idle(100)
         fake.injectRow(work, "assistant", "Away answer.")
         val identity = arrive(work, "Away answer.")
-        assertTrue(await { identity in tags() })
+        assertTrue(await { identity in identities() })
         val heardIdentity = arrive(work, "Heard answer.", heard = true)
         settle()
-        assertEquals("R10: hearing changes speech/read handling, not the independent final alert", setOf(identity, heardIdentity), tags())
+        assertEquals("R10: hearing changes speech/read handling, not the independent final alert", setOf(heardIdentity), identities())
     }
 
     @Test fun R11_openingAConversationDoesNotDismissItsAlertsUntilItsHistoryWasReadAgain() {
@@ -319,16 +319,16 @@ class PhoneReplyDeliveryRoboTest : PhoneRoboBase() {
         idle(100)
         fake.injectRow(work, "assistant", "Away answer.")
         val identity = arrive(work, "Away answer.")
-        assertTrue(await { identity in tags() })
+        assertTrue(await { identity in identities() })
         val failing = AtomicBoolean(true)
         fake.messagesHook = { session, _, _ -> if (session == work && failing.get()) 503 else 0 }
         controller!!.restart().start().resume().visible()
         settle()
-        assertTrue("the history could not be read, so the only evidence stays: ${tags()}", identity in tags())
+        assertTrue("the history could not be read, so the only evidence stays: ${identities()}", identity in identities())
         failing.set(false)
         controller!!.pause().stop()
         idle(100)
         controller!!.restart().start().resume().visible()
-        assertTrue("dismissed once the history was read: ${tags()}", await(20_000) { tags().isEmpty() })
+        assertTrue("dismissed once the history was read: ${identities()}", await(20_000) { identities().isEmpty() })
     }
 }

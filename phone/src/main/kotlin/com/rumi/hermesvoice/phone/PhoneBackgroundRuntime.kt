@@ -57,6 +57,74 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
 
+internal fun backgroundWakeIntent(windowMs: Long, patterns: String, sdk: Int = Build.VERSION.SDK_INT): Intent {
+    val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
+        .putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+        .putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+        .putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3)
+        .putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
+    if (patterns.any { it in '가'..'힣' }) intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE, "ko-KR")
+    if (sdk >= 33) {
+        intent.putExtra(RecognizerIntent.EXTRA_SEGMENTED_SESSION, RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS)
+            .putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, windowMs.toInt())
+    }
+    return intent
+}
+
+/** The platform callback adapter. Only the current recognizer may touch this background session. */
+internal class BackgroundWakeListener(
+    private val background: PhoneBackgroundWake,
+    private val guard: RecognizerGuard,
+    private val gen: Long,
+    private val token: Long,
+    private val clock: () -> Long,
+    private val recordError: (Int) -> Unit,
+) : RecognitionListener {
+    private var readyAt: Long? = null
+    override fun onReadyForSpeech(params: Bundle?) {
+        if (readyAt == null) readyAt = clock()
+        Log.i(TAG, "phone background wake recognizer ready gen=$gen")
+    }
+    override fun onSegmentResults(segmentResults: Bundle) {
+        if (guard.isCurrent(token)) onRecognized(gen, segmentResults, final = true, segment = true)
+    }
+    override fun onEndOfSegmentedSession() {
+        if (!guard.isCurrent(token)) return
+        Log.i(TAG, "phone background wake segmented session ended gen=$gen")
+        background.wake.onSegmentedEnd(gen)
+    }
+    override fun onBeginningOfSpeech() {
+        if (guard.isCurrent(token)) background.wake.onSpeech(gen, speaking = true)
+    }
+    override fun onEndOfSpeech() {
+        if (guard.isCurrent(token)) background.wake.onSpeech(gen, speaking = false)
+    }
+    override fun onRmsChanged(rmsdB: Float) {}
+    override fun onBufferReceived(buffer: ByteArray?) {}
+    override fun onEvent(eventType: Int, params: Bundle?) {}
+    override fun onError(error: Int) {
+        val elapsed = readyAt?.let { clock() - it } ?: -1L
+        Log.i(TAG, "phone background wake recognizer error gen=$gen code=$error since_ready_ms=$elapsed")
+        // A late callback of a recognizer that was already released must not touch the current one.
+        if (!guard.isCurrent(token)) return
+        recordError(error)
+        background.wake.onError(gen, error)
+    }
+    override fun onResults(results: Bundle?) { if (guard.isCurrent(token)) onRecognized(gen, results, final = true) }
+    override fun onPartialResults(partialResults: Bundle?) { if (guard.isCurrent(token)) onRecognized(gen, partialResults, final = false) }
+
+    private fun onRecognized(gen: Long, bundle: Bundle?, final: Boolean, segment: Boolean = false) {
+        val heard = bundle?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION).orEmpty()
+        // Privacy: only counts are logged, never recognized words.
+        if (segment) Log.i(TAG, "phone background wake segment result gen=$gen candidates=${heard.size}")
+        else Log.i(TAG, "phone background wake result gen=$gen final=$final candidates=${heard.size}")
+        background.wake.onResults(gen, heard, final, segment)
+        background.onRecognizerActivity()
+    }
+
+    private companion object { const val TAG = "HermesVoiceWake" }
+}
+
 /**
  * The Android side of the Phone's opt-in background listening ([PhoneBackgroundWake] decides). It
  * belongs to the application, not to an activity, and works only while the app is hidden; the app
@@ -95,7 +163,11 @@ class PhoneBackgroundRuntime(private val app: PhoneApp) {
     private val recognizerPort = object : WakeRecognizerPort, WakeTimerPort {
         override fun available(): Boolean = onDeviceAvailable()
 
-        override fun start(generation: Long): Boolean {
+        override val segmented get() = Build.VERSION.SDK_INT >= 33
+
+        override fun start(generation: Long) = start(generation, background.wake.windowMs)
+
+        override fun start(generation: Long, windowMs: Long): Boolean {
             // Background is on-device only: older devices must fail closed, never stream to a system recognizer.
             if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return false
             return runCatching {
@@ -104,20 +176,22 @@ class PhoneBackgroundRuntime(private val app: PhoneApp) {
                 val created = SpeechRecognizer.createOnDeviceSpeechRecognizer(app)
                 recognizer = created
                 created.setRecognitionListener(listenerFor(generation, guard.open()))
-                val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
-                    .putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-                    .putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
-                    .putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3)
-                    .putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
-                if (background.wake.settings.wakePatterns.any { it in '가'..'힣' }) intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE, "ko-KR")
+                val intent = backgroundWakeIntent(windowMs, background.wake.settings.wakePatterns)
                 created.startListening(intent)
-                Log.i(TAG, "phone background wake window opened gen=$generation mode=ON_DEVICE window_ms=${background.wake.windowMs}")
+                Log.i(TAG, "phone background wake window opened gen=$generation mode=ON_DEVICE window_ms=$windowMs segmented_requested=$segmented")
             }.onFailure { Log.w(TAG, "phone background wake recognizer start failed ${it.javaClass.simpleName}") }.isSuccess
+        }
+
+        override fun stopListening(): Boolean {
+            val current = recognizer ?: return false
+            Log.i(TAG, "phone background wake recognizer stop requested")
+            return runCatching { current.stopListening() }.isSuccess
         }
 
         override fun release() {
             guard.close()
-            if (runCatching { recognizer?.cancel(); recognizer?.destroy() }.isSuccess) {
+            runCatching { recognizer?.cancel() }
+            if (runCatching { recognizer?.destroy() }.isSuccess) {
                 recognizer = null
                 recognizerLease?.close(); recognizerLease = null
             }
@@ -133,33 +207,12 @@ class PhoneBackgroundRuntime(private val app: PhoneApp) {
 
     private val deadlineCheck = Runnable { background.wake.onTimer() }
 
-    private fun listenerFor(gen: Long, token: Long) = object : RecognitionListener {
-        override fun onReadyForSpeech(params: Bundle?) { Log.i(TAG, "phone background wake recognizer ready gen=$gen") }
-        override fun onBeginningOfSpeech() {}
-        override fun onEndOfSpeech() {}
-        override fun onRmsChanged(rmsdB: Float) {}
-        override fun onBufferReceived(buffer: ByteArray?) {}
-        override fun onEvent(eventType: Int, params: Bundle?) {}
-        override fun onError(error: Int) {
-            Log.i(TAG, "phone background wake recognizer error gen=$gen code=$error")
-            // A late callback of a recognizer that was already released must not touch the current one.
-            if (!guard.isCurrent(token)) return
+    internal fun listenerFor(gen: Long, token: Long): RecognitionListener =
+        BackgroundWakeListener(background, guard, gen, token, SystemClock::elapsedRealtime) { error ->
             com.rumi.hermesvoice.core.diag.DiagSpeechError.record(app.diagnostics.log, com.rumi.hermesvoice.core.diag.DiagOrigin.PHONE, error)
-            // The on-device model lacks the language: say so (the next window finds no recognizer); never fall back to a server.
+            // A missing on-device language must never fall back to a server.
             if (error in LANGUAGE_ERRORS) languageMissing = true
-            background.wake.onError(gen, error)
         }
-        override fun onResults(results: Bundle?) { if (guard.isCurrent(token)) onRecognized(gen, results, final = true) }
-        override fun onPartialResults(partialResults: Bundle?) { if (guard.isCurrent(token)) onRecognized(gen, partialResults, final = false) }
-    }
-
-    private fun onRecognized(gen: Long, bundle: Bundle?, final: Boolean) {
-        val heard = bundle?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION).orEmpty()
-        // Privacy: only counts are logged, never recognized words.
-        Log.i(TAG, "phone background wake result gen=$gen final=$final candidates=${heard.size}")
-        background.wake.onResults(gen, heard, final)
-        background.onRecognizerActivity()
-    }
 
     // ── the hands-free recording after the phrase ────────────────────────────────────────────
 

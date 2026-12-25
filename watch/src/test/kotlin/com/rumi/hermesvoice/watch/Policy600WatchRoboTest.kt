@@ -83,7 +83,7 @@ class Policy600WatchRoboTest {
     private fun manager()=app.getSystemService(NotificationManager::class.java)
     private fun receipt(field:String)=sent.any{it.first=="/hv/v1/finals/receipt"&&JSONObject(String(it.second)).optJSONArray(field)?.toString()?.contains(identity)==true}
     private fun deniedPublic(){deliver(packet(false));await("first notifier actually refuses before permission is changed"){app.reader.value.sessions.alertNotice?.startsWith("Reply alerts pending.")==true};check(saved()?.optBoolean("quiet")==false&&saved()?.optBoolean("posted")==false){"FixtureSetup: denied public final"};assertFalse(receipt("posted"))}
-    private fun silentPost(){await("actual post"){manager().activeNotifications.any{it.tag==identity}};val n=manager().activeNotifications.single{it.tag==identity}.notification
+    private fun silentPost(){await("actual post"){manager().activeNotifications.any{it.replyIdentity==identity}};val n=manager().activeNotifications.single{it.replyIdentity==identity}.notification
         assertEquals(ReplyAlertContent.QUIET_CHANNEL_ID,n.channelId);assertNull(n.sound);assertNull(n.vibrate);assertEquals(0,n.defaults and (Notification.DEFAULT_SOUND or Notification.DEFAULT_VIBRATE))
         assertFalse("settings replica is still held",app.settings.value.privateAudio)
         await("post is a separate receipt"){receipt("posted")};assertFalse(receipt("read"));assertFalse(saved()!!.optBoolean("read"))
@@ -97,15 +97,15 @@ class Policy600WatchRoboTest {
         assertTrue("duplicate must durably strengthen even while post is denied",saved()!!.getBoolean("quiet"));settled(currentIntake())
         val reconstructed=WatchFinalIntake(app,{"phone-node" to scope},{false},{})
         shadowOf(app).grantPermissions(Manifest.permission.POST_NOTIFICATIONS);reconstructed.recover();silentPost()
-        manager().cancel(identity,WatchReplyAlertNotifier.NOTIFICATION_ID)
+        manager().dismissReply(identity)
         val before=commits.get();reconstructed.receive("phone-node",scope,listOf(packet(false).getJSONArray("finals").getJSONObject(0)))
         await("reconstructed owner receives downgrade"){commits.get()>before};settled(reconstructed)
-        assertTrue(saved()!!.getBoolean("quiet"));assertTrue(saved()!!.getBoolean("posted"));assertTrue(manager().activeNotifications.none{it.tag==identity})
+        assertTrue(saved()!!.getBoolean("quiet"));assertTrue(saved()!!.getBoolean("posted"));assertTrue(manager().activeNotifications.none{it.replyIdentity==identity})
     }
     @Test fun failedUpgradeCommitHasNoPostOrReceiptAndRemainsRetryable(){
         deniedPublic();refuse=true;shadowOf(app).grantPermissions(Manifest.permission.POST_NOTIFICATIONS);deliver(packet(true))
         await("save refusal is visible"){app.reader.value.sessions.alertNotice?.contains("not saved")==true}
-        assertFalse(saved()!!.getBoolean("quiet"));assertFalse(saved()!!.getBoolean("posted"));assertFalse(receipt("posted"));assertTrue(manager().activeNotifications.none{it.tag==identity})
+        assertFalse(saved()!!.getBoolean("quiet"));assertFalse(saved()!!.getBoolean("posted"));assertFalse(receipt("posted"));assertTrue(manager().activeNotifications.none{it.replyIdentity==identity})
         refuse=false;deliver(packet(true));silentPost()
     }
     @Test fun alreadyPostedDuplicateStrengthensWithoutResettingPostedReadOrAck(){
@@ -117,10 +117,10 @@ class Policy600WatchRoboTest {
         await("exact foreground content is read independently"){saved()?.optBoolean("read")==true}
         app.onSessionFinalReceipt("phone-node",JSONObject().put("v",1).put("scope",scope).put("read",JSONArray().put(identity)).toString().toByteArray())
         await("read ACK"){saved()?.optBoolean("read_ack")==true}
-        manager().cancel(identity,WatchReplyAlertNotifier.NOTIFICATION_ID);deliver(packet(true))
+        manager().dismissReply(identity);deliver(packet(true))
         await("posted duplicate quiet commit, not an unrelated foreground recovery commit"){saved()?.optBoolean("quiet")==true};settled(currentIntake())
         assertTrue("posted identity may tighten policy without reposting",saved()!!.getBoolean("quiet"));assertTrue(saved()!!.getBoolean("posted"));assertTrue(saved()!!.getBoolean("posted_ack"));assertTrue(saved()!!.getBoolean("read"));assertTrue(saved()!!.getBoolean("read_ack"))
-        assertTrue(manager().activeNotifications.none{it.tag==identity});assertEquals("policy600",saved()!!.getString("uid"))
+        assertTrue(manager().activeNotifications.none{it.replyIdentity==identity});assertEquals("policy600",saved()!!.getString("uid"))
     }
     @Test fun foreignBindingCannotStrengthenOrPostTheSavedIdentity(){
         deniedPublic();deliver(packet(true),"foreign-phone");deliver(packet(true).put("scope","b".repeat(64)))
@@ -137,8 +137,8 @@ class Policy600WatchRoboTest {
         val intake=WatchFinalIntake(app,{"phone-node" to capturedScope},{false},{})
         shadowOf(app).grantPermissions(Manifest.permission.POST_NOTIFICATIONS)
         intake.receive("phone-node",capturedScope,(0 until rows.length()).map{rows.getJSONObject(it)})
-        await("captured later batch actually posts"){manager().activeNotifications.any{it.tag==key}}
-        val notification=manager().activeNotifications.single{it.tag==key}.notification
+        await("captured later batch actually posts"){manager().activeNotifications.any{it.replyIdentity==key}}
+        val notification=manager().activeNotifications.single{it.replyIdentity==key}.notification
         assertEquals("actual Phone capture must reach the quiet notifier without a settings update",ReplyAlertContent.QUIET_CHANNEL_ID,notification.channelId)
         assertNull(notification.sound);assertNull(notification.vibrate)
         assertEquals(0,notification.defaults and (Notification.DEFAULT_SOUND or Notification.DEFAULT_VIBRATE))
@@ -150,6 +150,6 @@ class Policy600WatchRoboTest {
         deniedPublic();val cancel=packet(true);cancel.getJSONArray("finals").getJSONObject(0).put("cancelled",true);deliver(cancel)
         await("cancellation retained"){root().optJSONObject("cancelled_rows")?.has("$session|19")==true}
         shadowOf(app).grantPermissions(Manifest.permission.POST_NOTIFICATIONS);deliver(packet(true))
-        assertNull(saved());assertTrue(manager().activeNotifications.none{it.tag==identity});assertFalse(receipt("posted"))
+        assertNull(saved());assertTrue(manager().activeNotifications.none{it.replyIdentity==identity});assertFalse(receipt("posted"))
     }
 }

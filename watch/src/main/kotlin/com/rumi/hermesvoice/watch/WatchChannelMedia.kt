@@ -1,5 +1,8 @@
 package com.rumi.hermesvoice.watch
 
+import com.rumi.hermesvoice.core.diag.DiagTrace
+import com.rumi.hermesvoice.core.diag.LiveBound
+import com.rumi.hermesvoice.core.diag.liveWait
 import android.Manifest
 import android.content.pm.PackageManager
 import androidx.core.content.ContextCompat
@@ -93,18 +96,22 @@ internal class WatchChannelMedia(private val app:WatchApp,private val node:Strin
     @Volatile var lossStep:WatchLiveSetupStep?=null;private set
     @Volatile var lossError:Throwable?=null;private set
     private fun lose(step:WatchLiveSetupStep,error:Throwable?=null){if(allowed()){lossStep=step;lossError=error;silence();app.scope.launch{if(current()&&!closed.get())failed()}}}
-    override suspend fun connect(signal:suspend(String)->String,event:(String)->Unit)=withTimeout(LiveLifetime.CONNECT_MS){
+    override suspend fun connect(signal:suspend(String)->String,event:(String)->Unit)=liveWait(LiveBound.CONNECT,LiveLifetime.CONNECT_MS){
+        val observation=coroutineContext[DiagTrace]?.live
         try {
         connectStep=WatchLiveSetupStep.CHANNEL_OPEN
+        observation?.watchStep(WatchLiveSetupStep.CHANNEL_OPEN)
         check(allowed())
         val client=Wearable.getChannelClient(app)
-        withTimeout(5000){own(client.openChannel(node,address.path()),{channel=it},{client.close(it)})}
+        liveWait(LiveBound.CHANNEL_OPEN,5000){own(client.openChannel(node,address.path()),{channel=it},{client.close(it)})}
         connectStep=WatchLiveSetupStep.CHANNEL_IDENTITY
+        observation?.watchStep(WatchLiveSetupStep.CHANNEL_IDENTITY)
         val c=synchronized(resourceGate){check(allowed());checkNotNull(channel)}
         check(c.nodeId==node&&c.path==address.path())
         connectStep=WatchLiveSetupStep.CHANNEL_STREAMS
-        withTimeout(5000){own(synchronized(resourceGate){check(allowed());client.getInputStream(c)},{input=DataInputStream(it)},{it.close()})}
-        withTimeout(5000){own(synchronized(resourceGate){check(allowed());client.getOutputStream(c)},{output=DataOutputStream(it)},{it.close()})}
+        observation?.watchStep(WatchLiveSetupStep.CHANNEL_STREAMS)
+        liveWait(LiveBound.CHANNEL_STREAMS,5000){own(synchronized(resourceGate){check(allowed());client.getInputStream(c)},{input=DataInputStream(it)},{it.close()})}
+        liveWait(LiveBound.CHANNEL_STREAMS,5000){own(synchronized(resourceGate){check(allowed());client.getOutputStream(c)},{output=DataOutputStream(it)},{it.close()})}
         val (incoming,outgoing)=synchronized(resourceGate){check(allowed());checkNotNull(input) to checkNotNull(output)}
         jobs.launch{
             var step=WatchLiveSetupStep.RELAY_DOWNLINK // R34: the Watch speaker is its own boundary, apart from the downlink read

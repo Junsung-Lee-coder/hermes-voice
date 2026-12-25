@@ -1,5 +1,10 @@
 package com.rumi.hermesvoice.phone
 
+import com.rumi.hermesvoice.core.diag.DiagClassified
+import com.rumi.hermesvoice.core.diag.DiagFail
+import com.rumi.hermesvoice.core.diag.DiagCause
+import com.rumi.hermesvoice.core.diag.DiagStage
+import com.rumi.hermesvoice.core.diag.LiveBound
 import android.content.Context
 import com.google.android.gms.tasks.Tasks
 import com.google.android.gms.wearable.*
@@ -70,12 +75,14 @@ class WatchLiveRelayRoboTest:PhoneRoboBase(){
     }
     @Test fun canonicalLateFinalAfterIdleCreatesFreshWatchMediaAndOriginMicrophoneWithoutResubmit(){
         val target=conversation("alpha");open();negotiate();app.live.bindSession(target)
+        assertFalse(JSONObject(selected!!.body).optBoolean("quiet_failure"))
         assertTrue(await{app.live.state.value.boundSessionId==target});val first=selected!!.media
         now+=10000;app.live.checkLifetime();assertFalse(app.live.active)
         fake.injectFinalRow(target,"late Watch answer",1_800_000_000.0,"late-watch")
         val done=java.util.concurrent.atomic.AtomicBoolean(false)
         app.appScope.launch{try{app.finalRecovery.reconcile()}finally{done.set(true)}}
         assertTrue(await{done.get()&&packets.count{it.op=="open"}==2});selectNewest();assertNotEquals(first,selected!!.media);negotiate()
+        assertTrue(JSONObject(selected!!.body).getBoolean("quiet_failure"))
         assertTrue(await{app.live.state.value.boundSessionId==target&&mediaFixtures.any{fx->fx.sent.any{it.contains("late Watch answer")}}})
         app.finalRecovery.requestReconcile();settle();assertEquals(2,creates.get());assertTrue(fake.prompts.isEmpty());assertFalse(app.settings.watchSettings().phoneLiveEnabled)
     }
@@ -107,8 +114,10 @@ class WatchLiveRelayRoboTest:PhoneRoboBase(){
         conversation("alpha");refusal=true;open();incoming("offer",com.rumi.hermesvoice.core.live.WatchRelayAudio.OFFER)
         assertTrue(await{creates.get()==1&&!app.live.active})
         val status=app.live.state.value.status
-        assertTrue(status,status.contains("Phone Live creation failed or uncertain")&&status.contains("HTTP 503"))
-        assertFalse(status,status.contains("Live connection failed"))
+        assertEquals("the relay's HTTP reason survives controller finalization",
+            "Live connection failed while requesting the Live session (HTTP 503); nothing is retried automatically",
+            status.substringBefore(" · "))
+        assertFalse(status,status.contains("Live setup timed out"))
         assertEquals("one typed Watch-relay setup observation",1,liveSetupEvents().size);val e=liveSetupEvents().single()
         assertEquals("watch",e.origin?.wire);assertEquals("live_session",e.stage?.wire);assertEquals(503,e.status);assertEquals("rejected",e.cause?.wire);assertNull(e.ref)
         val report=(kotlinx.coroutines.runBlocking{app.diagnostics.export()} as com.rumi.hermesvoice.core.diag.DiagExportResult.Ready).file.readText()
@@ -133,10 +142,43 @@ class WatchLiveRelayRoboTest:PhoneRoboBase(){
         assertTrue(liveSetupEvents().isEmpty())
         incoming("offer","duplicate");command("start");settle();assertEquals("never retried",1,creates.get());assertTrue(fake.prompts.isEmpty())
     }
+    @Test fun typedWatchRefusalAfterConnectedKeepsItsOwnReasonOnceUntilSessionStart() {
+        val reason = "Watch Live setup timed out while applying the Live session answer; microphone closed, no automatic retry"
+        val rows = capturePhoneTrace {
+            conversation("alpha"); open()
+            incoming("connected"); settle()
+            assertTrue(app.live.active && !app.live.state.value.started)
+            val p = selected!!
+            val refusal = WatchLiveWire.Refusal(25, DiagStage.LIVE_ANSWER,
+                DiagClassified(DiagFail.TIMEOUT, DiagCause.TIMEOUT, null), LiveBound.WATCH_ANSWER)
+            val packet = WatchLiveWire.packet(p.id, p.media, p.epoch, ++sequence, "refused", reason, refusal)
+            repeat(2) { app.liveWatch.receive("watch-node", packet) }
+            assertTrue(await { !app.live.active })
+        }
+        val status = app.live.state.value.status
+        assertEquals(reason, status.substringBefore(" · "))
+        assertFalse(status, status.contains("Live connection failed"))
+        assertEquals(25, liveSetupEvents().single().n)
+        assertEquals("watch_answer", rows.single { it.getString("ev") == "live_setup_failed" }.getString("bound"))
+    }
+    @Test fun watchAnswerTimeoutKeepsItsStepAndTypeOnThePhone() {
+        conversation("alpha"); open()
+        val p=selected!!
+        val refusal=WatchLiveWire.Refusal(25, DiagStage.LIVE_ANSWER, DiagClassified(DiagFail.TIMEOUT,DiagCause.TIMEOUT,null),LiveBound.WATCH_ANSWER)
+        app.liveWatch.receive("watch-node",WatchLiveWire.packet(p.id,p.media,p.epoch,++sequence,"refused","Watch Live setup timed out while applying the Live session answer",refusal))
+        assertTrue(await{!app.live.active})
+        val failure=liveSetupEvents().single()
+        assertEquals(25,failure.n);assertEquals(DiagStage.LIVE_ANSWER,failure.stage)
+        assertEquals(DiagFail.TIMEOUT,failure.fail);assertEquals(DiagCause.TIMEOUT,failure.cause)
+        assertNotNull(failure.ms);assertEquals(0,creates.get())
+    }
+
     @Test fun watchRefusalBeforeProviderIsObservedOnceAsRelaySetupAndKeepsTheWatchReason(){
         conversation("alpha");open();incoming("refused","Watch microphone permission unavailable")
         assertTrue(await{!app.live.active});assertEquals(0,creates.get())
-        assertTrue(app.live.state.value.status,app.live.state.value.status.contains("Watch microphone permission unavailable"))
+        val status = app.live.state.value.status
+        assertEquals("Watch microphone permission unavailable", status.substringBefore(" · "))
+        assertFalse(status, status.contains("Live connection failed"))
         assertEquals("one Watch-relay setup observation",1,liveSetupEvents().size);val e=liveSetupEvents().single()
         assertEquals("live_relay",e.stage?.wire);assertEquals("watch",e.origin?.wire);assertEquals("local",e.cause?.wire);assertNull(e.status)
     }

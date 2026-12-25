@@ -24,6 +24,18 @@ class AndroidWiringGateTest {
     private val watch = "watch/src/main/kotlin/com/rumi/hermesvoice/watch"
     private val phone = "phone/src/main/kotlin/com/rumi/hermesvoice/phone"
 
+    @Test fun routeLoggingKeepsStageMetadataWithoutDestinationOrComposedSpeech() {
+        val app = source("$phone/PhoneApp.kt")
+        for (stage in listOf("Delivered", "Routed")) {
+            val body = app.substringAfter("override fun on$stage(route: AssembledRoute) {", "").substringBefore("\n        }")
+            assertTrue(body.contains("log(\"${stage.lowercase()} turn="))
+            assertTrue(body.contains("route.direct"))
+            for (privateField in listOf("route.destination", "route.ackText", "route.request", "route.originalTranscript")) {
+                assertFalse(privateField, body.contains(privateField))
+            }
+        }
+    }
+
     // Exact adapter expressions, not an optional trailing-argument regex: the foreground
     // Live handoff must settle its matching wake owner, while legacy background stays intact.
     private fun phoneCaptureWiring(port: String, foreground: Boolean): Boolean {
@@ -270,8 +282,9 @@ class AndroidWiringGateTest {
         val watchManifest = source("watch/src/main/AndroidManifest.xml")
         assertEquals(listOf("INTERNET", "RECORD_AUDIO", "VIBRATE", "FOREGROUND_SERVICE", "FOREGROUND_SERVICE_CONNECTED_DEVICE",
             "FOREGROUND_SERVICE_MICROPHONE", "FOREGROUND_SERVICE_MEDIA_PLAYBACK", "FOREGROUND_SERVICE_SPECIAL_USE",
-            "ACCESS_NETWORK_STATE", "CHANGE_NETWORK_STATE", "POST_NOTIFICATIONS", "WAKE_LOCK", "MODIFY_AUDIO_SETTINGS", "BLUETOOTH_CONNECT"),
+            "ACCESS_NETWORK_STATE", "CHANGE_NETWORK_STATE", "POST_NOTIFICATIONS", "WAKE_LOCK", "MODIFY_AUDIO_SETTINGS", "BLUETOOTH", "BLUETOOTH_CONNECT"),
             permissions(phoneManifest))
+        assertTrue(phoneManifest.contains("""android:name="android.permission.BLUETOOTH" android:maxSdkVersion="30" />"""))
         assertEquals(listOf("RECORD_AUDIO", "INTERNET", "ACCESS_NETWORK_STATE", "MODIFY_AUDIO_SETTINGS", "VIBRATE", "FOREGROUND_SERVICE", "FOREGROUND_SERVICE_MICROPHONE", "FOREGROUND_SERVICE_MEDIA_PLAYBACK",
             "POST_NOTIFICATIONS", "WAKE_LOCK"), permissions(watchManifest))
         for (forbidden in listOf("FOREGROUND_SERVICE_SPECIAL_USE", "specialUse")) {

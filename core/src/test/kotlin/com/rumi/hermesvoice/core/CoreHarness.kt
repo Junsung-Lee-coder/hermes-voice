@@ -29,10 +29,6 @@ class CoreHarness(
     /** The process's microphones and later-reply speaker (PhoneApp.audio). */
     val ownership: com.rumi.hermesvoice.core.voice.AudioOwnership = com.rumi.hermesvoice.core.voice.AudioOwnership(),
     laterSpeaker: (VoiceOrigin, Boolean) -> Unit = { _, _ -> },
-    runtimeSetupBudgetMs: Long = com.rumi.hermesvoice.core.net.GatewayConversationPort.RUNTIME_SETUP_BUDGET_MS,
-    /** The routing session's model setup limits: production's, with [runtimeSetupBudgetMs] as the total, unless given. */
-    runtimeSetupLimits: com.rumi.hermesvoice.core.net.RuntimeSetupLimits =
-        com.rumi.hermesvoice.core.net.RuntimeSetupLimits(budgetMs = runtimeSetupBudgetMs),
     /** The arrival-alert decision (PhoneApp.replyAlerts); null is no alerting. */
     replyAlerts: com.rumi.hermesvoice.core.notify.ReplyAlerts? = null,
 ) : AutoCloseable {
@@ -51,7 +47,7 @@ class CoreHarness(
         wakeClock = { System.nanoTime() / 1_000_000 + clockOffsetMs }, laterScope = laterScope, laterWindowMs = laterWindowMs,
         laterWork = laterWork, wakeListening = wakeListening, laterDeferMaxMs = laterDeferMaxMs,
         laterEnabled = { laterConsent.enabled }, ownership = ownership, laterSpeaker = laterSpeaker,
-        runtimeSetupLimits = runtimeSetupLimits, replyAlerts = replyAlerts)
+        replyAlerts = replyAlerts)
     val core: HermesVoiceCore = wiring.first
 
     override fun close() {

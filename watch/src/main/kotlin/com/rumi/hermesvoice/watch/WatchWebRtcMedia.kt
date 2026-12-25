@@ -1,11 +1,13 @@
 package com.rumi.hermesvoice.watch
 
+import com.rumi.hermesvoice.core.diag.DiagTrace
+import com.rumi.hermesvoice.core.diag.LiveBound
+import com.rumi.hermesvoice.core.diag.liveWait
 import com.rumi.hermesvoice.core.live.LiveLifetime
 import android.content.Context
 import android.media.AudioAttributes
 import android.media.MediaRecorder
 import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.withTimeout
 import org.json.JSONArray
 import org.webrtc.*
 import org.webrtc.audio.JavaAudioDeviceModule
@@ -98,8 +100,11 @@ class WatchWebRtcMedia(private val context: Context, private val listenOnly: Boo
         if (now - previous >= 250 && lastActivity.compareAndSet(previous, now)) activity?.invoke(input)
     }
 
-    override suspend fun connect(signal: suspend (String) -> String, event: (String) -> Unit) = withTimeout(LiveLifetime.CONNECT_MS) {
+    override suspend fun connect(signal: suspend (String) -> String, event: (String) -> Unit) = liveWait(LiveBound.CONNECT, LiveLifetime.CONNECT_MS) {
+        val setup = coroutineContext[DiagTrace]
+        val observation = setup?.live
         connectStep = WatchLiveSetupStep.DIRECT_NETWORK
+        observation?.watchStep(WatchLiveSetupStep.DIRECT_NETWORK)
         check(!closed.get()); deliver = event
         // The OS default network exactly as Android chose it (Bluetooth via the Phone, Wi-Fi or LTE: any transport), validated for internet.
         // Nothing is requested or bound here; before this check passes no WebRTC, audio device module, microphone or offer exists.
@@ -108,6 +113,7 @@ class WatchWebRtcMedia(private val context: Context, private val listenOnly: Boo
         check(capabilities != null && capabilities.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
             capabilities.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_VALIDATED)) { "Watch has no validated default internet route" }
         connectStep = WatchLiveSetupStep.DIRECT_PEER
+        observation?.watchStep(WatchLiveSetupStep.DIRECT_PEER)
         PeerConnectionFactory.initialize(PeerConnectionFactory.InitializationOptions.builder(context.applicationContext)
             .setEnableInternalTracer(false).setInjectableLogger({ _, _, _ -> }, Logging.Severity.LS_VERBOSE).createInitializationOptions())
         check(!closed.get())
@@ -136,7 +142,14 @@ class WatchWebRtcMedia(private val context: Context, private val listenOnly: Boo
         val config = PeerConnection.RTCConfiguration(emptyList()).apply { sdpSemantics = PeerConnection.SdpSemantics.UNIFIED_PLAN }
         peer = factory!!.createPeerConnection(config, object : PeerConnection.Observer {
             override fun onSignalingChange(s: PeerConnection.SignalingState) = Unit
+            override fun onConnectionChange(state: PeerConnection.PeerConnectionState) {
+                // Only classify an existing exit. A transient peer state must not end or restart this call.
+                if (state != PeerConnection.PeerConnectionState.CLOSED)
+                    setup?.peerFailed = state == PeerConnection.PeerConnectionState.FAILED || state == PeerConnection.PeerConnectionState.DISCONNECTED
+                observation?.event("live_peer", "state" to state.name.lowercase())
+            }
             override fun onIceConnectionChange(s: PeerConnection.IceConnectionState) {
+                observation?.event("live_ice", "state" to s.name.lowercase())
                 if (s == PeerConnection.IceConnectionState.FAILED || s == PeerConnection.IceConnectionState.DISCONNECTED) emit("{\"type\":\"error\"}")
             }
             override fun onIceConnectionReceivingChange(receiving: Boolean) = Unit
@@ -161,7 +174,10 @@ class WatchWebRtcMedia(private val context: Context, private val listenOnly: Boo
         data = peer!!.createDataChannel("oai-events", DataChannel.Init()).also { channel ->
             channel.registerObserver(object : DataChannel.Observer {
                 override fun onBufferedAmountChange(previousAmount: Long) = Unit
-                override fun onStateChange() = Unit
+                override fun onStateChange() {
+                    if (observation != null && !closed.get() && channel.state() == DataChannel.State.OPEN)
+                        observation.milestone("data_open")
+                }
                 override fun onMessage(buffer: DataChannel.Buffer) {
                     if (buffer.binary || buffer.data.remaining() > 65536) return
                     val bytes = ByteArray(buffer.data.remaining()); buffer.data.get(bytes)
@@ -175,16 +191,22 @@ class WatchWebRtcMedia(private val context: Context, private val listenOnly: Boo
             override fun onCreateFailure(error: String) { offer.completeExceptionally(IllegalStateException("WebRTC offer failed")) }
         }, MediaConstraints())
         setDescription(local = true, offer.await())
-        withTimeout(LiveLifetime.ICE_MS) { ice.await() }
+        liveWait(LiveBound.ICE_GATHER, LiveLifetime.ICE_MS) { ice.await() }
         check(!closed.get())
         val local = peer!!.localDescription.description
         connectStep = WatchLiveSetupStep.ANSWER
+        observation?.watchStep(WatchLiveSetupStep.ANSWER)
         val answer = signal(local) // ONCE; never retry creation after uncertainty.
         connectStep = WatchLiveSetupStep.DIRECT_ANSWER_RECEIVED
+        observation?.watchStep(WatchLiveSetupStep.DIRECT_ANSWER_RECEIVED)
         check(!closed.get())
         connectStep = WatchLiveSetupStep.DIRECT_REMOTE_DESCRIPTION
+        observation?.watchStep(WatchLiveSetupStep.DIRECT_REMOTE_DESCRIPTION)
         setDescription(local = false, SessionDescription(SessionDescription.Type.ANSWER, answer))
         connectStep = WatchLiveSetupStep.DIRECT_REMOTE_DESCRIPTION_APPLIED
+        observation?.watchStep(WatchLiveSetupStep.DIRECT_REMOTE_DESCRIPTION_APPLIED)
+        observation?.milestone("answer_applied")
+        Unit
         // WebRTC starts at negotiation. No WebSocket-only session.start is sent.
     }
     private suspend fun setDescription(local: Boolean, sdp: SessionDescription) {

@@ -19,7 +19,7 @@ class WatchLiveVoiceService:Service(){
         getSystemService(NotificationManager::class.java).createNotificationChannel(NotificationChannel("live_call","Live voice call",NotificationManager.IMPORTANCE_LOW))
         val open=PendingIntent.getActivity(this,49,Intent(this,WatchActivity::class.java),PendingIntent.FLAG_IMMUTABLE)
         return NotificationCompat.Builder(this,"live_call").setSmallIcon(R.drawable.ic_stat_voice).setContentTitle("Hermes Voice · Live on").setContentText("Ready for replies · no call or microphone until one is needed")
-            .setOngoing(true).setOnlyAlertOnce(true).setContentIntent(open).setCategory(NotificationCompat.CATEGORY_SERVICE).build()
+            .setOngoing(true).setLocalOnly(true).setOnlyAlertOnce(true).setContentIntent(open).setCategory(NotificationCompat.CATEGORY_SERVICE).build()
     }
     /** What the foreground service last entered with. A resident refresh only adds to it, and keeps the words of a media that is up. */
     private var heldTypes=0
@@ -30,6 +30,7 @@ class WatchLiveVoiceService:Service(){
         val notification=(if(callUp())lastNotification else null)?:residentNotification()
         ServiceCompat.startForeground(this,49,notification,type)
         heldTypes=type;lastNotification=notification;resident=true;microphoneHeld=microphoneHeld||microphone;running=this
+        WatchApp.from(this).live.residentStarted()
         Log.i(TAG,"resident foreground microphone=$microphoneHeld")
     }.onFailure{Log.w(TAG,"resident foreground refused microphone=$microphone cause=${it.javaClass.simpleName}")}.isSuccess
     /** What the notification says and offers while [incoming]'s media is up. */

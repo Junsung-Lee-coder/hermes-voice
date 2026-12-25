@@ -172,7 +172,7 @@ class WatchReaderBudgetR11bRoboTest {
             override suspend fun setArchived(sessionId: String, archived: Boolean) = throw UnsupportedOperationException()
         }
         val conversations = mockk<HermesConversationPort>(relaxed = true)
-        return PhoneReaderService(AppSessionRepository(api, conversations, registry, routerRuntime = null))
+        return PhoneReaderService(AppSessionRepository(api, conversations, registry))
     }
 
     // ── O02: one original window ─────────────────────────────────────────────────────────────

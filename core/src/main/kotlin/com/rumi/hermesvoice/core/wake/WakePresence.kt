@@ -49,7 +49,7 @@ object ContinuousWakePolicy {
     /** The wait before the [retries]-th (0-based) consecutive blocked retry: doubles from [BLOCKED_RETRY_MS] up to [MAX_BLOCKED_RETRY_MS]. */
     fun blockedRetryDelay(retries: Int): Long = (BLOCKED_RETRY_MS shl retries.coerceIn(0, 16)).coerceAtMost(MAX_BLOCKED_RETRY_MS)
 
-    private val next = setOf("timeout", "not_matched", "unfinished_request", "request_too_long", "wake_taken", "wake_claim_failed",
+    private val next = setOf("timeout", "segmented_end", "not_matched", "unfinished_request", "request_too_long", "wake_taken", "wake_claim_failed",
         "wake_claim_timeout", "wake_mode_changed", "recognizer_error_6", "recognizer_error_7")
     private val followedElsewhere = setOf("unavailable", "busy", "opt_out", "pause", "screen_off", "resume", "rearm", "qa_handoff", "foreground_excluded", "listen_on_excluded", "standby_off", "screen_off_disallowed", "idle_budget")
 

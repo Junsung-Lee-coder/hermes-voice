@@ -164,18 +164,18 @@ class PhoneOrdinaryClearR124RoboTest : PhoneNavRoboBase() {
         settle()
     }
 
-    @Test fun C01_deleteRemovesThisPhonesPostedChatReplyAlertsAndKeepsTheLiveNotice() {
+    @Test fun C01_deleteRemovesThisPhonesPostedChatReplyAlertsAndKeepsTheRequestNotice() {
         shadowOf(app).grantPermissions(Manifest.permission.POST_NOTIFICATIONS)
         val work = titled("Alerted r124", "r124-alerted")
         fake.scripts[work] = { listOf(FakeHermesDashboard.complete("r124 alerted reply words")) }
         if (runBlocking { app.wiring().core.chat.send(work, "r124 hello for an alert") } !is ChatSendResult.Replied) throw R124Setup("no reply")
         until("the reply alert is posted") { replyAlerts().isNotEmpty() }
-        app.finalRecovery.liveNoticeSaved("r124-live-tag", "r124 live notice words")
-        until("the Live notice is posted") { liveNotices("r124-live-tag").isNotEmpty() }
+        app.finalRecovery.requestNotice("r124-live-tag", ReplyAlertNotifier.NOT_SUBMITTED)
+        until("the Live notice is posted") { liveNotices("request-r124-live-tag").isNotEmpty() }
         showing(); settle()
         deleteFromSettings()
         assertTrue("this phone's own chat reply alerts are gone with the deleted messages", await(10_000) { replyAlerts().isEmpty() })
-        assertEquals("the Live notice stays", 1, liveNotices("r124-live-tag").size)
+        assertEquals("the Live notice stays", 1, liveNotices("request-r124-live-tag").size)
     }
 
     @Test fun C02_deleteEmptiesTheWordsOfAReplyStillWaitingToBeAlertedButKeepsItsIdentity() {

@@ -30,10 +30,10 @@ enum class HeadsetFamily { WIRED, USB, BLE, BLUETOOTH }
 
 /**
  * The classification boundary. Personal listening OUTPUT: wired headphones/headsets, USB headsets, Bluetooth A2DP/SCO and BLE
- * headsets. Android reports no "this A2DP sink is a headset rather than a speaker" flag, so a Bluetooth speaker, a car kit or a
- * hearing aid is classified only by the type Android gives it: an A2DP sink counts (it cannot be told from earbuds), a BLE
- * speaker, a generic USB audio device, line out, HDMI, a dock and the built-in speaker do not. A paired-but-disconnected
- * device is not listed by Android at all, and input-only devices are not outputs.
+ * headsets are candidates. The Phone excludes known car audio, hands-free kits and Wear peers via
+ * [HeadsetDevices.headsetExclusions]. With no class or peer evidence an A2DP sink still counts. BLE speakers,
+ * generic USB audio devices, line out, HDMI, docks and built-in speakers do not count.
+ * Paired but disconnected devices and input-only devices are not outputs.
  *
  * Personal INPUT: the microphone of a wired headset, a USB headset, a Bluetooth SCO link or a BLE headset. Wired headphones
  * without a microphone, and A2DP (a one-way media profile), have none.
@@ -70,7 +70,7 @@ interface HeadsetDevices {
 
     fun inputs(): List<AudioEndpoint>
 
-    /** Endpoints published by a wearable peer and excluded only from headset selection. */
+    /** Car kits and wearable peers excluded only from headset selection. */
     fun headsetExclusions(endpoints: List<AudioEndpoint>): Set<AudioEndpoint> = emptySet()
 
     /** [onChange] runs on any endpoint added or removed until the returned handle is closed. Registered only around a playback or a capture. */

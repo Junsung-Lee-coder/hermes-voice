@@ -76,6 +76,10 @@ class FakeHermesDashboard : AutoCloseable {
     @Volatile var refreshAccepted = true
     /** Synthetic wire fault after the fixture has recorded a prompt effect. Null preserves all legacy behavior. */
     @Volatile var submitReplyFault: ((JSONObject) -> Unit)? = null
+
+    /** The dashboard's relay without a gateway: the upgrade is accepted, then closed with this code and reason before `gateway.ready`. */
+    @Volatile var socketRefusal: Pair<Int, String>? = null
+    val refusedSockets = java.util.concurrent.atomic.AtomicInteger()
     @Volatile var submitStatus: (String) -> String = { "streaming" }
     @Volatile var resumeQueued = false
 
@@ -126,6 +130,7 @@ class FakeHermesDashboard : AutoCloseable {
     private val rings = HashMap<String, ArrayList<JSONObject>>()
     private val evictedThrough = HashMap<String, Long>()
     private val gatewaySockets: MutableSet<WebSocket> = Collections.synchronizedSet(LinkedHashSet())
+    private val answeredClose: MutableSet<WebSocket> = java.util.concurrent.ConcurrentHashMap.newKeySet()
 
     /** A turn the server has started but not finished ("hold" behavior): [finishHeldTurn] runs its scripted events later. */
     class HeldTurn(val runtime: String, val events: List<Pair<String, JSONObject?>>)
@@ -133,9 +138,20 @@ class FakeHermesDashboard : AutoCloseable {
     val heldTurns: MutableMap<String, HeldTurn> = Collections.synchronizedMap(HashMap())
 
     /** The server drops every open gateway connection (the sessions and their ring stay). */
-    fun dropGateway() {
+    fun dropGateway(code: Int = 1011, reason: String = "dropped by fixture") {
         val open = synchronized(gatewaySockets) { gatewaySockets.toList().also { gatewaySockets.clear() } }
-        open.forEach { it.close(1011, "dropped by fixture") }
+        open.forEach { it.close(code, reason) }
+    }
+
+    /** [dropGateway], then waits until the app has answered every close. It marks its connection failed before it answers, so its next call opens a new socket. */
+    fun dropGatewayAndWait() {
+        val open = synchronized(gatewaySockets) { gatewaySockets.toList() }
+        dropGateway()
+        val end = System.nanoTime() + 30_000_000_000L
+        while (!answeredClose.containsAll(open)) {
+            check(System.nanoTime() < end) { "the app did not answer the close" }
+            Thread.sleep(5)
+        }
     }
 
     /** The held turn of [stored] finishes: its events are stamped and ringed, and sent to the socket the session last used (a dead one loses them). */
@@ -732,6 +748,7 @@ class FakeHermesDashboard : AutoCloseable {
         private val runtimeIds = HashMap<String, String>()
 
         override fun onOpen(webSocket: WebSocket, response: Response) {
+            socketRefusal?.let { (code, reason) -> refusedSockets.incrementAndGet(); webSocket.close(code, reason); return }
             gatewaySockets += webSocket
             webSocket.send(event("gateway.ready", "", JSONObject().put("skin", JSONObject())
                 .put("change_events", true).put("replay_epoch", replayEpoch).put("heartbeat", true)))
@@ -739,6 +756,7 @@ class FakeHermesDashboard : AutoCloseable {
 
         override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
             gatewaySockets -= webSocket
+            answeredClose += webSocket
             webSocket.close(1000, null)
         }
 

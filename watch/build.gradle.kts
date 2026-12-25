@@ -11,15 +11,17 @@ val uiFixture = providers.gradleProperty("hv.uiFixture").orNull == "true"
 android {
     namespace = "com.rumi.hermesvoice.watch"
     compileSdk = 35
+    sourceSets["main"].java.srcDir("../android-shared/src/main/kotlin")
+    sourceSets["androidTest"].java.srcDir("../android-shared/src/androidTest/kotlin")
 
     defaultConfig {
         // Must equal the Phone's applicationId (and signing key) for Wear Data Layer delivery.
         applicationId = "com.rumi.hermesvoice"
         minSdk = 30
         targetSdk = 35
-        versionCode = 95
-        versionName = "0.1.63-live-dev"
-        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+        versionCode = 97
+        versionName = "0.1.65-live-dev"
+        testInstrumentationRunner = "com.rumi.hermesvoice.lab.HvTestRunner"
     }
 
     buildTypes {

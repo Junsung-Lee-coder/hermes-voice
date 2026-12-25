@@ -1,6 +1,7 @@
 package com.rumi.hermesvoice.core
 
 import com.rumi.hermesvoice.core.headset.AudioEndpoint
+import com.rumi.hermesvoice.core.headset.BluetoothHeadset.DeviceClass
 import com.rumi.hermesvoice.core.headset.HeadsetClassifier
 import com.rumi.hermesvoice.core.headset.HeadsetFamily
 import com.rumi.hermesvoice.core.headset.HeadsetPolicy
@@ -20,11 +21,36 @@ class HeadsetPolicyTest {
         for (end in listOf(Gear.wiredHeadset, Gear.wiredHeadphones, Gear.usbOut, Gear.a2dp, Gear.scoOut, Gear.bleOut)) {
             assertTrue("${end.name}/${end.type} is a headset output", HeadsetClassifier.isPersonalOutput(end))
         }
-        // The built-in speaker, a BLE speaker and a hearing aid are not "an earphone"; a car's A2DP sink cannot be told from earbuds (documented boundary).
+        // The built-in speaker, a BLE speaker and a hearing aid are not "an earphone"; known cars are excluded separately by Bluetooth class.
         for (end in listOf(Gear.speaker, Gear.bleSpeaker, Gear.hearingAid)) assertFalse("${end.name}/${end.type}", HeadsetClassifier.isPersonalOutput(end))
         for (type in listOf(1, 5, 6, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 24, 25, 27, 28, 29, 30)) {
             assertNull("type $type", HeadsetClassifier.outputFamily(type))
         }
+    }
+
+    @Test
+    fun `car audio and handsfree exclude both profiles but keep unrelated earbuds and their mic`() {
+        val car = Gear.carA2dp.copy(id = 3)
+        val sco = Gear.scoOut.copy(id = 4, address = car.address)
+        val mic = sco.copy(id = 5)
+        for (kind in listOf(DeviceClass.CAR_AUDIO, DeviceClass.HANDSFREE)) {
+            val devices = FakeDevices(listOf(car, sco), listOf(mic))
+            val policy = HeadsetPolicy({ true }, devices.withBluetoothClasses {
+                if (it == car.address) kind else DeviceClass.OTHER
+            })
+            assertNull(policy.output())
+            assertEquals(MicChoice.Normal, policy.micChoice())
+            assertEquals(setOf(car, sco, mic), policy.headsetExclusions(devices.outputs() + devices.inputs()))
+            devices.connect(car, sco, Gear.a2dp, inputs = listOf(mic, Gear.scoIn))
+            assertEquals(MicChoice.Headset(Gear.scoIn, Gear.a2dp), policy.micChoice())
+        }
+    }
+
+    @Test
+    fun `unknown class keeps the type based policy even for a car label`() {
+        val devices = FakeDevices(listOf(Gear.carA2dp))
+        val policy = HeadsetPolicy({ true }, devices.withBluetoothClasses { DeviceClass.UNKNOWN })
+        assertEquals(Gear.carA2dp, policy.output())
     }
 
     @Test

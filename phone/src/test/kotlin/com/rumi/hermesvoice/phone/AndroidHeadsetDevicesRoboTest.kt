@@ -15,9 +15,12 @@ import com.google.android.gms.tasks.Task
 import com.google.android.gms.wearable.Node
 import com.google.android.gms.wearable.NodeClient
 import com.google.android.gms.wearable.Wearable
+import com.rumi.hermesvoice.core.InMemoryKeyValueStore
 import com.rumi.hermesvoice.core.headset.HeadsetPolicy
 import com.rumi.hermesvoice.core.headset.MicChoice
+import com.rumi.hermesvoice.core.settings.AppSettings
 import io.mockk.*
+import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.*
 import org.junit.Before
@@ -88,6 +91,96 @@ class AndroidHeadsetDevicesRoboTest {
         listener.onComplete(nodes)
     }
 
+    private fun bluetoothClass(address: String, code: Int) {
+        val remote = mockk<BluetoothDevice>()
+        val reported = mockk<BluetoothClass>()
+        every { reported.deviceClass } returns code
+        every { remote.bluetoothClass } returns reported
+        every { adapter.getRemoteDevice(address) } returns remote
+    }
+
+    @Test fun knownCarProfilesDoNotPublishPrivateAudio() = runBlocking {
+        shadowOf(RuntimeEnvironment.getApplication()).grantPermissions(Manifest.permission.BLUETOOTH_CONNECT)
+        val address = "12:34:56:78:9A:BC"
+        val a2dp = endpoint(3, AudioDeviceInfo.TYPE_BLUETOOTH_A2DP, address, "sensitive")
+        val sco = endpoint(4, AudioDeviceInfo.TYPE_BLUETOOTH_SCO, address, "sensitive")
+        val mic = endpoint(5, AudioDeviceInfo.TYPE_BLUETOOTH_SCO, address, "sensitive")
+        every { audio.getDevices(AudioManager.GET_DEVICES_OUTPUTS) } returns arrayOf(a2dp, sco)
+        every { audio.getDevices(AudioManager.GET_DEVICES_INPUTS) } returns arrayOf(mic)
+        every { audio.registerAudioDeviceCallback(any(), any()) } just Runs
+        every { audio.unregisterAudioDeviceCallback(any()) } just Runs
+        for ((code, kind) in listOf(BluetoothClass.Device.AUDIO_VIDEO_CAR_AUDIO to "car_audio",
+                BluetoothClass.Device.AUDIO_VIDEO_HANDSFREE to "handsfree")) {
+            bluetoothClass(address, code)
+            val devices = AndroidHeadsetDevices(context)
+            val settings = AppSettings(InMemoryKeyValueStore()).apply { useHeadset = true }
+            val policy = HeadsetPolicy({ settings.useHeadset }, devices)
+            val published = mutableListOf<Boolean>()
+            val states = mutableListOf<Boolean>()
+            val hub = PrivateAudioHub(settings, policy, this, { published += it.privateAudio }, { states += it })
+            val rows = capturePhoneTrace {
+                hub.use {
+                    hub.refresh()
+                    finishNodes()
+                    assertNull(policy.output())
+                    assertEquals(MicChoice.Normal, policy.micChoice())
+                    assertEquals(2, devices.outputs().size)
+                }
+            }
+            kotlinx.coroutines.yield()
+            assertEquals(listOf(false), states)
+            assertFalse(settings.watchSettings().privateAudio)
+            assertTrue(published.isEmpty())
+            val decision = rows.single { it.getString("ev") == "headset_classified" }
+            assertEquals(kind, decision.getString("class"))
+            assertEquals(3, decision.getInt("count"))
+            assertFalse(decision.getBoolean("headset"))
+            assertFalse(rows.toString().contains(address) || rows.toString().contains("sensitive"))
+        }
+    }
+
+    @Test fun wearableHeadsetsAndHeadphonesRemainEligibleAlongsideACar() {
+        shadowOf(RuntimeEnvironment.getApplication()).grantPermissions(Manifest.permission.BLUETOOTH_CONNECT)
+        val car = "12:34:56:78:9A:BC"
+        val buds = "AB:CD:EF:12:34:56"
+        bluetoothClass(car, BluetoothClass.Device.AUDIO_VIDEO_CAR_AUDIO)
+        every { audio.getDevices(AudioManager.GET_DEVICES_OUTPUTS) } returns arrayOf(
+            endpoint(3, AudioDeviceInfo.TYPE_BLUETOOTH_A2DP, car, "Audio"),
+            endpoint(4, AudioDeviceInfo.TYPE_BLUETOOTH_A2DP, buds, "Audio"))
+        every { audio.getDevices(AudioManager.GET_DEVICES_INPUTS) } returns arrayOf(
+            endpoint(5, AudioDeviceInfo.TYPE_BLUETOOTH_SCO, car, "Audio"),
+            endpoint(6, AudioDeviceInfo.TYPE_BLUETOOTH_SCO, buds, "Audio"))
+        for (code in listOf(BluetoothClass.Device.AUDIO_VIDEO_WEARABLE_HEADSET, BluetoothClass.Device.AUDIO_VIDEO_HEADPHONES)) {
+            bluetoothClass(buds, code)
+            val devices = AndroidHeadsetDevices(context)
+            finishNodes()
+            val unit = checkNotNull(HeadsetPolicy({ true }, devices).unit())
+            assertEquals(4, unit.output.id)
+            assertEquals(6, unit.input?.id)
+        }
+    }
+
+    @Test fun failedLookupAndRevokedPermissionKeepTheTypeFallbackAndTraceUnknown() {
+        val app = shadowOf(RuntimeEnvironment.getApplication())
+        app.grantPermissions(Manifest.permission.BLUETOOTH_CONNECT)
+        val address = "12:34:56:78:9A:BC"
+        val output = endpoint(3, AudioDeviceInfo.TYPE_BLUETOOTH_A2DP, address, "Car")
+        every { audio.getDevices(AudioManager.GET_DEVICES_OUTPUTS) } returns arrayOf(output)
+        every { audio.getDevices(AudioManager.GET_DEVICES_INPUTS) } returns emptyArray()
+        val devices = AndroidHeadsetDevices(context)
+        finishNodes()
+        val policy = HeadsetPolicy({ true }, devices)
+        val rows = capturePhoneTrace {
+            assertEquals(3, policy.output()?.id) // setup's SecurityException
+            bluetoothClass(address, BluetoothClass.Device.AUDIO_VIDEO_HANDSFREE)
+            assertNull(policy.output())
+            app.denyPermissions(Manifest.permission.BLUETOOTH_CONNECT)
+            assertEquals(3, policy.output()?.id) // a cached class cannot survive permission loss
+        }.filter { it.getString("ev") == "headset_classified" }
+        assertEquals(listOf("unknown", "handsfree", "unknown"), rows.map { it.getString("class") })
+        assertEquals(listOf(true, false, true), rows.map { it.getBoolean("headset") })
+    }
+
     @Test fun wristWatchClassKeepsRawDevicesButExcludesThemFromHeadsetSelection() {
         shadowOf(RuntimeEnvironment.getApplication()).grantPermissions(Manifest.permission.BLUETOOTH_CONNECT)
         val watchAddress = "12:34:56:78:9A:BC"
@@ -124,8 +217,56 @@ class AndroidHeadsetDevicesRoboTest {
         verify(exactly = 0) { adapter.getRemoteDevice(any<String>()) }
     }
 
+    @Test fun unchangedCarRepublishesAfterPermissionOrClassEvidenceChanges() = runBlocking {
+        val app = shadowOf(RuntimeEnvironment.getApplication())
+        val address = "12:34:56:78:9A:BC"
+        every { audio.getDevices(AudioManager.GET_DEVICES_OUTPUTS) } returns arrayOf(
+            endpoint(3, AudioDeviceInfo.TYPE_BLUETOOTH_A2DP, address, "Audio"))
+        every { audio.getDevices(AudioManager.GET_DEVICES_INPUTS) } returns emptyArray()
+        every { audio.registerAudioDeviceCallback(any(), any()) } just Runs
+        every { audio.unregisterAudioDeviceCallback(any()) } just Runs
+        for (grant in listOf(false, true)) {
+            if (grant) app.denyPermissions(Manifest.permission.BLUETOOTH_CONNECT)
+            else app.grantPermissions(Manifest.permission.BLUETOOTH_CONNECT)
+            val settings = AppSettings(InMemoryKeyValueStore()).apply { useHeadset = true }
+            val devices = AndroidHeadsetDevices(context)
+            val policy = HeadsetPolicy({ settings.useHeadset }, devices)
+            val published = mutableListOf<Boolean>()
+            PrivateAudioHub(settings, policy, this, { published += it.privateAudio }, {}).use { hub ->
+                hub.refresh()
+                finishNodes()
+                assertTrue(settings.watchSettings().privateAudio)
+                bluetoothClass(address, BluetoothClass.Device.AUDIO_VIDEO_CAR_AUDIO)
+                if (grant) {
+                    app.grantPermissions(Manifest.permission.BLUETOOTH_CONNECT)
+                    hub.refresh() // permission callback
+                } else assertNull(policy.output()) // later successful lookup, same endpoint
+                shadowOf(android.os.Looper.getMainLooper()).idle()
+                kotlinx.coroutines.yield()
+                assertFalse(settings.watchSettings().privateAudio)
+                assertEquals(listOf(true, false), published)
+            }
+        }
+    }
+
+    @Test fun legacyBluetoothPermissionAllowsCarExclusion() {
+        val address = "12:34:56:78:9A:BC"
+        shadowOf(RuntimeEnvironment.getApplication()).grantPermissions(Manifest.permission.BLUETOOTH)
+        bluetoothClass(address, BluetoothClass.Device.AUDIO_VIDEO_HANDSFREE)
+        every { audio.getDevices(AudioManager.GET_DEVICES_OUTPUTS) } returns arrayOf(
+            endpoint(3, AudioDeviceInfo.TYPE_BLUETOOTH_A2DP, address, "Audio"))
+        every { audio.getDevices(AudioManager.GET_DEVICES_INPUTS) } returns emptyArray()
+        for (sdk in listOf(29, 30)) {
+            ReflectionHelpers.setStaticField(Build.VERSION::class.java, "SDK_INT", sdk)
+            val devices = AndroidHeadsetDevices(context)
+            finishNodes()
+            assertNull("API $sdk", HeadsetPolicy({ true }, devices).output())
+        }
+    }
+
     @Test
     fun legacyAndroidUsesAnExactWearNodeNameWithoutAccessingTheBluetoothAdapter() {
+        shadowOf(RuntimeEnvironment.getApplication()).denyPermissions(Manifest.permission.BLUETOOTH)
         shadowOf(RuntimeEnvironment.getApplication()).grantPermissions(Manifest.permission.BLUETOOTH_CONNECT)
         val watchOutput = endpoint(3, AudioDeviceInfo.TYPE_BLUETOOTH_SCO, "12:34:56:78:9A:BC", " Galaxy Watch ")
         val otherOutput = endpoint(4, AudioDeviceInfo.TYPE_BLUETOOTH_SCO, "AB:CD:EF:12:34:56", "Galaxy Watch Buds")

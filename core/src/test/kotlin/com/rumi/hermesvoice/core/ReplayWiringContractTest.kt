@@ -21,7 +21,11 @@ class ReplayWiringContractTest {
         // Live's service counts too: it publishes running only after the platform accepted it (LiveSameSessionR54RoboTest's G02 exercises that).
         assertTrue(app.contains("focusEligible(android.os.Build.VERSION.SDK_INT, activityVisible, PhoneRelayService.foregroundActive || com.rumi.hermesvoice.phone.live.PhoneLiveVoiceService.running != null, PhoneWakeService.foregroundActive)"))
         assertFalse("object existence is not foreground admission", app.contains("PhoneRelayService.running != null"))
-        assertTrue(source("$phone/PhoneAudio.kt").contains("if (focusEligible()) continuation.resumeWithException(HermesPlaybackTransientException"))
+        val audio = source("$phone/PhoneAudio.kt")
+        // The trace helper must preserve the retry distinction between these two denials.
+        assertTrue(audio.contains("""if (focusEligible()) continuation.resumeWithException(failure("phone playback refused: audio focus denied", "focus_denied", transient = true))"""))
+        assertTrue(audio.contains("""else continuation.resumeWithException(failure(HeadsetText.BACKGROUND_FOCUS, "background_focus"))"""))
+        assertTrue(audio.contains("return if (transient) HermesPlaybackTransientException(detail) else HermesPlaybackException(detail)"))
     }
 
     @Test
@@ -39,15 +43,17 @@ class ReplayWiringContractTest {
     }
 
     @Test
-    fun `the Phone shows a real Play again for every reply that did not play`() {
-        // In the reply's own conversation chat (parent HOLD I1); a reply without a stored conversation is in every chat.
-        assertTrue(source("$phone/MainActivity.kt").contains("UnplayedRepliesList(unplayed, onPlayAgain)"))
-        assertTrue(source("$phone/MainActivity.kt").contains("it.storedSessionId.isEmpty() || it.storedSessionId == conversation.storedSessionId"))
-        assertTrue(source("$phone/MainActivity.kt").contains("ConversationVoiceActions(state, selected, model::stopPending, model::playAgain, onBackgroundAnswers)"))
-        assertTrue("the stored conversation of the tapped reply is what the replay is checked against",
-            source("$phone/PhoneViewModel.kt").contains("app.replayReply(reply.identity, reply.storedSessionId.takeIf { it.isNotEmpty() }) { heard, detail ->"))
-        assertTrue(source("$phone/MainActivity.kt").contains("onClick = { onPlayAgain(reply) }"))
-        assertTrue(source("$phone/PhoneApp.kt").contains("core.orchestrator.unplayedReplies.collect"))
+    fun `Phone chat keeps pending Stop without replay actions or their warning space`() {
+        val chat = source("$phone/MainActivity.kt")
+        assertTrue(chat.contains("ConversationVoiceActions(state, selected, model::stopPending)"))
+        assertTrue(chat.contains("if (pending.isEmpty()) return"))
+        for (removed in listOf("UnplayedRepliesList", "unplayed_", "Play again", "onPlayAgain", "reply was not played"))
+            assertFalse(removed, chat.contains(removed))
+        assertFalse(source("$phone/PhoneViewModel.kt").contains("playAgain"))
+        val app = source("$phone/PhoneApp.kt")
+        assertFalse(app.contains("fun replayReply("))
+        assertFalse(app.contains("orchestrator.unplayedReplies.collect"))
+        assertTrue(app.contains("orchestrator?.revokeUnplayed()"))
     }
 
     @Test

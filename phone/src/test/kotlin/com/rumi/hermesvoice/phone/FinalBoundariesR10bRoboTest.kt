@@ -66,7 +66,7 @@ class FinalBoundariesR10bRoboTest : PhoneRoboBase() {
         }
         check(vm.state.value.signedIn && app.tokens.load()!=null) { "Synthetic native login did not succeed" }
     }
-    private fun alerts()=app.getSystemService(NotificationManager::class.java).activeNotifications.filter { it.notification.channelId in setOf("reply_arrival","reply_arrival_quiet") && !it.tag.endsWith("#notice") }
+    private fun alerts()=app.getSystemService(NotificationManager::class.java).activeNotifications.filter { it.notification.channelId in setOf("reply_arrival","reply_arrival_quiet") && it.replyIdentity?.endsWith("#notice") == false }
     @Test fun F01_signedOutActualSignInBindsVerifiedExistingAndCreatedCallbacks() {
         assertNull(app.tokens.load());assertNull(app.existingWiring())
         val id=fake.addStoredSession(AppSources.CONVERSATION,"Existing auth gap",false) { emptyList() }

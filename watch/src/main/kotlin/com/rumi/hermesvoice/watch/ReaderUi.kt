@@ -8,6 +8,7 @@ import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -28,6 +29,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -48,7 +50,11 @@ import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.rotary.onPreRotaryScrollEvent
 import androidx.compose.ui.input.rotary.onRotaryScrollEvent
+import androidx.compose.ui.layout.layout
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.CustomAccessibilityAction
@@ -77,6 +83,8 @@ import com.rumi.hermesvoice.core.watchlink.SwipeDirection
 import com.rumi.hermesvoice.core.watchlink.SwipeTracker
 import com.rumi.hermesvoice.core.watchlink.WatchPhase
 import com.rumi.hermesvoice.core.watchlink.WatchTalkState
+import kotlin.math.roundToInt
+import kotlin.math.sqrt
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.collect
@@ -374,11 +382,12 @@ private fun ChatSurfaceContent(
         }
         previousIds = ids
     }
+    var covered by remember { mutableIntStateOf(0) }
     Box(Modifier.fillMaxSize()) {
         LazyColumn(
             Modifier.fillMaxSize().rotaryScroll(listState, focusRequester, onScrollStep).testTag("chat_list"),
             state = listState,
-            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 26.dp, bottom = 36.dp),
+            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 26.dp, bottom = maxOf(36.dp, with(LocalDensity.current) { covered.toDp() })),
             verticalArrangement = Arrangement.spacedBy(5.dp),
         ) {
             item(key = "header") {
@@ -407,7 +416,7 @@ private fun ChatSurfaceContent(
                 }
             }
         }
-        Box(Modifier.align(Alignment.BottomCenter).padding(bottom = 8.dp, start = 28.dp, end = 28.dp)) { talkStatus() }
+        BottomStatus(onCovered = { covered = it }, talkStatus)
     }
 }
 
@@ -430,11 +439,12 @@ fun SessionsSurface(
     talkStatus: @Composable () -> Unit = {},
 ) {
     val listState = rememberLazyListState()
+    var covered by remember { mutableIntStateOf(0) }
     Box(Modifier.fillMaxSize()) {
         LazyColumn(
             Modifier.fillMaxSize().rotaryScroll(listState, focusRequester, onScrollStep).testTag("session_list"),
             state = listState,
-            contentPadding = PaddingValues(start = 12.dp, end = 12.dp, top = 26.dp, bottom = 40.dp),
+            contentPadding = PaddingValues(start = 12.dp, end = 12.dp, top = 26.dp, bottom = maxOf(40.dp, with(LocalDensity.current) { covered.toDp() })),
             verticalArrangement = Arrangement.spacedBy(4.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
@@ -475,7 +485,7 @@ fun SessionsSurface(
             }
             if (onDeleteStoredChats != null) item(key = "storage") { StorageEntry(onDeleteStoredChats) }
         }
-        Box(Modifier.align(Alignment.BottomCenter).padding(bottom = 8.dp, start = 28.dp, end = 28.dp)) { talkStatus() }
+        BottomStatus(onCovered = { covered = it }, talkStatus)
     }
 }
 
@@ -576,7 +586,34 @@ fun talkHint(talk: WatchTalkState, wakeListening: Boolean, failure: String? = nu
     else -> ""
 }
 
-/** The status line over the bottom of either screen, only while there is a status to show. */
+/** Between the status and the bottom of the screen. */
+private val StatusGap = 8.dp
+
+/** The place of the status over the end of a list. [onCovered] gets the height it takes there, so that the list's end can still be scrolled clear of it. */
+@Composable
+private fun BoxScope.BottomStatus(onCovered: (Int) -> Unit, status: @Composable () -> Unit) {
+    Box(Modifier.align(Alignment.BottomCenter).onSizeChanged { onCovered(it.height) }.padding(bottom = StatusGap, start = 28.dp, end = 28.dp)) { status() }
+}
+
+/** Lifts the text until its lower corners are inside the circle of a round screen, which is narrower than the text at the bottom. */
+@Composable
+private fun Modifier.clearOfRoundEdge(): Modifier {
+    val screen = LocalConfiguration.current
+    val diameter = minOf(screen.screenWidthDp, screen.screenHeightDp).dp
+    return layout { measurable, constraints ->
+        val status = measurable.measure(constraints)
+        val radius = diameter.toPx() / 2
+        val half = status.width / 2f
+        val gap = radius - sqrt((radius * radius - half * half).coerceAtLeast(0f))
+        val lift = (gap - StatusGap.toPx()).roundToInt().coerceAtLeast(0)
+        layout(status.width, status.height + lift) { status.place(0, 0) }
+    }
+}
+
+/**
+ * The status line over the bottom of either screen, only while there is a status to show. A request that ended "not sent", "not delivered"
+ * or "acceptance uncertain" is said to its last word (what to do next stands at the end); any other status keeps to two lines.
+ */
 @Composable
 fun TalkStatusLine(talk: WatchTalkState, wakeListening: Boolean, failure: String? = null, live: WatchLiveState? = null) {
     val legacy = talkHint(talk, wakeListening, failure)
@@ -589,8 +626,11 @@ fun TalkStatusLine(talk: WatchTalkState, wakeListening: Boolean, failure: String
     }
     if (line.isEmpty()) return
     val recording = talk.phase == WatchPhase.RECORDING
+    val whole = !recording && WatchTalkState.isRetainedFailure(line)
     Text(line,
-        Modifier.background(Color(0xCC000000), RoundedCornerShape(8.dp)).padding(horizontal = 6.dp, vertical = 2.dp).testTag("talk_status"),
+        // Whole notices stand over the list, not only over its end: nothing shows through or under them.
+        Modifier.background(if (whole) MaterialTheme.colors.background else Color(0xCC000000), RoundedCornerShape(8.dp))
+            .then(if (whole) Modifier.clearOfRoundEdge() else Modifier).padding(horizontal = 6.dp, vertical = 2.dp).testTag("talk_status"),
         color = if (recording) MaterialTheme.colors.error else MaterialTheme.colors.onSurfaceVariant,
-        style = MaterialTheme.typography.caption3, maxLines = 2, textAlign = TextAlign.Center)
+        style = MaterialTheme.typography.caption3, maxLines = if (whole) Int.MAX_VALUE else 2, textAlign = TextAlign.Center)
 }

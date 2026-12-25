@@ -1,5 +1,9 @@
 package com.rumi.hermesvoice.watch
 
+import com.google.android.gms.common.api.ApiException
+import com.google.android.gms.common.api.Status
+import com.rumi.hermesvoice.core.diag.FieldTrace
+import com.rumi.hermesvoice.core.diag.DiagSource
 import android.Manifest
 import android.app.NotificationManager
 import android.content.Context
@@ -132,6 +136,38 @@ class WatchPrivateAudioRoboTest {
         assertTrue(app.holds.held().isEmpty())
     }
 
+    @Test fun traceReceivesBeforePrivateRefusalAndRecordsTheActualAckSend() {
+        val rows=captureWatchTrace {
+            offer(private = true, rev = 2000)
+            app.playReceived(request("refused-2"), phone, app.playbackStopGeneration)
+            settle()
+        }
+        assertEquals(listOf("private_applied", "clip_received", "clip_refused", "ack_sent"), rows.map { it.getString("ev") })
+        assertEquals(2000L,rows.first().getLong("revision"))
+        assertEquals(3,rows[1].getInt("bytes"))
+        assertEquals("private_headset",rows[2].getString("reason"))
+        assertFalse(rows.last().getBoolean("ok"))
+        assertTrue(rows.last().getBoolean("sent"))
+        assertFalse(rows.toString().contains("refused-2"))
+        assertNull(player())
+    }
+
+    @Test fun traceDistinguishesAnUndeliveredRefusalFromAnAcceptedAck() {
+        offer(private = true)
+        val messages = Wearable.getMessageClient(app)
+        every { messages.sendMessage(phone, WatchLinkPaths.PLAYED, any()) } returns
+            Tasks.forException<Int>(ApiException(Status(17, "private-exception-text")))
+        val rows = captureWatchTrace {
+            app.playReceived(request("refused-3"), phone, app.playbackStopGeneration)
+            settle()
+        }
+        val ack = rows.single { it.getString("ev") == "ack_sent" }
+        assertFalse(ack.getBoolean("ok"))
+        assertFalse(ack.getBoolean("sent"))
+        assertEquals(17, ack.getInt("api"))
+        assertFalse(rows.toString().contains("private-exception-text"))
+    }
+
     @Test fun P02_whileActiveEveryClipIsRefusedWithoutAPlayerAndTheAckSaysNotPlayed() {
         offer(private = true)
         sent.clear()
@@ -196,5 +232,23 @@ class WatchPrivateAudioRoboTest {
         offer(private = false)
         deliverReply("turn-2#later1")
         assertEquals("reply_arrival", manager.activeNotifications.single().notification.channelId)
+    }
+}
+
+internal fun captureWatchTrace(block: () -> Unit): List<JSONObject> {
+    val folder = kotlin.io.path.createTempDirectory("watch-field").toFile()
+    val old = FieldTrace.current
+    val trace = FieldTrace(folder, DiagSource.WATCH, android.os.SystemClock::elapsedRealtime,
+        apiStatus = { (it as? ApiException)?.statusCode })
+    FieldTrace.current = trace
+    try {
+        block()
+        trace.close()
+        assertTrue(trace.awaitClosed())
+        return folder.resolve("trace-0.jsonl").readLines().map { JSONObject(it) }
+    } finally {
+        FieldTrace.current = old
+        trace.close()
+        folder.deleteRecursively()
     }
 }

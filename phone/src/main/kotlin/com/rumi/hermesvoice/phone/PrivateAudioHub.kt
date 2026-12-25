@@ -1,5 +1,6 @@
 package com.rumi.hermesvoice.phone
 
+import com.rumi.hermesvoice.core.diag.FieldTrace
 import android.util.Log
 import com.rumi.hermesvoice.core.headset.HeadsetPolicy
 import com.rumi.hermesvoice.core.headset.PrivateAudioMonitor
@@ -28,12 +29,17 @@ class PrivateAudioHub(
     private val monitor = PrivateAudioMonitor(policy) { report() }
 
     /** Applies the setting as it is now and reports the private state if it changed (call at start and after each toggle). */
-    fun refresh() = monitor.refresh()
+    fun refresh() {
+        FieldTrace.current?.event("use_headset", "value" to settings.useHeadset)
+        monitor.refresh()
+    }
 
     /** The Watch's receipt of a snapshot; true only when it confirms the current private snapshot. */
     fun onReceipt(bytes: ByteArray): Boolean {
         val receipt = PrivateAudioReceipt.parse(bytes) ?: return false
-        return ledger.received(receipt)
+        return ledger.received(receipt).also { confirmed ->
+            FieldTrace.current?.event("private_receipt", "value" to receipt.suppressed, "revision" to receipt.revision, "confirmed" to confirmed)
+        }
     }
 
     override fun close() = monitor.close()
@@ -42,6 +48,7 @@ class PrivateAudioHub(
         // Read the actual local output again: a queued older device report is not current authority.
         val active = policy.output() != null
         val generation = ++reportGeneration
+        FieldTrace.current?.event("private_output", "value" to active)
         onCore(active)
         // onCore may synchronously handle a newer device loss. Its report wins over this older callback.
         if (generation != reportGeneration) return@synchronized

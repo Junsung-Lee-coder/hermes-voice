@@ -45,7 +45,7 @@ object SettingsHelp {
         "Genuine user speech and Live output keep dialogue active. Silent Hermes work, polling and keepalives do not. Each call also has a 30-minute absolute cap, including setup.",
         "Hanging up (Talk, End Live, the notification's Stop, Watch's end) closes the microphone and media at once and doesn't cancel work already delegated. The routing agent's handoff and every later reply in the conversation that took the work can reopen Live on the device that delegated it, on a new connection, within the Follow for window. It's told as that conversation's reply. If two devices delegated to one conversation, a later reply goes to the one that delegated last. Replies in other conversations don't reopen it.",
         "After automatic idle suspension, a new final answer in the conversation the call was following can also reopen Live, as long as the call has no delegated work still out.",
-        "While Live is on, a notification-backed service keeps the app receiving replies, and a call's end leaves it running. It starts no call or microphone by itself. Reopening needs Android's admission and the audio route at that moment, so it isn't guaranteed. When it can't reopen, what wasn't spoken stays as on-screen text and a notification, and it's tried again on a new result or when you open the app; Talk on that device hears it. Watch work never opens the Phone microphone.",
+        "While Live is on, a notification-backed service keeps the app receiving replies, and a call's end leaves it running. It starts no call or microphone by itself. Reopening needs Android's admission and the audio route at that moment, so it isn't guaranteed. If Live can't reopen or the call ends without speaking a reply, the text stays in the conversation. Live won't retry that reply or send a playback warning. Watch work never opens the Phone microphone.",
         "That device's Live OFF, a headset privacy change, sign-out or an account change take the authority back, and a request not yet sent is reported as not submitted. Navigating, and the background relay's or standby's Stop, don't cancel delegated work.",
     ))
 
@@ -117,12 +117,12 @@ object SettingsHelp {
             "option. If Android allows the relay, the Phone can try to play answers on your headset while the app is closed. " +
             "The status reports whether the relay is running, not a guarantee of audible playback. Android admission, " +
             "audio focus, headset routing, volume and Do Not Disturb still apply.",
-        "An answer that could not be heard is kept as text on this phone only (up to 8, for 3 days) so Play again still works " +
-            "after a restart. That copy is stored unencrypted, stays out of backups and device transfers, and is removed when you " +
+        "This phone also keeps a temporary text copy of answers that did not play (up to 8, for 3 days). " +
+            "That copy is stored unencrypted, stays out of backups and device transfers, and is removed when you " +
             "sign out or change the dashboard or profile. A copy past 3 days is removed the next time the app runs or looks at it, " +
             "not at the exact moment: while the app is not running it stays on the phone. If the phone cannot remove the copy when you sign out " +
             "or change the connection, the app says so, keeps it hidden and unplayable while it runs, and tries again; if the app is closed " +
-            "before that works, the copy can be listed again when the app next runs, until it is removed or 3 days have passed.",
+            "before that works, the app may load the copy again on restart, until it is removed or 3 days have passed.",
     ))
 
     /** [minutes] is the configured window; the text names it exactly, so it never claims a fixed length. */
@@ -150,7 +150,7 @@ object SettingsHelp {
                 "audio, an error, a disconnect or Stop. On the Watch, playback that doesn't advance for about 30 seconds is given up on.",
             "Turning this off, the background relay's Stop, or background listening's Stop ends it and every waiting reply. Work delegated from a Live call isn't cancelled by any of them.",
             "The same duration is how long work delegated from a Live call can reopen Live after the call ends. After $window its " +
-                "results stay in the conversation and in notifications. Reopening also needs Android's admission and the audio route at that moment, which isn't guaranteed. By default it plays with no Live microphone.",
+                "results stay in the conversation. Reopening also needs Android's admission and the audio route at that moment, which isn't guaranteed. By default it plays with no Live microphone.",
         ))
     }
 

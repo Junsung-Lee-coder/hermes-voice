@@ -164,7 +164,7 @@ class WatchReaderAcceptedWindowR28RoboTest {
     private fun ids() = list().rows.map { it.id }
     private fun history(id: String = work) = app.reader.value.historyFor(id) ?: throw Setup("no history entry for $id")
 
-    private fun alerts() = manager.activeNotifications.filter { it.notification.channelId == "reply_arrival" || it.notification.channelId == "reply_arrival_quiet" }.map { it.tag }.toSet()
+    private fun alerts() = manager.activeNotifications.filter { it.notification.channelId == "reply_arrival" || it.notification.channelId == "reply_arrival_quiet" }.map { it.replyIdentity }.toSet()
 
     @Test fun A01_noCacheSelectorStartup_aListThePhoneAcceptedAndAnswered31_864sLaterIsShownNotTimedOut() {
         mark(); app.refreshSessionTitlesOnResume(); idle()

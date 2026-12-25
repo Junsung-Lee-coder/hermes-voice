@@ -14,8 +14,8 @@ class InteractiveRouterTest {
     private fun CoreHarness.legacy(source: String = "tool"): String {
         val id = fake.addStoredSession(source, "original", true) { emptyList() }
         val old = OwnedSession(id, OwnedRole.ROUTER, "original", "", "", false, 1,
-            contract = RoutingContract.VERSION, locallyCreated = source == "tool", modelSpec = RouterRuntime.LUNA_LOW.key)
-        store.commitString(OwnedSessionRegistry.KEY, JSONArray().put(old.toJson().apply { remove("router_kind") }).toString())
+            contract = RoutingContract.VERSION, locallyCreated = source == "tool")
+        store.commitString(OwnedSessionRegistry.KEY, JSONArray().put(old.toJson().apply { remove("router_kind"); put("model_spec", "gpt-5.6-luna|openai-codex|low") }).toString())
         return id
     }
 
@@ -41,6 +41,7 @@ class InteractiveRouterTest {
             assertEquals("gui", request.getString("source"))
             assertTrue(request.getBoolean("hidden"))
             assertEquals(0, request.getJSONArray("toolsets").length())
+            assertTrue("the replacement gets Hermes's defaults: $request", request.keySet().none { it in RUNTIME_KEYS })
             assertEquals("desktop", h.fake.rows.getValue(id).createdSource)
             assertEquals(id, repo.activeRoutingSessionId())
             assertNull(state.cursor("scope", id))

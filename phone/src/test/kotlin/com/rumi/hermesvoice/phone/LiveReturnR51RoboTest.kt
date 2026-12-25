@@ -144,7 +144,6 @@ class LiveReturnR51RoboTest : PhoneRoboBase() {
     }
     private fun woken(count: Int = 2) = assertTrue("Live was reopened: ${media.size} connections", await(12_000) { media.size == count && app.live.state.value.ready })
     private fun said(m: Media, words: String) = await(12_000) { m.told(words) > 0 }
-    private fun alerts() = shadowOf(app.getSystemService(NotificationManager::class.java)).activeNotifications.map { it.notification.extras.getCharSequence(Notification.EXTRA_TEXT).toString() }
     private fun polled() { await(5_000) { false } }
     private fun lateMic(on: Boolean) {
         val model = PhoneViewModel(app)
@@ -312,10 +311,8 @@ class LiveReturnR51RoboTest : PhoneRoboBase() {
         assertTrue(await { !app.live.active })
         val ended = app.live.state.value
         assertEquals("fence", ended.endReason)
-        assertEquals(
-            "Late answer saved. Live could not start; allow the output device's access and use Talk to continue.",
-            ended.status
-        )
+        assertTrue(ended.status.isBlank())
+        assertFalse(ended.endFailed)
         assertEquals(0, routeOpens)
         assertEquals(1, media.size)
     }
@@ -395,16 +392,24 @@ class LiveReturnR51RoboTest : PhoneRoboBase() {
             assertEquals(1, fake.rawPrompts.size)
         } finally { release.countDown(); fake.submitReplyFault = null; alpha.length }
     }
-    @Test fun S14_aRefusedAdmissionKeepsTheReplyAsTextAndAlertWithoutClaimingPlayback() {
+    @Test fun S14_aRefusedAdmissionKeepsTextWithoutAlertOrReplayOnTalk() {
         val (alpha, _) = delegated(); hangUp(); polled()
-        app.live.admission = { throw SecurityException("synthetic foreground refusal") }
+        var attempts = 0
+        app.live.admission = { attempts++; throw SecurityException("synthetic foreground refusal") }
         reply(alpha, "허용-못-받은-답")
-        assertTrue("truthful: ${app.live.state.value.status}", await(12_000) { app.live.state.value.status.contains("saved") })
-        assertTrue("alerted: ${alerts()}", await { alerts().any { it.contains("alpha") } })
+        assertTrue(await(12_000) { attempts == 1 && !app.live.active })
+        assertTrue(app.live.state.value.status.isBlank())
+        assertFalse(app.live.state.value.endFailed)
+        assertTrue(app.getSystemService(NotificationManager::class.java).activeNotifications.none { it.id == ReplyAlertNotifier.LIVE_NOTICE_ID })
+        assertTrue(kotlinx.coroutines.runBlocking { app.wiring().core.sessions.history(alpha, 30) }.messages.any { it.text == "허용-못-받은-답" })
+        app.live.onForeground(); polled()
+        assertEquals(1, attempts)
         assertEquals(1, media.size); assertFalse(app.phoneMic.occupied)
         app.live.admission = { app.live.admitted(it) }
         val talk = ready()
-        assertTrue("the user's Talk hears it", said(talk, "허용-못-받은-답"))
+        polled()
+        assertEquals(0, talk.told("허용-못-받은-답"))
+        assertEquals(2, media.size)
     }
 
     // The microphone is the user's choice.

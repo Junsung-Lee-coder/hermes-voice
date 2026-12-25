@@ -9,33 +9,37 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
-import android.service.notification.StatusBarNotification
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import com.rumi.hermesvoice.core.notify.ReplyAlert
 import com.rumi.hermesvoice.core.notify.ReplyAlertContent
 import com.rumi.hermesvoice.core.notify.ReplyAlertPort
-import com.rumi.hermesvoice.core.voice.DestinationAllowlist
 import com.rumi.hermesvoice.core.notify.ReplyPreview
+import com.rumi.hermesvoice.notify.AndroidReplyNotifications
 
 /**
  * The Phone's arrival alert for an unspoken final answer: its own channel (default importance, so the system's vibration or
  * sound applies; permission, channel and Do Not Disturb are the system's), a bounded plain-text preview of the delivered answer
  * (expandable with BigTextStyle) shown only where the system shows private content, a content-free public version for the
- * redacted lock screen, and a tap that opens exactly the conversation it names. Not local-only: the paired-system bridge may mirror it, and the app sends
- * no separate Watch alert for a Phone-target reply.
+ * redacted lock screen, and a tap that opens exactly the conversation it names. Not local-only for a Phone-target reply: the paired-system bridge may
+ * mirror it, and the app sends no separate Watch alert for that. A reply whose own Watch shows its alert itself is local-only here.
  */
 class ReplyAlertNotifier(private val context: Context) : ReplyAlertPort {
+    private val replies = AndroidReplyNotifications(context, ::openIntent)
+
     override fun show(alert: ReplyAlert): Boolean = show(alert, null, false)
 
     override fun show(alert: ReplyAlert, preview: ReplyPreview?): Boolean = show(alert, preview, false)
 
     /** [quiet]: the headset is the private output, so the alert makes no sound of its own (low-importance channel, silent): visual only. */
-    override fun show(alert: ReplyAlert, preview: ReplyPreview?, quiet: Boolean): Boolean {
+    override fun show(alert: ReplyAlert, preview: ReplyPreview?, quiet: Boolean): Boolean = show(alert, preview, quiet, false)
+
+    /** [localOnly]: the Watch this answer belongs to shows its own alert for it, so the paired system must not mirror this one as a second. */
+    override fun show(alert: ReplyAlert, preview: ReplyPreview?, quiet: Boolean, localOnly: Boolean): Boolean {
         val manager = context.getSystemService(NotificationManager::class.java) ?: return false
         return try {
             if (!allowed(manager, quiet)) return false
-            manager.notify(alert.identity, NOTIFICATION_ID, build(alert, preview, quiet))
+            replies.post(manager, alert, build(alert, preview, quiet, localOnly))
             true
         } catch (error: RuntimeException) {
             Log.w(TAG, "reply alert not shown: ${error.javaClass.simpleName}")
@@ -43,9 +47,9 @@ class ReplyAlertNotifier(private val context: Context) : ReplyAlertPort {
         }
     }
 
-    /** What Live could not say about work it delegated. It belongs to no reply, so it opens the app; a newer one about the same work ([tag]) replaces it. */
-    fun showLiveNotice(tag: String, text: String, quiet: Boolean): Boolean =
-        showNotice(tag, text, quiet, proactive = false)
+    /** Only request submission notices use 49 now. Keep these separate from old playback failures. */
+    internal fun showRequestNotice(tag: String, text: String, quiet: Boolean): Boolean =
+        showNotice("request-$tag", text, quiet, proactive = false)
 
     internal fun canShowProactive(quiet: Boolean): Boolean =
         runCatching {
@@ -63,7 +67,7 @@ class ReplyAlertNotifier(private val context: Context) : ReplyAlertPort {
             val id = if (proactive) PROACTIVE_NOTICE_ID else LIVE_NOTICE_ID
             val open = PendingIntent.getActivity(context, id, Intent(context, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP), PendingIntent.FLAG_IMMUTABLE)
             val publicVersion = NotificationCompat.Builder(context, channelId).setSmallIcon(R.drawable.ic_stat_voice).setContentTitle(ReplyAlertContent.PUBLIC_TITLE).setContentText(ReplyAlertContent.PUBLIC_BODY).build()
-            val builder = NotificationCompat.Builder(context, channelId).setSmallIcon(R.drawable.ic_stat_voice).setContentTitle(if (proactive) "Hermes message" else "Live could not say this").setContentText(text)
+            val builder = NotificationCompat.Builder(context, channelId).setSmallIcon(R.drawable.ic_stat_voice).setContentTitle(if (proactive) "Hermes message" else "Live request").setContentText(text)
                 .setStyle(NotificationCompat.BigTextStyle().bigText(text)).setCategory(NotificationCompat.CATEGORY_MESSAGE)
                 .setPriority(if (quiet) NotificationCompat.PRIORITY_LOW else NotificationCompat.PRIORITY_DEFAULT)
                 .setVisibility(NotificationCompat.VISIBILITY_PRIVATE).setPublicVersion(publicVersion).setContentIntent(open)
@@ -94,67 +98,36 @@ class ReplyAlertNotifier(private val context: Context) : ReplyAlertPort {
         }
     }
 
-    /** [tag] null: every one of them, because the account they belonged to is gone. */
-    fun cancelLiveNotice(tag: String?) {
+    internal fun cancelLegacyUnspoken() = cancelLiveNotices(legacyOnly = true)
+
+    internal fun cancelLiveNotices(legacyOnly: Boolean = false) {
         try {
             val manager = context.getSystemService(NotificationManager::class.java) ?: return
-            if (tag != null) manager.cancel(tag, LIVE_NOTICE_ID)
-            else for (posted in manager.activeNotifications) if (posted.id == LIVE_NOTICE_ID && posted.packageName == context.packageName) manager.cancel(posted.tag, posted.id)
+            for (posted in manager.activeNotifications) {
+                if (posted.id != LIVE_NOTICE_ID || posted.packageName != context.packageName) continue
+                val tag = posted.tag ?: continue
+                val notice = posted.notification
+                if (notice.channelId != ReplyAlertContent.CHANNEL_ID && notice.channelId != ReplyAlertContent.QUIET_CHANNEL_ID) continue
+                // Old follow notices used live-<lease>, including per-item suffixes.
+                // ID 49 alone does not identify a playback failure.
+                if (tag.endsWith("#proactive")) continue
+                if (tag.startsWith("request-")) {
+                    if (legacyOnly) continue
+                } else {
+                    if (!tag.startsWith("live-")) continue
+                    val text = notice.extras?.getCharSequence(Notification.EXTRA_TEXT)?.toString()
+                    if (legacyOnly && (text == NOT_SUBMITTED || text == ROUTING_UNKNOWN)) continue
+                }
+                manager.cancel(tag, posted.id)
+            }
         } catch (error: RuntimeException) { Log.w(TAG, "live notice not cancelled: ${error.javaClass.simpleName}") }
     }
 
-    /**
-     * Removes every alert of this app for [storedSessionId] that is still in the notification shade (either reply channel), found
-     * from the platform's active notifications alone so it survives a process restart (alerts of the previous build, which carry no
-     * session extra, are matched by their content intent: see [belongsTo]). Other conversations, other ids and other
-     * channels (the foreground service, recording, wake) are never touched.
-     */
-    override fun dismissConversation(storedSessionId: String): Int {
-        val manager = context.getSystemService(NotificationManager::class.java) ?: return 0
-        return try {
-            var removed = 0
-            for (posted in manager.activeNotifications) {
-                if (posted.id != NOTIFICATION_ID || posted.packageName != context.packageName) continue
-                val channel = posted.notification.channelId
-                if (channel != ReplyAlertContent.CHANNEL_ID && channel != ReplyAlertContent.QUIET_CHANNEL_ID) continue
-                if (!belongsTo(posted, storedSessionId)) continue
-                manager.cancel(posted.tag, posted.id)
-                removed += 1
-            }
-            removed
-        } catch (error: RuntimeException) {
-            Log.w(TAG, "reply alerts not dismissed: ${error.javaClass.simpleName}")
-            0
-        }
-    }
+    override fun dismissConversation(storedSessionId: String): Int = replies.dismissConversation(storedSessionId)
 
-    /**
-     * An alert carrying the session extra belongs to exactly that conversation: a different, non-string or otherwise malformed value is
-     * never second-guessed. Only an alert WITHOUT the extra (posted by the previously installed build, which kept the conversation in its
-     * content intent alone) falls back to [legacyContentIntentIs].
-     */
-    private fun belongsTo(posted: StatusBarNotification, storedSessionId: String): Boolean {
-        val extras = posted.notification.extras
-        if (extras != null && extras.containsKey(ReplyAlertContent.EXTRA_SESSION_ID)) {
-            return extras.getString(ReplyAlertContent.EXTRA_SESSION_ID) == storedSessionId
-        }
-        return legacyContentIntentIs(posted, storedSessionId)
-    }
+    override fun cancel(alert: ReplyAlert): Int = replies.cancel(alert)
 
-    /**
-     * Read-only exact identity probe for a legacy alert: the previous build's content PendingIntent was immutable, explicit, and keyed by
-     * request code = identity.hashCode() and the data URI naming conversation + identity. FLAG_NO_CREATE without FLAG_UPDATE_CURRENT returns
-     * the already registered token or null; it never creates, updates or sends anything. The alert matches only when that token is the
-     * alert's own content intent, so another conversation's alert (different data URI) or a hash collision never matches.
-     */
-    private fun legacyContentIntentIs(posted: StatusBarNotification, storedSessionId: String): Boolean {
-        val identity = posted.tag ?: return false
-        val shown = posted.notification.contentIntent ?: return false
-        if (!ReplyAlert.isValidIdentity(identity) || !DestinationAllowlist.isValidSessionId(storedSessionId)) return false
-        val existing = PendingIntent.getActivity(context, identity.hashCode(), openIntent(context, ReplyAlert(identity, storedSessionId)),
-            PendingIntent.FLAG_NO_CREATE or PendingIntent.FLAG_IMMUTABLE) ?: return false
-        return existing == shown
-    }
+    override fun isShowing(alert: ReplyAlert): Boolean = replies.isShowing(alert)
 
     private fun allowed(manager: NotificationManager, quiet: Boolean): Boolean {
         if (android.os.Build.VERSION.SDK_INT >= 33 &&
@@ -164,7 +137,7 @@ class ReplyAlertNotifier(private val context: Context) : ReplyAlertPort {
         return channel == null || channel.importance != NotificationManager.IMPORTANCE_NONE
     }
 
-    internal fun build(alert: ReplyAlert, preview: ReplyPreview?, quiet: Boolean = false): Notification {
+    internal fun build(alert: ReplyAlert, preview: ReplyPreview?, quiet: Boolean = false, localOnly: Boolean = false): Notification {
         val channelId = if (quiet) ReplyAlertContent.QUIET_CHANNEL_ID else ReplyAlertContent.CHANNEL_ID
         val open = PendingIntent.getActivity(context, alert.identity.hashCode(), openIntent(context, alert),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
@@ -183,16 +156,22 @@ class ReplyAlertNotifier(private val context: Context) : ReplyAlertPort {
             .setPublicVersion(publicVersion)
             .setAutoCancel(false)
             .setContentIntent(open)
-            .addExtras(android.os.Bundle().apply { putString(ReplyAlertContent.EXTRA_SESSION_ID, alert.storedSessionId) })
+            .addExtras(android.os.Bundle().apply {
+                putString(ReplyAlertContent.EXTRA_SESSION_ID, alert.storedSessionId)
+                putString(ReplyAlertContent.EXTRA_IDENTITY, alert.identity)
+            })
         if (quiet) builder.setSilent(true).setGroupAlertBehavior(NotificationCompat.GROUP_ALERT_SUMMARY)
+        if (localOnly) builder.setLocalOnly(true)
         if (preview != null) builder.setStyle(NotificationCompat.BigTextStyle().bigText(preview.expanded))
         return builder.build()
     }
 
     companion object {
         private const val TAG = "HermesVoiceReply"
-        const val NOTIFICATION_ID = 7
-        private const val LIVE_NOTICE_ID = 49
+        const val NOTIFICATION_ID = AndroidReplyNotifications.ID
+        internal const val NOT_SUBMITTED = "A request still being organized was not submitted"
+        internal const val ROUTING_UNKNOWN = "An earlier request is not known to have been submitted"
+        internal const val LIVE_NOTICE_ID = 49
         internal const val PROACTIVE_NOTICE_ID = 50
 
         fun createChannel(context: Context) {

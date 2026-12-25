@@ -3,6 +3,10 @@ package com.rumi.hermesvoice.core
 import com.rumi.hermesvoice.core.audio.AudioInputVerdict
 
 import com.rumi.hermesvoice.core.auth.*
+import com.rumi.hermesvoice.core.headset.BluetoothHeadset.DeviceClass
+import com.rumi.hermesvoice.core.headset.HeadsetPolicy
+import com.rumi.hermesvoice.core.headset.HeadsetText
+import com.rumi.hermesvoice.core.headset.PrivateAudioMonitor
 import com.rumi.hermesvoice.core.net.*
 import com.rumi.hermesvoice.core.sessions.*
 import com.rumi.hermesvoice.core.settings.*
@@ -203,6 +207,144 @@ class VoiceTurnOrchestratorTest {
         outcome as VoiceTurnOutcome.Completed
         assertEquals("move my meeting", outcome.route.originalTranscript)
         assertEquals(listOf(SpokenRole.FINAL), outcome.spoken)
+    }
+
+    @Test
+    fun `a missing router ack still blocks speech and delivery`() = runBlocking {
+        routingReply = """{"action":"route","destination":"work","request":"Move my meeting."}"""
+        val outcome = orchestrator().run(request("missing-ack", VoiceOrigin.PHONE))
+        assertEquals("routing_ack_missing", (outcome as VoiceTurnOutcome.RoutingRejected).reason)
+        assertEquals(listOf("transcribe", "route"), timeline.toList())
+    }
+
+    @Test
+    fun `custom Korean ack finishes on the Watch before submission and configured responses`() = runBlocking {
+        val ack = "팀 일정 대화로 보냅니다. 검토만 요청할게요."
+        routingReply = """{"action":"route","destination":"work","request":"Move my meeting.","ack":"$ack"}"""
+        playback = ResponsePlaybackSettings(playFirstResponse = true, playMiddleResponses = true)
+        val finish = CompletableDeferred<Unit>()
+        val sink = sinkFor(VoiceOrigin.WATCH, finish, SpokenRole.ACK)
+        val turn = async { orchestrator().run(request("ko-route", VoiceOrigin.WATCH, sink, "회의 시간 바꿔 줘")) }
+        waitFor("ack started") { timeline.any { it.startsWith("play:watch:ACK:") } }
+        val beforeFinish = timeline.toList()
+        finish.complete(Unit)
+        val outcome = turn.await() as VoiceTurnOutcome.Completed
+        assertEquals(listOf("transcribe", "route", "speak:$ack", "play:watch:ACK:$ack"), beforeFinish)
+        assertEquals(beforeFinish + listOf("submit:work_session:Move my meeting.", "speak:first", "play:watch:FIRST:first",
+            "speak:middle", "play:watch:MIDDLE:middle", "speak:final", "play:watch:FINAL:final"), timeline.toList())
+        assertEquals(AssembledRoute("ko-route", VoiceOrigin.WATCH, "회의 시간 바꿔 줘", DestinationEntry("work", "work_session"),
+            ack, request = "Move my meeting."), outcome.route)
+        assertEquals(PlaybackCue("ko-route", VoiceOrigin.WATCH, SpokenRole.ACK, 0, ack), played.first())
+    }
+
+    @Test
+    fun `only exact repeated standard confirmations for the chosen alias collapse`() = runBlocking {
+        for (standard in listOf("Sending to work.", "work 대화로 보냅니다.")) {
+            for (ack in listOf(standard, "$standard $standard")) {
+                timeline.clear()
+                routingReply = """{"destination":"work","ack":"$ack"}"""
+                val outcome = orchestrator().run(request("standard", VoiceOrigin.PHONE)) as VoiceTurnOutcome.Completed
+                assertEquals(standard, outcome.route.ackText)
+                assertEquals(listOf("speak:$standard", "play:phone:ACK:$standard"), timeline.subList(2, 4))
+            }
+        }
+    }
+
+    @Test
+    fun `router language, repeated custom content and near matches survive validation`() = runBlocking {
+        for (ack in listOf("On it.", "Sending to work. For review only.", "Sending to work. Sending to work. Draft only.",
+            "Sending to home. Sending to home.", "Sending to work. Sending to Work.", "확인만 합니다. 확인만 합니다.",
+            "I'll send your request to move your meeting to the work conversation.")) {
+            timeline.clear()
+            routingReply = """{"destination":"work","ack":"$ack"}"""
+            val outcome = orchestrator().run(request("custom", VoiceOrigin.WATCH, say = "회의 시간 바꿔 줘")) as VoiceTurnOutcome.Completed
+            assertEquals(ack, outcome.route.ackText)
+            assertEquals(listOf("speak:$ack", "play:watch:ACK:$ack"), timeline.subList(2, 4))
+        }
+    }
+
+    private suspend fun checkCreatedAck(words: String, title: String, expected: String) {
+        routingReply = """{"action":"create","title":"Suggested","alias":"plants","request":"Plant tomatoes."}"""
+        val creator = object : RecipientCreator {
+            override fun previous(turnId: String) = null
+            override suspend fun create(turnId: String, intent: CreateIntent, request: String): CreatedRecipient {
+                timeline += "create"
+                return CreatedRecipient(DestinationEntry("garden", "new_session"), title)
+            }
+            override suspend fun requireDeliverable(storedSessionId: String) { timeline += "verify:$storedSessionId" }
+            override suspend fun markSubmitted(turnId: String) = true
+        }
+        val core = VoiceTurnOrchestrator(speech, conversations, inputGate = passThrough, recipientCreator = creator,
+            config = { VoiceTurnConfig("router_session", allowlist, playback) })
+        val outcome = core.run(request("create", VoiceOrigin.WATCH, say = words)) as VoiceTurnOutcome.Completed
+        assertEquals(listOf("transcribe", "route", "create", "speak:$expected", "play:watch:ACK:$expected",
+            "verify:new_session", "submit:new_session:Plant tomatoes.", "speak:final", "play:watch:FINAL:final"), timeline.toList())
+        assertTrue(outcome.route.created)
+        assertEquals(expected, outcome.route.ackText)
+    }
+
+    @Test
+    fun `English create names the verified title and assigned alias`() = runBlocking {
+        checkCreatedAck("plant tomatoes", "Garden plans", "Sending to new chat Garden plans, alias garden.")
+    }
+
+    @Test
+    fun `Korean create names the verified title and assigned alias`() = runBlocking {
+        checkCreatedAck("토마토 심기", "텃밭 계획", "새 대화 텃밭 계획, 별칭 garden에 보냅니다.")
+    }
+
+    @Test
+    fun `create speaks a matching title or fallback alias only once after cleaning`() {
+        for (title in listOf("garden", "  \"garden\"  ", "  ", "'\u202e \"")) {
+            assertEquals("Sending to new chat garden.", CreateAck.compose(title, "garden", "plant tomatoes"))
+            assertEquals("새 대화 garden에 보냅니다.", CreateAck.compose(title, "garden", "토마토 심기"))
+        }
+        assertEquals("Sending to new chat Trip.", CreateAck.compose("Trip", "trip", "pack bags"))
+    }
+
+    @Test
+    fun `car Bluetooth with Use headset on leaves the Watch ack and final public`() = runBlocking {
+        for (kind in listOf(DeviceClass.CAR_AUDIO, DeviceClass.HANDSFREE)) {
+            played.clear()
+            val settings = AppSettings(InMemoryKeyValueStore()).apply { useHeadset = true }
+            val devices = FakeDevices()
+            val policy = HeadsetPolicy({ settings.useHeadset }, devices.withBluetoothClasses { kind })
+            val core = VoiceTurnOrchestrator(speech, conversations, inputGate = passThrough,
+                config = { VoiceTurnConfig("router_session", allowlist, playback) }, listener = playedListener,
+                headset = policy, privateSink = PlaybackSink { _, _ -> error("unexpected Phone playback") })
+            val states = mutableListOf<Boolean>()
+            PrivateAudioMonitor(policy) { active ->
+                states += active
+                core.onPrivateOutputChanged(active)
+            }.use { monitor ->
+                monitor.refresh()
+                devices.connect(Gear.carA2dp, Gear.scoOut.copy(address = Gear.carA2dp.address),
+                    inputs = listOf(Gear.scoIn.copy(address = Gear.carA2dp.address)))
+                assertTrue(core.run(request("car-$kind", VoiceOrigin.WATCH)) is VoiceTurnOutcome.Completed)
+                assertEquals(listOf(SpokenRole.ACK, SpokenRole.FINAL), played.map { it.role })
+                assertTrue(played.all { it.device == VoiceOrigin.WATCH && it.headset == null })
+                assertEquals(listOf(false), states)
+            }
+        }
+    }
+
+    @Test
+    fun `a bound transient failure skips the ack and retries the final twice without Watch fallback`() = runBlocking {
+        val attempts = mutableListOf<SpokenRole>()
+        val policy = HeadsetPolicy({ true }, FakeDevices(listOf(Gear.a2dp)))
+        val core = VoiceTurnOrchestrator(speech, conversations, inputGate = passThrough,
+            config = { VoiceTurnConfig("router_session", allowlist, playback) }, headset = policy,
+            audioPolicy = AudioRecoveryPolicy(backoffMs = listOf(0L, 0L)),
+            privateSink = PlaybackSink { _, cue ->
+                assertEquals(Gear.a2dp, cue.headset)
+                attempts += cue.role
+                throw HermesPlaybackTransientException(HeadsetText.PLAYBACK_UNROUTED)
+            })
+        val outcome = core.run(request("private-retry", VoiceOrigin.WATCH))
+        assertTrue(outcome is VoiceTurnOutcome.DeliveredResponseFailed)
+        assertEquals(listOf(SpokenRole.ACK, SpokenRole.FINAL, SpokenRole.FINAL, SpokenRole.FINAL), attempts)
+        assertEquals(1, timeline.count { it == "speak:final" })
+        assertTrue(timeline.none { it.startsWith("play:watch:") })
     }
 
     @Test

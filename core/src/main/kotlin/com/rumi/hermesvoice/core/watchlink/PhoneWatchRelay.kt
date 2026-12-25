@@ -1,5 +1,6 @@
 package com.rumi.hermesvoice.core.watchlink
 
+import com.rumi.hermesvoice.core.diag.FieldTrace
 import com.rumi.hermesvoice.core.diag.DiagCause
 import com.rumi.hermesvoice.core.diag.DiagClassify
 import com.rumi.hermesvoice.core.diag.DiagCode
@@ -25,6 +26,7 @@ import com.rumi.hermesvoice.core.voice.VoiceTurnStage
 import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
@@ -95,6 +97,7 @@ class WatchAckRegistry {
         val key = key(ack.turnId, ack.sequence)
         val waiter = waiting[key]?.takeIf { it.nodeId == sourceNodeId } ?: return false
         if (!waiting.remove(key, waiter)) return false
+        waiter.wait.observed?.invoke(ack)
         // The Watch played it to the end: recorded here, on the delivering thread, before the waiter resumes.
         synchronized(this) { retired.remove(key) }
         if (!ack.ok && ack.noEffect) runCatching { waiter.noEffect?.invoke() }
@@ -131,7 +134,9 @@ class WatchAckRegistry {
 }
 
 /** The wait for one clip: its final [ack], and a signal for each accepted step of the player's position. */
-class WatchPlaybackWait internal constructor(val ack: CompletableDeferred<PlayedAck>, internal val progress: Channel<Unit>)
+class WatchPlaybackWait internal constructor(val ack: CompletableDeferred<PlayedAck>, internal val progress: Channel<Unit>) {
+    @Volatile internal var observed: ((PlayedAck) -> Unit)? = null
+}
 
 /**
  * Plays an utterance on one Watch node and returns only after that Watch confirms playback
@@ -174,7 +179,25 @@ class WatchPlaybackSink(
     override suspend fun playConfirmed(audio: SpokenAudio, cue: PlaybackCue, finished: () -> Unit) {
         // The chunks of one long reply get distinct wire sequence numbers, so each chunk has its own exact ACK.
         val wireSequence = if (cue.part > 0) cue.sequence + cue.part * CHUNK_SEQUENCE_STRIDE else cue.sequence
+        val field = FieldTrace.current
+        val offered = field?.tick() ?: 0L
+        fun ms() = ((field?.tick() ?: 0L) - offered).coerceAtLeast(0)
+        field?.clip("clip_offer", cue.turnId, wireSequence, "bytes" to audio.bytes.size, "role" to cue.role.name.lowercase(),
+            "later" to cue.later, "proactive" to (cue.proactiveBodyScope != null))
+        // Independent of the sending dispatcher, which may be stuck in a blocking platform write.
+        val watchdog = field?.let {
+            CoroutineScope(kotlinx.coroutines.Dispatchers.Default).launch {
+                for (threshold in listOf(15_000, 60_000)) {
+                    kotlinx.coroutines.delay((threshold - ms()).coerceAtLeast(0))
+                    it.clip("send_pending", cue.turnId, wireSequence, "ms" to ms(), "threshold" to threshold)
+                }
+            }
+        }
         val waiter = acks.expectPlayback(cue.turnId, wireSequence, transport.nodeId, played = finished, noEffect = cue.noEffect)
+        // The ACK may arrive while the sender is still closing its stream. Timestamp the accepted message itself.
+        if (field != null) waiter.observed = { ack ->
+            field.clip("ack", ack.turnId, ack.sequence, "ok" to ack.ok, "reason" to FieldTrace.reason(ack.ok, ack.error), "ms" to ms())
+        }
         try {
             try {
                 // An own reply that may arrive while another request is recorded is refused by a recording Watch like a later one.
@@ -190,16 +213,21 @@ class WatchPlaybackSink(
                     } != true) throw HermesPlaybackException("watch channel offer timed out")
                 } else if (authorize == null) transport.sendChannel(path, frame)
                 else transport.sendChannelAuthorized(path, frame, authorize)
+                watchdog?.cancel()
                 onSent?.invoke()
             } catch (cancelled: CancellationException) {
+                watchdog?.cancel()
                 throw cancelled
             } catch (error: Exception) {
+                watchdog?.cancel()
+                field?.clip("send_failed", cue.turnId, wireSequence, "ms" to ms(), error = error)
                 if (cue.proactiveBodyScope != null) stopScoped(cue, waiter)
                 // Data Layer failures (e.g. ApiException) must surface as a playback failure, not escape the turn.
                 diag?.recordFailure(DiagCode.PLAYBACK_FAILED, error, DiagOrigin.WATCH, cue.turnId, stage = DiagStage.TRANSFER, modality = DiagModality.VOICE)
                 throw HermesPlaybackException("watch unreachable: ${error.javaClass.simpleName}")
             }
             val ack = awaitAck(waiter, ackTimeoutMs(audio)) ?: run {
+                field?.clip("ack_timeout", cue.turnId, wireSequence, "ms" to ms())
                 if (cue.proactiveBodyScope != null) stopScoped(cue, waiter)
                 diag?.record(DiagCode.ACK_TIMEOUT, DiagOrigin.WATCH, cue.turnId, fail = DiagFail.TIMEOUT,
                     stage = DiagStage.PLAYBACK, cause = DiagCause.TIMEOUT, modality = DiagModality.VOICE)
@@ -224,6 +252,7 @@ class WatchPlaybackSink(
             }
             throw cancelled
         } finally {
+            watchdog?.cancel()
             acks.forget(cue.turnId, wireSequence)
         }
     }
@@ -470,12 +499,8 @@ object VoiceOutcomeText {
         is VoiceTurnOutcome.Completed ->
             "Delivered to ${outcome.route.destination.alias}" + if (outcome.route.created) " (new conversation)" else ""
         VoiceTurnOutcome.Stopped -> "Stopped"
-        is VoiceTurnOutcome.DeliveredUnattributed ->
-            "Delivered to ${outcome.route.destination.alias}; reply not spoken (destination busy)"
-        is VoiceTurnOutcome.DeliveredResponseFailed ->
-            "Delivered to ${outcome.route.destination.alias}; reply playback failed" +
-                (outcome.note?.let { ": ${it.removePrefix("not played: ")}" }
-                    ?: com.rumi.hermesvoice.core.diag.DiagLabels.detail(outcome.diagStage, outcome.diagCause)?.let { " ($it)" } ?: "")
+        is VoiceTurnOutcome.DeliveredUnattributed -> "Delivered to ${outcome.route.destination.alias}"
+        is VoiceTurnOutcome.DeliveredResponseFailed -> "Delivered to ${outcome.route.destination.alias}"
         is VoiceTurnOutcome.RoutingRejected -> "Not delivered: routing rejected (${outcome.reason})"
         is VoiceTurnOutcome.NotDelivered -> {
             // Before the submission started nothing reached Hermes: that is "not sent". From the submission on, whether it arrived is not known here.
@@ -488,6 +513,8 @@ object VoiceOutcomeText {
                 outcome.reason == TurnRouting.SELECTION_EXPIRED -> SELECTION_EXPIRED_TEXT
                 outcome.diagCause == com.rumi.hermesvoice.core.diag.DiagCause.STT_UNAVAILABLE ->
                     "$head: the speech server stayed unavailable; the recording was discarded. Say it again"
+                outcome.diagCause == com.rumi.hermesvoice.core.diag.DiagCause.GATEWAY_UNAVAILABLE ->
+                    "$NOT_SENT: Hermes is restarting or updating. Say it again in a few minutes"
                 else -> com.rumi.hermesvoice.core.diag.DiagLabels.detail(outcome.diagStage, outcome.diagCause)
                     ?.let { "$head: $it" } ?: "$head: ${outcome.reason.take(120)}"
             }

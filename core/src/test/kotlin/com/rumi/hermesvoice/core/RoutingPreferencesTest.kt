@@ -133,6 +133,18 @@ class RoutingPreferencesTest {
     }
 
     @Test
+    fun `routing on keeps the English title and qualifier with the resolved destination and request`() = runBlocking {
+        val ack = "Sending to Project Atlas (work) for review only."
+        routingReply = """{"action":"route","destination":"Work","request":"Move my meeting.","ack":"$ack"}"""
+        val outcome = orchestrator().run(request("on-custom", TurnRouting.Model)) as VoiceTurnOutcome.Completed
+        assertEquals(listOf("transcribe", "route", "speak:$ack", "play:PHONE:ACK:$ack",
+            "submit:work_session:Move my meeting.", "speak:final", "play:PHONE:FINAL:final"), timeline.toList())
+        assertEquals(AssembledRoute("on-custom", VoiceOrigin.PHONE, "move my meeting", entries.first(), ack,
+            request = "Move my meeting."), outcome.route)
+        assertEquals(ack, outcome.route.toJson().getString("ack"))
+    }
+
+    @Test
     fun `routing off skips the router and delivers the original transcript to the selected conversation`() = runBlocking {
         val outcome = orchestrator().run(request("off-1", TurnRouting.Direct("home_session")))
         val ack = DirectAck.compose("home", "move my meeting")

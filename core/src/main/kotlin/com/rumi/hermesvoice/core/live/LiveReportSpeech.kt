@@ -11,7 +11,7 @@ class LiveReportSpeech(
     private val text: String,
     private val symbol: String? = null,
     private val label: String = "",
-    private val earlierReports: Collection<String> = emptyList(),
+    private var earlierReports: Collection<String> = emptyList(),
     private val repeatedOfferedBody: Boolean = false
 ) {
     private val extraSymbols = symbol?.let(::visiblePoints).orEmpty().toSet()
@@ -168,8 +168,17 @@ class LiveReportSpeech(
                                   val earlierContext: List<String>, val currencyBody: String,
                                   val allShared: Boolean)
 
-    private val cardinalComparison by lazy { comparison(years = true) }
-    private val ordinaryComparison by lazy { comparison(years = false) }
+    private val comparisons = HashMap<Boolean, Comparison>()
+    private fun comparisonFor(years: Boolean) = comparisons.getOrPut(years) { comparison(years) }
+
+    /** Another text is given to the call to speak: from here on the words it shares with this one prove nothing. What was heard stays. */
+    fun alsoOffered(other: String) {
+        earlierReports = earlierReports + other
+        comparisons.clear()
+    }
+
+    /** Whether any words can tell this text from the others offered: some are its own, or (a short one) no other holds it whole. */
+    val distinctive: Boolean get() = comparisonFor(hasYear(text)).let { !it.allShared && it.earlierContext.isEmpty() }
 
     private fun comparison(years: Boolean): Comparison {
         val body = comparable(spokenForm(text, years))
@@ -234,7 +243,7 @@ class LiveReportSpeech(
         // A year reading is ambiguous with a list of numbers. Enable the
         // alternate reading only with a four-digit value on a comparison side.
         val years = hasYear(text) || hasYear(raw)
-        val baseComparison = if (years) cardinalComparison else ordinaryComparison
+        val baseComparison = comparisonFor(years)
         // Only a known new assistant turn's accepted final separates an
         // identical offered body from its previously spoken context.
         val comparison = if (distinctAssistantFinal && repeatedOfferedBody)

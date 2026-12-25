@@ -111,6 +111,22 @@ class R22WatchResidentRestoreRoboTest {
         assertEquals(Service.START_NOT_STICKY,service().onStartCommand(Intent(app,WatchLiveVoiceService::class.java).putExtra("generation",999_999L),0,1))
     }
 
+    @Test fun reenabledResidentClearsOnlyTheIdleEndLineAndKeepsItsLocalNotification() {
+        live.end(liveOff=true)
+        settings(false)
+        assertEquals("Watch Live ended; Hermes work continues",live.state.value.status)
+        settings()
+        val service=resident()
+        assertTrue(service.resident)
+        assertEquals("Watch Live",live.state.value.status)
+        val n=shadowOf(app.getSystemService(android.app.NotificationManager::class.java)).getNotification(49)
+        assertTrue(n.flags and android.app.Notification.FLAG_LOCAL_ONLY != 0)
+        assertTrue(n.actions.isNullOrEmpty())
+        assertNotNull(n.contentIntent)
+        account(false,1)
+        assertTrue(live.state.value.status.contains("Sign in on Phone"))
+    }
+
     // R22-05
     @Test fun R2205_thePhonesSignOutReleasesTheResidentAndSaysWhy(){
         val s=resident()

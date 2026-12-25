@@ -151,7 +151,10 @@ class PhoneLiveWatchControl(private val app: PhoneApp) {
             // last message from an unreachable Watch, so its known owner is enough.
             if (op == "lost") {
                 if (owner == pending) {
-                    val ownsCall = ownerCall == app.live.callIdentity()
+                    // An automatic reopen still relies on this exact control before
+                    // service admission binds its new media ID in admitting().
+                    val ownsCall = ownerCall == app.live.callIdentity() ||
+                        (app.live.active && app.live.automaticCall && app.live.callNode() == node)
                     owner = null
                     ownerCall = null
                     if (ownsCall && app.live.active && app.live.state.value.origin == VoiceOrigin.WATCH) {

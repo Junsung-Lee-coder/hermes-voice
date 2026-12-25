@@ -376,11 +376,6 @@ class R37WatchQueueRoboTest : PhoneRoboBase() {
     @Test fun offeredImmediateWatchResultKeepsLateAckWindowWithOtherDebt() = currentCallFinalAcrossOwnerMove(true)
     @Test fun queuedImmediateWatchResultFollowsLatestPhoneAfterHangup() = currentCallFinalAcrossOwnerMove(false)
 
-    private fun savedLease(a: String): JSONObject {
-        val leases = JSONObject(requireNotNull(app.localStore.getString("live_returns_v1"))).getJSONArray("leases")
-        return (0 until leases.length()).map { leases.getJSONObject(it) }.single { it.optString("session") == a && it.optString("origin") == "WATCH" }
-    }
-
     private fun unboundQueuedNotice(terminal: Boolean, multipart: Boolean = false, ackBeforeHangup: Boolean = false,
                                     retryRace: Boolean = false) {
         var clock = 10_000L
@@ -402,6 +397,7 @@ class R37WatchQueueRoboTest : PhoneRoboBase() {
         fake.finishHeldTurn(a, "queued-unbound-uid", 1_800_000_000.0)
         fixture(await(20_000) { opened?.media != first.media }, "automatic Watch direct open absent")
         val resumed = requireNotNull(opened)
+        assertTrue(JSONObject(resumed.body).getBoolean("quiet_failure"))
         incoming("offer", WatchDirectSessionR42RoboTest.WATCH_OFFER)
         fixture(await { held != null && packets.any { it.media == resumed.media && it.op == "answer" } },
             "automatic answer did not reach the real held MessageClient await")
@@ -562,21 +558,18 @@ class R37WatchQueueRoboTest : PhoneRoboBase() {
         idle(7_000); settle()
         assertEquals(0, total("queued-unbound-answer"))
         assertFalse(app.outputHandoff.told(receipt))
-        val lease = savedLease(a)
-        val notices = lease.getJSONArray("notices")
-        assertTrue((0 until notices.length()).any { notices.getJSONObject(it).getLong("seq") == owed.seq })
-        val completions = lease.getJSONArray("completions")
-        assertTrue((0 until completions.length()).any { completions.getJSONObject(it).let { c -> c.optString("uid") == "queued-unbound-uid" && c.optLong("notice") == owed.seq } })
-        assertSame("a never-dispatched first offer must not spend a speech retry", resumed, opened)
+        assertNull(app.live.follow.noticeSession(owed.seq))
+        app.live.onForeground(); settle()
+        assertSame("a failed reopen cannot start a second call", resumed, opened)
         assertFalse(app.live.active)
-        assertTrue("failed reopen retained the original notice", lease.optBoolean("refused"))
-        assertEquals(0, lease.getJSONArray("silent_attempts").length())
+        assertEquals(0, total("queued-unbound-answer"))
+        assertFalse(app.outputHandoff.told(receipt))
         val seqs = packets.filter { it.media == resumed.media }.map { it.seq }
         assertEquals((1L..seqs.size.toLong()).toList(), seqs)
     }
 
     @Test fun unboundQueuedNoticeCannotDispatchAfterTerminalDestinationRefusal() = unboundQueuedNotice(true)
-    @Test fun unboundQueuedNoticeHungUpBeforeDispatchUsesFailedReopenRetention() = unboundQueuedNotice(false)
+    @Test fun unboundQueuedNoticeHungUpBeforeDispatchDoesNotReopenAgain() = unboundQueuedNotice(false)
     @Test fun unboundMultipartNoticeWaitsForActualWatchDispatchBeforeSettlement() = unboundQueuedNotice(false, multipart = true)
     @Test fun multipartExactReadWaitsBehindItsHeldPrefixOnActualWatchSender() =
         unboundQueuedNotice(false, multipart = true, retryRace = true)

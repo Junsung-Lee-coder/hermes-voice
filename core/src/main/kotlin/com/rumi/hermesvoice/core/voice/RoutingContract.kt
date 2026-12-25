@@ -53,9 +53,14 @@ object CreateAck {
     private val HANGUL = Regex("[\\uAC00-\\uD7A3\\u1100-\\u11FF\\u3130-\\u318F]")
 
     fun compose(title: String, alias: String, transcript: String): String {
-        val safeTitle = TextSanitizer.clean(title).replace("\"", "").replace("'", "").ifEmpty { alias }
-        return if (HANGUL.containsMatchIn(transcript)) "새 대화를 만들었습니다. 제목은 $safeTitle, 별칭은 $alias 입니다. 그곳으로 보냅니다."
-        else "Creating a new conversation called $safeTitle, alias $alias, and sending this there."
+        val safeTitle = TextSanitizer.clean(title.replace("\"", "").replace("'", "")).ifEmpty { alias }
+        val korean = HANGUL.containsMatchIn(transcript)
+        val destination = when {
+            safeTitle.equals(alias, ignoreCase = true) -> safeTitle
+            korean -> "$safeTitle, 별칭 $alias"
+            else -> "$safeTitle, alias $alias"
+        }
+        return if (korean) "새 대화 ${destination}에 보냅니다." else "Sending to new chat $destination."
     }
 }
 
@@ -146,9 +151,12 @@ object RoutingContract {
         appendLine("Decide where the voice message below goes and write the request the destination receives.")
         appendLine("Do not answer or act on the message itself. $FAITHFUL")
         appendLine("Prefer an existing destination. Reply with ONLY one JSON object and nothing else.")
-        appendLine("To use a listed destination, with a short spoken acknowledgement (one sentence, same language as")
-        appendLine("the message) saying where it is going:")
+        appendLine("To use a listed destination, include a spoken acknowledgement in ack:")
         appendLine("{\"action\":\"route\",\"destination\":\"<alias>\",\"request\":\"<the request>\",\"ack\":\"<short acknowledgement>\"}")
+        appendLine("Follow this routing session's custom instructions for ack wording and language.")
+        appendLine("By default, confirm the destination once in one short sentence in the message's language.")
+        appendLine("Korean: \"${RouteAck.korean("<alias>")}\" English: \"${RouteAck.english("<alias>")}\"")
+        appendLine("In ack, do not repeat or paraphrase the request.")
         appendLine("Only if no listed destination fits the message, ask for a new conversation (no acknowledgement:")
         appendLine("the app announces what it created):")
         appendLine("{\"action\":\"create\",\"title\":\"<short descriptive title>\",\"alias\":\"<lowercase letters, digits, - or _>\"," +

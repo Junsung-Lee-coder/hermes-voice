@@ -1,5 +1,8 @@
 package com.rumi.hermesvoice.phone
 
+import com.rumi.hermesvoice.core.diag.FieldTrace
+import com.rumi.hermesvoice.core.diag.DiagSource
+import com.rumi.hermesvoice.field.AndroidFieldTrace
 import android.app.Application
 import android.content.Context
 import com.rumi.hermesvoice.core.HermesVoiceCore
@@ -277,7 +280,7 @@ class PhoneApp : Application() {
      * create journal (its records stay, so nothing is created twice) and the alert bodies held in memory. New chat work started before this
      * keeps nothing of its words after it.
      *
-     * C136 (audit129 A03): the words kept for an ordinary "Play again" (an unplayed reply, in the current core's memory and in its own
+     * C136 (audit129 A03): the words in the ordinary unplayed cache (an unplayed reply, in the current core's memory and in its own
      * preference file, which holds nothing else) leave too. This is not a sign-out: the wiring, sign-in, Live call, Live transcript and text
      * context stay as they are, nothing is played or requested again, and a reply that ends without audio later is kept again.
      */
@@ -360,6 +363,8 @@ class PhoneApp : Application() {
     }
     val cacheNotice = MutableStateFlow<String?>(null)
     val received by lazy { com.rumi.hermesvoice.core.sessions.ReceivedConversations(localStore, ::bodyScope) }
+    /** The order of this Phone's one alert slot per conversation, shared by [finalRecovery] (finals with a row) and [replyAlerts] (without). */
+    val alertOrder by lazy { com.rumi.hermesvoice.core.notify.ReplyAlertOrder(localStore, scope = ::bodyScope) }
     val finalRecovery by lazy { FinalRecovery(this) }
     val readerLedger = com.rumi.hermesvoice.core.watchlink.ReaderRequestLedger()
 
@@ -460,8 +465,16 @@ class PhoneApp : Application() {
     /** Elapsed-realtime millis when Phone speaker playback last ended (wake-phrase cooldown). */
     @Volatile var lastPhonePlaybackEndedAtMs: Long = 0L
 
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (level >= android.content.ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN) FieldTrace.current?.background()
+    }
+
     override fun onCreate() {
         super.onCreate()
+        // Clean up previous builds before service, recovery or follow startup can publish anything.
+        ReplyAlertNotifier(this).cancelLegacyUnspoken()
+        AndroidFieldTrace.install(this, DiagSource.PHONE)
         // Durable, idempotent: the wake location from the old Watch opt-in, and the default trailing silence.
         val migrated = settings.migrate()
         Log.i("HermesVoice", "voice settings wake_location=${settings.wakeLocation} vad_silence_s=${settings.vadSilenceSeconds} " +
@@ -645,6 +658,7 @@ class PhoneApp : Application() {
         _relayStatus.value = relay.onVisible(microphoneWanted = false, microphonePermission = false)
         // The app's own wake flow resumes next: the background listening gives the microphone back first.
         phoneWake.onAppShown()
+        if (settings.useHeadset) privateAudio.refresh() // permission may have changed in Android Settings
         headsetMedia.refresh()
         live.onForeground()
     }
@@ -785,7 +799,6 @@ class PhoneApp : Application() {
     val pendingTurns = MutableStateFlow<List<PendingTurn>>(emptyList())
 
     private var pendingJob: Job? = null
-    private var unplayedJob: Job? = null
 
     /** Voice turns (either origin) in their sending phase; the CPU hold of a turn lasts exactly that long (see [launchTurn]). */
     private val transmitting = java.util.concurrent.atomic.AtomicInteger()
@@ -811,13 +824,6 @@ class PhoneApp : Application() {
     /** Stops ONE pending voice request wherever it is (a Stop of the pending list); false when it already ended. */
     fun stopPendingTurn(turnId: String): Boolean = wiring?.core?.orchestrator?.stopTurn(turnId) == true
 
-    /** The replies whose audio did not play and can be played again (metadata only; in memory, so a process end forgets them). */
-    val unplayedReplies = MutableStateFlow<List<VoiceTurnOrchestrator.UnplayedReply>>(emptyList())
-
-    /** "Play again" for one of them: the same text, nothing sent to Hermes again. [done] gets whether it was heard, and a fixed reason when not. */
-    fun replayReply(identity: String, expectedSessionId: String? = null, done: (heard: Boolean, detail: String) -> Unit): Boolean =
-        wiring?.core?.orchestrator?.replayAudio(identity, null, null, expectedSessionId, done) == true
-
     /**
      * Forgets every cached unplayed reply of this device and refuses any later one from the current core (sign-out, or the dashboard/profile
      * identity changed). Touches only the unplayed-reply cache: not conversations, recordings, credentials or settings. Done BEFORE the next
@@ -840,9 +846,7 @@ class PhoneApp : Application() {
         val orchestratorCleared = current?.core?.orchestrator?.revokeUnplayed() ?: true
         current?.connector?.close()
         wiring = null
-        unplayedJob?.cancel()
         val fileCleared = purgeUnplayedFile()
-        unplayedReplies.value = emptyList()
         return orchestratorCleared && fileCleared
     }
 
@@ -1147,8 +1151,6 @@ class PhoneApp : Application() {
         val dashboard = core.speech as HermesDashboardClient
         pendingJob?.cancel()
         pendingJob = appScope.launch { core.orchestrator.pending.collect { pendingTurns.value = it } }
-        unplayedJob?.cancel()
-        unplayedJob = appScope.launch { core.orchestrator.unplayedReplies.collect { unplayedReplies.value = it } }
         currentRoute.value = core.orchestrator.playbackRoute
         LiveStartTiming.after("wiring_jobs_and_route_published")
         // Both: every admitted wake request is told to the Phone's own wake flow and to the Watch,
@@ -1216,7 +1218,7 @@ class PhoneApp : Application() {
         }
     }
 
-    /** The latest later reply's result for the Phone's status line ("played on …" or why not). */
+    /** The latest later reply's result for the Phone's status line (queued or played). */
     val laterReplies = MutableStateFlow<String?>(null)
 
     private fun prefs(name: String) = getSharedPreferences(name, Context.MODE_PRIVATE)
@@ -1243,6 +1245,9 @@ class PhoneApp : Application() {
             alerts.currentNamespace = ::bodyScope
             alerts.currentGeneration = deliveryGeneration::get
             alerts.canonicalFinal = finalRecovery::capture
+            alerts.order = alertOrder
+            alerts.knownRow = received::knownRow
+            alerts.rowOf = received::rowOf
             alerts.confirmDisplay = { reply -> conversationDisplay?.confirmArrival(reply) ?: false }
             alerts.confirmOpened = { id -> conversationDisplay?.confirmOpened(id) ?: false }
         }
@@ -1331,7 +1336,7 @@ class PhoneApp : Application() {
         }
 
         override fun onDelivered(route: AssembledRoute) {
-            log("delivered turn=${route.turnId.take(12)} alias=${route.destination.alias} direct=${route.direct}")
+            log("delivered turn=${route.turnId.take(12)} direct=${route.direct}")
             routedNavigation.onDelivered(route)
         }
 
@@ -1349,10 +1354,7 @@ class PhoneApp : Application() {
         }
 
         override fun onRouted(route: AssembledRoute) {
-            log("routed turn=${route.turnId.take(12)} alias=${route.destination.alias} created=${route.created} direct=${route.direct}" +
-                // Debug builds only: the acknowledgement the Phone composed for a conversation it created
-                // (its title and alias; never the transcript or the router's sentence).
-                if (route.created && applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE != 0) " phone_ack=\"${route.ackText}\"" else "")
+            log("routed turn=${route.turnId.take(12)} created=${route.created} direct=${route.direct}")
             // A conversation the router asked for now exists: lists on screen should show it.
             if (route.created) conversationsCreated.value += 1
         }
@@ -1362,7 +1364,7 @@ class PhoneApp : Application() {
             laterReplies.value = when {
                 played -> "Later reply played on the ${if (detail == "watch") "Watch" else "phone"}"
                 detail == "queued for Live" -> "Later reply queued for Live"
-                else -> "A later reply couldn't be played: ${detail.take(100)}"
+                else -> null
             }
         }
 

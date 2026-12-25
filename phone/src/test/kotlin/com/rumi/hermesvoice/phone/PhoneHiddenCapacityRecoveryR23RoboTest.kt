@@ -50,7 +50,7 @@ class PhoneHiddenCapacityRecoveryR23RoboTest : PhoneNavRoboBase() {
     }
 
     private fun alerts() = app.getSystemService(NotificationManager::class.java).activeNotifications
-        .filter { it.notification.channelId in setOf("reply_arrival", "reply_arrival_quiet") && !it.tag.endsWith("#notice") }
+        .filter { it.notification.channelId in setOf("reply_arrival", "reply_arrival_quiet") && it.replyIdentity?.endsWith("#notice") == false }
 
     /** Rows [first, first+count) arrive as ordinary shown finals; one 50-row newest page is observed. */
     private fun arrive(id: String, first: Int, count: Int) {

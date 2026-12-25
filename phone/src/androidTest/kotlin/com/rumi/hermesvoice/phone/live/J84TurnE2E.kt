@@ -6,7 +6,6 @@ import com.rumi.hermesvoice.core.SpokenRole
 import com.rumi.hermesvoice.core.VoiceOrigin
 import com.rumi.hermesvoice.core.audio.PcmCaptureLoop
 import com.rumi.hermesvoice.core.sessions.AppSources
-import com.rumi.hermesvoice.core.sessions.RouterRuntime
 import com.rumi.hermesvoice.core.voice.AssembledRoute
 import com.rumi.hermesvoice.core.voice.PlaybackSink
 import com.rumi.hermesvoice.core.voice.ResponseDecision
@@ -126,7 +125,6 @@ class J84TurnE2E {
             }
             val router = registry.router()
             report.put("router", if (router == null) "ABSENT" else if (router.storedSessionId == previousRouter) "REUSED" else "CREATED")
-            report.put("router_model_pinned", router?.modelSpec == RouterRuntime.LUNA_LOW.key)
             if (router != null) {
                 val source = withTimeoutOrNull(5_000) {
                     runCatching { wiring.dashboard.getSession(router.storedSessionId)?.createdSource }.getOrNull()

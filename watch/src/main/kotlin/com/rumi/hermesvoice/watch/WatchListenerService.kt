@@ -1,5 +1,6 @@
 package com.rumi.hermesvoice.watch
 
+import com.rumi.hermesvoice.core.diag.FieldTrace
 import com.google.android.gms.wearable.ChannelClient
 import com.google.android.gms.wearable.DataEvent
 import com.google.android.gms.wearable.DataEventBuffer
@@ -34,6 +35,9 @@ class WatchListenerService : WearableListenerService() {
         // Capture before queuing/reading: local Stop revokes already-open channels, not future
         // legitimate Phone-origin replies admitted in the new generation.
         val receivedGeneration = app.playbackStopGeneration
+        val parts = channel.path.removePrefix(WatchLinkPaths.PLAY_PREFIX).split('/')
+        val seq = parts.getOrNull(1)?.toIntOrNull()
+        if (seq != null && WatchLinkPaths.isValidTurnId(parts[0])) FieldTrace.current?.clip("channel_received", parts[0], seq)
         app.scope.launch {
             val client = Wearable.getChannelClient(context)
             val request = runCatching {
@@ -47,17 +51,19 @@ class WatchListenerService : WearableListenerService() {
             runCatching { client.close(channel).await() }
             request.onSuccess { app.playReceived(it, channel.nodeId, receivedGeneration) }.onFailure {
                 // Tell the Phone so it does not wait for the ack timeout.
-                val parts = channel.path.removePrefix(WatchLinkPaths.PLAY_PREFIX).split('/')
-                val seq = parts.getOrNull(1)?.toIntOrNull()
                 val body = parts.getOrNull(2)?.takeIf { it.matches(Regex("[a-f0-9]{64}")) }
                 val generation = parts.getOrNull(3)?.toLongOrNull()?.takeIf { it >= 0 }
                 if (parts.size == 4 && seq != null && seq >= 0 && WatchLinkPaths.isValidTurnId(parts[0]) && body != null && generation != null) {
                     app.refuseScopedFrame(channel.nodeId, parts[0], seq, body, generation)
                 } else if (parts.size == 2 && seq != null && WatchLinkPaths.isValidTurnId(parts[0])) {
-                    runCatching {
+                    FieldTrace.current?.clip("clip_refused", parts[0], seq, "reason" to "bad_frame", error = it)
+                    val start = android.os.SystemClock.elapsedRealtime()
+                    val sent = runCatching {
                         Wearable.getMessageClient(context).sendMessage(channel.nodeId, WatchLinkPaths.PLAYED,
                             PlayedAck(parts[0], seq, false, "bad audio frame").encode()).await()
                     }
+                    FieldTrace.current?.clip("ack_sent", parts[0], seq, "ok" to false, "sent" to sent.isSuccess,
+                        "ms" to (android.os.SystemClock.elapsedRealtime() - start), error = sent.exceptionOrNull())
                 }
             }
         }

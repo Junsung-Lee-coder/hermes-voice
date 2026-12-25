@@ -47,6 +47,10 @@ object WakeContract {
     /** Quiet time after the last change of a pending partial before the window gives up. */
     const val PENDING_INACTIVITY_MS = 8_000L
 
+    /** After a real end-of-speech callback, allow the engine to supply its own segment first. */
+    const val SPEECH_END_GRACE_MS = 1_800L
+    const val FINAL_WAIT_MS = 1_500L
+
     /** Longest recognized request carried as text; a longer one is refused, never truncated. */
     const val MAX_REQUEST_CHARS = 4_000
 
@@ -94,6 +98,9 @@ sealed class WakeOutcome {
         override fun toString() = "None"
     }
 
+    /** Stop recording once and wait for the recognizer's final callback. */
+    object Finish : WakeOutcome()
+
     data class Handoff(val contract: WakeHandoff, val request: String) : WakeOutcome()
 
     data class Closed(val reason: String) : WakeOutcome()
@@ -110,6 +117,10 @@ class WakeSession(
 ) {
     private var generation: Long? = null
     private var deadlineMs = 0L
+    private var segmentationRequested = false
+    private var segmentSeen = false
+    private var finishAt: Long? = null
+    private var finishing = false
 
     /** The request text of the latest leading-wake partial, or null before one was heard. */
     private var pending: String? = null
@@ -117,18 +128,26 @@ class WakeSession(
     val active: Boolean get() = generation != null
 
     @Synchronized
-    fun open(generation: Long, nowMs: Long, windowMs: Long = defaultWindowMs) {
+    fun open(generation: Long, nowMs: Long, windowMs: Long = defaultWindowMs, segmented: Boolean = false) {
         this.generation = generation
+        segmentationRequested = segmented
+        segmentSeen = false
+        finishAt = null
+        finishing = false
         deadlineMs = nowMs + windowMs
         pending = null
     }
 
     @Synchronized
-    fun onResults(generation: Long, hypotheses: List<String>, final: Boolean, nowMs: Long, patterns: String): WakeOutcome {
+    fun onResults(generation: Long, hypotheses: List<String>, final: Boolean, nowMs: Long, patterns: String, segment: Boolean = false): WakeOutcome {
         if (generation != this.generation) return WakeOutcome.None
-        if (nowMs > deadlineMs) return expire("deadline")
+        // A minimum-only engine can start after our timer was armed. Its final
+        // may beat the timer callback on a busy looper. Use the same cutoff either way.
+        if (tooLate(nowMs)) return expire("deadline")
+        if (segment && segmentationRequested) segmentSeen = true
         val request = hypotheses.asSequence().mapNotNull { WakePhrasePatterns.leadingRequest(patterns, it) }.firstOrNull()
-        if (final) {
+        if (final || segment) {
+            if (segment && request == null && pending == null) return WakeOutcome.None
             return when {
                 // A leading wake phrase was heard but the final disagrees or is empty: the user's words
                 // were consumed, so say so ("unfinished_request" → retry notice); only ambient speech is silent.
@@ -138,12 +157,39 @@ class WakeSession(
                 else -> close(WakeOutcome.Handoff(WakeHandoff.RECOGNIZED_REQUEST, request))
             }
         }
-        if (request != null && request != pending) {
+        if (request != null && request != pending && accepts(false, nowMs)) {
             pending = request
+            // The idle budget bounds waiting for the phrase, never the ensuing request.
             deadlineMs = maxOf(deadlineMs, nowMs + pendingInactivityMs)
+            finishAt = null
         }
         return WakeOutcome.None
     }
+
+    /** Whether a result heard at [nowMs] can still decide this window. A [final] can until the cutoff;
+     * a partial only until the window's boundary, never while it is finishing. */
+    @Synchronized
+    fun accepts(final: Boolean, nowMs: Long): Boolean = generation != null &&
+        if (final) !tooLate(nowMs) else !finishing && nowMs <= deadlineMs
+
+    /** The timer closes a segmented window AT its cutoff, so a result at that instant is late in either
+     * callback order. An unsegmented window keeps its inclusive boundary. */
+    private fun tooLate(nowMs: Long): Boolean {
+        val cutoff = finalDeadline()
+        return nowMs > cutoff || (segmentationRequested && nowMs == cutoff)
+    }
+
+    /** Requesting segmentation proves nothing. Only a segment from this window
+     * confirms it, and even then a quiet partial is not evidence speech ended. */
+    @Synchronized
+    fun onSpeech(generation: Long, speaking: Boolean, nowMs: Long) {
+        if (generation != this.generation || !segmentSeen || finishing || pending == null) return
+        finishAt = if (speaking) null else finishAt ?: (nowMs + WakeContract.SPEECH_END_GRACE_MS)
+    }
+
+    @Synchronized
+    fun onSegmentedEnd(generation: Long): WakeOutcome =
+        if (generation != this.generation) WakeOutcome.None else expire("segmented_end")
 
     @Synchronized
     fun onError(generation: Long, code: Int): WakeOutcome {
@@ -151,9 +197,22 @@ class WakeSession(
         return expire("recognizer_error_$code")
     }
 
+    // Minimum-only engines need time to return a final even if they emitted
+    // no partial. Stop at the window boundary and allow just one final wait.
+    private fun finalDeadline() = if (segmentationRequested && !finishing)
+        deadlineMs + WakeContract.FINAL_WAIT_MS else deadlineMs
+
     @Synchronized
     fun onDeadline(generation: Long, nowMs: Long): WakeOutcome {
-        if (generation != this.generation || nowMs < deadlineMs) return WakeOutcome.None
+        if (generation != this.generation || nowMs < deadline()) return WakeOutcome.None
+        val cutoff = if (nowMs < deadlineMs && finishAt != null) nowMs + WakeContract.FINAL_WAIT_MS
+            else finalDeadline()
+        if (nowMs < cutoff) {
+            finishing = true
+            finishAt = null
+            deadlineMs = cutoff
+            return WakeOutcome.Finish
+        }
         return expire("timeout")
     }
 
@@ -162,7 +221,7 @@ class WakeSession(
     fun cancel(reason: String): WakeOutcome = if (generation == null) WakeOutcome.None else close(WakeOutcome.Closed(reason))
 
     @Synchronized
-    fun deadline(): Long = deadlineMs
+    fun deadline(): Long = minOf(deadlineMs, finishAt ?: Long.MAX_VALUE)
 
     /** A leading wake phrase was heard in a partial result: the window is waiting for its final. */
     @Synchronized
@@ -233,6 +292,11 @@ interface WakeRecognizerPort {
     /** Creates and starts a recognizer whose callbacks carry [generation]; false if it could not start. */
     fun start(generation: Long): Boolean
 
+    /** Only the Phone background adapter opts into a segmented session and bounded finalization. */
+    val segmented: Boolean get() = false
+    fun start(generation: Long, windowMs: Long): Boolean = start(generation)
+    fun stopListening(): Boolean = false
+
     /** Cancels and destroys the recognizer, releasing the microphone. */
     fun release()
 }
@@ -291,16 +355,26 @@ class WakeWindowCoordinator(
             return WakeBlock.UNAVAILABLE
         }
         windowGeneration = generation
-        session.open(generation, clock(), windowMs)
+        session.open(generation, clock(), windowMs, recognizer.segmented)
         open = true
         host.windowChanged(true)
         timer.schedule(session.deadline() - clock())
-        if (!recognizer.start(generation)) resolve(session.cancel("start_failed"))
+        if (!recognizer.start(generation, windowMs)) resolve(session.cancel("start_failed"))
         return null
     }
 
-    fun onResults(generation: Long, hypotheses: List<String>, final: Boolean, patterns: String) =
-        resolve(session.onResults(generation, hypotheses, final, clock(), patterns))
+    fun onResults(generation: Long, hypotheses: List<String>, final: Boolean, patterns: String, segment: Boolean = false, nowMs: Long = clock()) =
+        resolve(session.onResults(generation, hypotheses, final, nowMs, patterns, segment))
+
+    /** The open window can still use a result heard at [nowMs] (see [WakeSession.accepts]). */
+    fun accepts(final: Boolean, nowMs: Long): Boolean = session.accepts(final, nowMs)
+
+    fun onSpeech(generation: Long, speaking: Boolean) {
+        session.onSpeech(generation, speaking, clock())
+        resolve(WakeOutcome.None)
+    }
+
+    fun onSegmentedEnd(generation: Long) = resolve(session.onSegmentedEnd(generation))
 
     fun onError(generation: Long, code: Int) = resolve(session.onError(generation, code))
 
@@ -321,6 +395,10 @@ class WakeWindowCoordinator(
 
     private fun resolve(outcome: WakeOutcome) {
         when (outcome) {
+            WakeOutcome.Finish -> {
+                timer.schedule((session.deadline() - clock()).coerceAtLeast(0L))
+                if (!recognizer.stopListening()) resolve(session.cancel("stop_failed"))
+            }
             WakeOutcome.None -> if (session.active) timer.schedule((session.deadline() - clock()).coerceAtLeast(0L))
             is WakeOutcome.Closed -> {
                 release()

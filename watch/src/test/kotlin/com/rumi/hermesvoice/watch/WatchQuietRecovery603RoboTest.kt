@@ -113,23 +113,23 @@ class WatchQuietRecovery603RoboTest {
     private fun denied(){
         operation{deliver(row(false))}
         val r=saved()?:throw Setup("original final not stored")
-        if(r.optBoolean("quiet")||r.optBoolean("posted")||manager().activeNotifications.any{it.tag==identity})throw Setup("original must be public and denied")
+        if(r.optBoolean("quiet")||r.optBoolean("posted")||manager().activeNotifications.any{it.replyIdentity==identity})throw Setup("original must be public and denied")
         assertFalse(receipt("posted"));assertFalse(receipt("read"))
     }
     private fun failedUpgrade(f:Fault){
         denied();fault=f;shadowOf(app).grantPermissions(Manifest.permission.POST_NOTIFICATIONS)
         operation{deliver(row(true))}
-        assertTrue("failed upgrade itself cannot post",manager().activeNotifications.none{it.tag==identity})
+        assertTrue("failed upgrade itself cannot post",manager().activeNotifications.none{it.replyIdentity==identity})
         assertFalse(receipt("posted"));assertFalse(receipt("read"));assertFalse(saved()!!.optBoolean("posted"))
         assertFalse("settings replica deliberately remains public",app.settings.value.privateAudio)
     }
     private fun noPostOrReceipt(){
-        assertTrue("observed private final must not post stale public policy during failed recovery",manager().activeNotifications.none{it.tag==identity})
+        assertTrue("observed private final must not post stale public policy during failed recovery",manager().activeNotifications.none{it.replyIdentity==identity})
         assertFalse("no uncommitted posted receipt",receipt("posted"));assertFalse(receipt("read"))
         assertFalse(saved()!!.optBoolean("posted"));assertFalse(saved()!!.optBoolean("read"))
     }
     private fun quietPosted(){
-        val n=manager().activeNotifications.single{it.tag==identity}.notification
+        val n=manager().activeNotifications.single{it.replyIdentity==identity}.notification
         assertEquals("foreground recovery must honor already-observed quiet policy",ReplyAlertContent.QUIET_CHANNEL_ID,n.channelId)
         assertNull(n.sound);assertNull(n.vibrate);assertEquals(0,n.defaults and(Notification.DEFAULT_SOUND or Notification.DEFAULT_VIBRATE))
         assertEquals(Notification.VISIBILITY_PRIVATE,n.visibility);assertNotNull(n.publicVersion)
@@ -153,8 +153,8 @@ class WatchQuietRecovery603RoboTest {
     }
     @Test fun restoredStorageForegroundRecoversQuietBeforeAnyRetransmission(){
         failedUpgrade(Fault.FALSE);fault=Fault.NONE;operation{app.onForeground(true)};quietPosted()
-        manager().cancel(identity,WatchReplyAlertNotifier.NOTIFICATION_ID)
-        operation{deliver(row(false))};assertTrue(saved()!!.getBoolean("quiet"));assertTrue(manager().activeNotifications.none{it.tag==identity})
+        manager().dismissReply(identity)
+        operation{deliver(row(false))};assertTrue(saved()!!.getBoolean("quiet"));assertTrue(manager().activeNotifications.none{it.replyIdentity==identity})
     }
     @Test fun thrownUpgradeRestoredStorageGeneralRecoveryCommitsQuiet(){
         failedUpgrade(Fault.THROW);fault=Fault.NONE;operation{intake().recover()};quietPosted()
@@ -167,7 +167,7 @@ class WatchQuietRecovery603RoboTest {
         failedUpgrade(Fault.FALSE);fault=Fault.NONE
         val other=row(false,id="20260101_120001_other",rowId=20,uid="other")
         operation{deliver(other)};quietPosted()
-        val key=other.getString("identity");assertEquals(ReplyAlertContent.CHANNEL_ID,manager().activeNotifications.single{it.tag==key}.notification.channelId)
+        val key=other.getString("identity");assertEquals(ReplyAlertContent.CHANNEL_ID,manager().activeNotifications.single{it.replyIdentity==key}.notification.channelId)
         assertEquals("canonical retained body",saved(key)!!.getString("body"));assertTrue(receipt("posted",key));assertFalse(receipt("read",key))
     }
     @Test fun cancellationAtUpgradeCommitRetainsKnownPrivacyForForeground(){
@@ -177,7 +177,7 @@ class WatchQuietRecovery603RoboTest {
         denied();deliver(row(true),node="foreign-phone");deliver(row(true),account="b".repeat(64))
         operation{deliver(row(true).put("identity","f"+"0".repeat(64)))}
         shadowOf(app).grantPermissions(Manifest.permission.POST_NOTIFICATIONS);operation{app.onForeground(true)}
-        assertEquals(ReplyAlertContent.CHANNEL_ID,manager().activeNotifications.single{it.tag==identity}.notification.channelId)
+        assertEquals(ReplyAlertContent.CHANNEL_ID,manager().activeNotifications.single{it.replyIdentity==identity}.notification.channelId)
         assertFalse(saved()!!.getBoolean("quiet"));assertTrue(receipt("posted"));assertFalse(receipt("read"))
     }
     @Test fun cancelledOriginalRemainsCancelledAfterFailedUpgradeAndRecovery(){
@@ -185,7 +185,7 @@ class WatchQuietRecovery603RoboTest {
         assertNull(saved());assertTrue(root().getJSONObject("cancelled_rows").has("$session|19"))
         // A following receive and foreground cannot revive the cancelled obligation.
         operation{deliver(row(false))};app.onForeground(true);assertNull(saved());assertFalse(receipt("posted"));assertFalse(receipt("read"))
-        assertTrue(manager().activeNotifications.none{it.tag==identity})
+        assertTrue(manager().activeNotifications.none{it.replyIdentity==identity})
     }
     private val completion=AtomicReference<Gate?>()
     private fun controlled(visible:Boolean=false)=WatchFinalIntake(app,{"phone-node" to scope},{visible},{
@@ -216,12 +216,12 @@ class WatchQuietRecovery603RoboTest {
         operation(receiver){receiver.acknowledged("phone-node",JSONObject().put("v",1).put("scope",scope).put("posted",JSONArray().put(identity)).toString().toByteArray())}
         operation(receiver){receiver.displayed(session,listOf(ReaderMessageRow(19,"assistant","canonical retained body",false,"q603",1.0)))}
         operation(receiver){receiver.acknowledged("phone-node",JSONObject().put("v",1).put("scope",scope).put("read",JSONArray().put(identity)).toString().toByteArray())}
-        manager().cancel(identity,WatchReplyAlertNotifier.NOTIFICATION_ID);fault=Fault.FALSE
+        manager().dismissReply(identity);fault=Fault.FALSE
         operation(receiver){receiver.receive("phone-node",scope,listOf(row(true)))}
         fault=Fault.NONE;recovered(receiver)
         for(bit in listOf("quiet","posted","read","posted_ack","read_ack"))assertTrue(bit,saved()!!.getBoolean(bit))
         assertEquals("original-watch",saved()!!.getString("node"));assertEquals("canonical retained body",saved()!!.getString("body"))
-        assertTrue(manager().activeNotifications.none{it.tag==identity})
+        assertTrue(manager().activeNotifications.none{it.replyIdentity==identity})
     }
     @Test fun invalidationAndReplacementBindingCannotReviveOldAccountPrivacyOrRows(){
         var account:Pair<String,String>?="phone-node" to scope
@@ -233,7 +233,49 @@ class WatchQuietRecovery603RoboTest {
         val other=row(false,id="20260101_120001_new",rowId=20,uid="new",account=account!!.second)
         shadowOf(app).grantPermissions(Manifest.permission.POST_NOTIFICATIONS)
         operation(receiver){receiver.receive(account!!.first,account!!.second,listOf(other))}
-        assertNull(saved());assertEquals(ReplyAlertContent.CHANNEL_ID,manager().activeNotifications.single{it.tag==other.getString("identity")}.notification.channelId)
-        assertTrue(manager().activeNotifications.none{it.tag==identity});assertFalse(receipt("posted"));assertFalse(receipt("read"))
+        assertNull(saved());assertEquals(ReplyAlertContent.CHANNEL_ID,manager().activeNotifications.single{it.replyIdentity==other.getString("identity")}.notification.channelId)
+        assertTrue(manager().activeNotifications.none{it.replyIdentity==identity});assertFalse(receipt("posted"));assertFalse(receipt("read"))
+    }
+
+    @Test fun aNewerPostCoversDeniedAndOutOfOrderFinalsEvenAfterSwipeAndRestart() {
+        denied()
+        shadowOf(app).grantPermissions(Manifest.permission.POST_NOTIFICATIONS)
+        val newer = row(false, rowId = 21, uid = "newer")
+        val latest = newer.getString("identity")
+        operation { deliver(newer) }
+        assertEquals(latest, manager().activeNotifications.single().replyIdentity)
+        assertTrue(receipt("posted", latest))
+        assertTrue(receipt("covered", identity))
+        assertFalse(receipt("posted", identity) || receipt("read", identity))
+        val posted = manager().activeNotifications.single()
+        manager().cancel(posted.tag, posted.id)
+        val cold = WatchFinalIntake(app, { "phone-node" to scope }, { false }, {})
+        val late = row(true, rowId = 20, uid = "late")
+        operation(cold) { cold.receive("phone-node", scope, listOf(late)) }
+        assertTrue(manager().activeNotifications.isEmpty())
+        assertTrue(receipt("covered", late.getString("identity")))
+        assertFalse(saved(late.getString("identity"))!!.getBoolean("read"))
+        val ack = JSONObject().put("v",1).put("scope",scope).put("covered",JSONArray().put(identity))
+        operation(cold) { cold.acknowledged("phone-node",ack.toString().toByteArray()) }
+        assertTrue(saved()!!.getBoolean("covered_ack"))
+        assertFalse(saved()!!.getBoolean("posted"))
+    }
+
+    @Test fun cancellationThroughIntakeOnlyRemovesTheAnswerStillShown() {
+        shadowOf(app).grantPermissions(Manifest.permission.POST_NOTIFICATIONS)
+        val first = row(false)
+        val second = row(true, rowId = 20, uid = "replacement")
+        val current = second.getString("identity")
+        operation { deliver(first) }
+        assertEquals(identity, manager().activeNotifications.single().replyIdentity)
+        operation { deliver(second) }
+        assertEquals(current, manager().activeNotifications.single().replyIdentity)
+        assertTrue(receipt("posted", identity) && receipt("posted", current))
+        operation { deliver(first.put("cancelled", true)) }
+        assertNull(saved(identity))
+        assertEquals(current, manager().activeNotifications.single().replyIdentity)
+        operation { deliver(second.put("cancelled", true)) }
+        assertNull(saved(current))
+        assertTrue(manager().activeNotifications.isEmpty())
     }
 }

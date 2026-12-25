@@ -1,5 +1,6 @@
 package com.rumi.hermesvoice.watch
 
+import com.rumi.hermesvoice.core.diag.LiveObservation
 import com.rumi.hermesvoice.core.diag.DiagFail
 import com.rumi.hermesvoice.core.diag.DiagStage
 
@@ -111,5 +112,9 @@ enum class WatchLiveSetupStep(val n: Int, val stage: DiagStage, val fail: DiagFa
     /** Native setRemoteDescription has been entered. */
     DIRECT_REMOTE_DESCRIPTION(65, DiagStage.LIVE_ANSWER),
     /** Native setRemoteDescription completed successfully. */
-    DIRECT_REMOTE_DESCRIPTION_APPLIED(66, DiagStage.LIVE_ANSWER)
+    DIRECT_REMOTE_DESCRIPTION_APPLIED(66, DiagStage.LIVE_ANSWER),
+    /** Wake control sent but the Phone did not open media. */
+    PHONE_OPEN(67, DiagStage.LIVE_RELAY, DiagFail.TIMEOUT)
 }
+
+internal fun LiveObservation.watchStep(step: WatchLiveSetupStep) = stage(step.stage, step.n)

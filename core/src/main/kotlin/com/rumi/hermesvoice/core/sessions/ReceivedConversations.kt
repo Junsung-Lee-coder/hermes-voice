@@ -86,7 +86,11 @@ class ReceivedConversations(private val store: KeyValueStore, private val namesp
             check(sessions.length()<1000) { "Receive storage full" }
             sessions.put(id,JSONObject().put("cursor",-1).put("received",0.0).put("rows",JSONObject()).put("expected",JSONArray()))
         }
-        return sessions.getJSONObject(id)
+        // Capture legacy presentation evidence before an intake eviction or
+        // cancellation can remove the newest settled final from this session.
+        return sessions.getJSONObject(id).also {
+            if (!it.has("phone_through")) it.put("phone_through", phoneThrough(it))
+        }
     }
     private fun commit(ns:String,r:JSONObject):Boolean {
         if(namespace()!=ns) return false
@@ -113,6 +117,33 @@ class ReceivedConversations(private val store: KeyValueStore, private val namesp
     @Synchronized fun cursor(id:String):Long? {
         val ns=namespace()?:return null
         return root(ns).getJSONObject("sessions").optJSONObject(id)?.optLong("cursor")?.takeIf { it>=0 }
+    }
+    /** The newest row known in [id], from the published snapshot: like [receivedAt] it never waits for an IO commit. -1: none. */
+    fun knownRow(id:String):Long {
+        val ns=namespace()?:return -1L
+        val s=view(ns).getJSONObject("sessions").optJSONObject(id)?:return -1L
+        val rows=s.optJSONObject("rows")
+        return maxOf(s.optLong("cursor",-1),rows?.keys()?.asSequence()?.maxOfOrNull { rows.getJSONObject(it).optLong("row_id",-1) }?:-1L)
+    }
+    /** The received row of [id] that carries the message id [uid], from the same snapshot (null: none). */
+    fun rowOf(id:String,uid:String):Long? {
+        val rows=view(namespace()?:return null).getJSONObject("sessions").optJSONObject(id)?.optJSONObject("rows")?:return null
+        return rows.keys().asSequence().map { rows.getJSONObject(it) }.firstOrNull { it.optString("uid")==uid }?.getLong("row_id")
+    }
+    /** Whether [node] shows its own alerts: it confirmed one and has not refused one since. The paired Phone alert then stays on the Phone. */
+    @Synchronized fun watchShowsAlerts(node:String):Boolean {
+        val r=root(namespace()?:return false)
+        r.optJSONObject("watch_alerts")?.takeIf { it.has(node) }?.let { return it.optBoolean(node) }
+        val sessions=r.getJSONObject("sessions")
+        return sessions.keys().asSequence().any { id -> val rows=sessions.getJSONObject(id).getJSONObject("rows")
+            rows.keys().asSequence().any { k -> rows.getJSONObject(k).let { it.optBoolean("watch") && it.optBoolean("watch_done") && !it.optBoolean("suppressed") && it.optString("node")==node } } }
+    }
+    @Synchronized fun noteWatchAlerts(node:String,shown:Boolean):Boolean {
+        val ns=namespace()?:return false;val r=root(ns)
+        val nodes=r.optJSONObject("watch_alerts")?:JSONObject().also { r.put("watch_alerts",it) }
+        if(nodes.has(node) && nodes.optBoolean(node)==shown) return true
+        while(!nodes.has(node) && nodes.length()>=8) nodes.remove(nodes.keys().next())
+        nodes.put(node,shown);return commit(ns,r)
     }
     fun knownIds():List<String> {
         val raw=hint?:store.getString(KEY)?.let { runCatching { JSONObject(it) }.getOrNull() }?:return emptyList()
@@ -307,10 +338,32 @@ class ReceivedConversations(private val store: KeyValueStore, private val namesp
         val ns=namespace()?:return false;val sessions=root(ns).getJSONObject("sessions")
         return sessions.keys().asSequence().any { id -> sessions.getJSONObject(id).getJSONObject("rows").optJSONObject(identity)?.let { it.optBoolean("watch") && it.optString("node")==node }==true }
     }
-    @Synchronized fun acknowledge(identity:String,watch:Boolean,read:Boolean=false):Boolean {
+    /** Per-session canonical ordering survives swipes and row eviction. For an upgrade
+     * use only actual settled finals, never the historical baseline or a cancellation. */
+    private fun phoneThrough(session: JSONObject): Long {
+        if (session.has("phone_through")) return session.getLong("phone_through")
+        val rows = session.getJSONObject("rows")
+        return rows.keys().asSequence().map { rows.getJSONObject(it) }
+            .filter { it.optBoolean("phone") && it.optBoolean("final") && !it.optBoolean("baseline") &&
+                !it.optBoolean("suppressed") }
+            .maxOfOrNull { it.getLong("row_id") } ?: -1L
+    }
+
+    @Synchronized fun phoneAlertCovered(id: String, rowId: Long): Boolean {
+        val ns = namespace() ?: return false
+        val session = view(ns).getJSONObject("sessions").optJSONObject(id) ?: return false
+        return rowId <= phoneThrough(session)
+    }
+
+    @Synchronized fun acknowledge(identity:String,watch:Boolean,read:Boolean=false,phonePost:Boolean=false):Boolean {
         val ns=namespace()?:return false;val r=root(ns);val sessions=r.getJSONObject("sessions")
         for(id in sessions.keys()) {
-            val row=sessions.getJSONObject(id).getJSONObject("rows").optJSONObject(identity)?:continue
+            val session=sessions.getJSONObject(id)
+            val row=session.getJSONObject("rows").optJSONObject(identity)?:continue
+            if (!read && !watch) {
+                val through = phoneThrough(session)
+                session.put("phone_through", if (phonePost) maxOf(through, row.getLong("row_id")) else through)
+            }
             row.put(if(read) "read" else if(watch) "watch_done" else "phone",true)
             if(row.optBoolean("phone")&&row.optBoolean("watch_done")) row.put("text","")
             return commit(ns,r)

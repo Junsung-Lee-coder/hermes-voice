@@ -27,7 +27,7 @@ class RouterTitleTest {
         var beforeRename: suspend (String) -> Unit = {}
         var onResume: () -> Unit = {}
         var registry = OwnedSessionRegistry(InMemoryKeyValueStore())
-        fun repository() = AppSessionRepository(this, GatewayConversationPort("lab") { this }, registry, routerRuntime = null)
+        fun repository() = AppSessionRepository(this, GatewayConversationPort("lab") { this }, registry)
         fun add(title: String, source: String = "gui"): Row {
             val id = java.util.UUID.randomUUID().toString()
             return Row(id, source, title, false, true).also {

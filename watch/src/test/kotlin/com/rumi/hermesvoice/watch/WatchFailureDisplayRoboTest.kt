@@ -198,7 +198,7 @@ class WatchFailureDisplayRoboTest {
     }
 
     private fun alerts() = manager.activeNotifications.filter { it.notification.channelId.startsWith("reply_arrival") }
-    private fun tags() = alerts().map { it.tag }.toSet()
+    private fun identities() = alerts().map { it.replyIdentity }.toSet()
 
     private fun deliverReply(identity: String, session: String = work) {
         val service = Robolectric.setupService(WatchListenerService::class.java)
@@ -309,7 +309,7 @@ class WatchFailureDisplayRoboTest {
         idle(100)
         failReaderSend = true
         deliverReply("turn-a1#later1")
-        assertTrue("the re-read failed, so nothing proves the answer is on screen: ${tags()}", await { "turn-a1#later1" in tags() })
+        assertTrue("the re-read failed, so nothing proves the answer is on screen: ${identities()}", await { "turn-a1#later1" in identities() })
     }
 
     @Test fun A2_aVisibleConversationWhoseNewestMessageIsNotTheAssistantsGetsTheAlert() {
@@ -318,7 +318,7 @@ class WatchFailureDisplayRoboTest {
         idle(100)
         newestRole = "user"
         deliverReply("turn-a2#later1")
-        assertTrue(await { "turn-a2#later1" in tags() })
+        assertTrue(await { "turn-a2#later1" in identities() })
     }
 
     @Test fun A3_aVisibleConversationWithoutExactFinalRowAuthorityStillGetsOneAlert() {
@@ -326,9 +326,9 @@ class WatchFailureDisplayRoboTest {
         app.selectSession(work)
         idle(100)
         deliverReply("turn-a3#later1")
-        assertTrue("a successful read ending in an assistant row is not proof of this final identity", await { "turn-a3#later1" in tags() })
+        assertTrue("a successful read ending in an assistant row is not proof of this final identity", await { "turn-a3#later1" in identities() })
         deliverReply("turn-a3#later1")
-        assertEquals("one alert for the exact final identity", setOf("turn-a3#later1"), tags())
+        assertEquals("one alert for the exact final identity", setOf("turn-a3#later1"), identities())
     }
 
     @Test fun A7_aReadReturningOnlyThePreviouslyVisibleAnswerMustNotConsumeANewFinalIdentity() {
@@ -337,19 +337,19 @@ class WatchFailureDisplayRoboTest {
         assertTrue(await { app.reader.value.historyFor(work)?.messages?.any { it.rowId == 2L && it.role == "assistant" } == true })
         // The reader double returns exactly the same old rows on refresh. No row proves the new final arrived.
         deliverReply("turn-new-unseen#later1")
-        assertTrue("old assistant text is not positive display of this new final", await { "turn-new-unseen#later1" in tags() })
+        assertTrue("old assistant text is not positive display of this new final", await { "turn-new-unseen#later1" in identities() })
         deliverReply("turn-new-unseen#later1")
-        assertEquals(setOf("turn-new-unseen#later1"), tags())
+        assertEquals(setOf("turn-new-unseen#later1"), identities())
     }
 
     @Test fun A4_aFailedShowDoesNotSpendTheIdentityAndTheRetryShowsItOnceThenIsDeduplicated() {
         shadowOf(app).denyPermissions(Manifest.permission.POST_NOTIFICATIONS)
         deliverReply("turn-a4#later1")
-        assertTrue(tags().isEmpty())
+        assertTrue(identities().isEmpty())
         assertFalse("not spent", app.localStore.getString("reply_alert_ledger_v1").orEmpty().contains("turn-a4#later1"))
         shadowOf(app).grantPermissions(Manifest.permission.POST_NOTIFICATIONS)
         deliverReply("turn-a4#later1")
-        assertEquals(setOf("turn-a4#later1"), tags())
+        assertEquals(setOf("turn-a4#later1"), identities())
         deliverReply("turn-a4#later1")
         assertEquals("one alert per final identity", 1, alerts().size)
         assertTrue(app.localStore.getString("reply_alert_ledger_v1").orEmpty().contains("turn-a4#later1"))
@@ -357,21 +357,21 @@ class WatchFailureDisplayRoboTest {
 
     @Test fun A5_theAlertDoesNotCancelItselfOnTap() {
         deliverReply("turn-a5#later1")
-        assertTrue(await { "turn-a5#later1" in tags() })
+        assertTrue(await { "turn-a5#later1" in identities() })
         val flags = alerts().single().notification.flags
         assertEquals("kept until the conversation was read again", 0, flags and android.app.Notification.FLAG_AUTO_CANCEL)
     }
 
     @Test fun A6_aTapWhoseReadFailsKeepsTheAlertAndALaterSuccessfulReadRemovesIt() {
         deliverReply("turn-a6#later1")
-        assertEquals(setOf("turn-a6#later1"), tags())
+        assertEquals(setOf("turn-a6#later1"), identities())
         failReaderSend = true
         launch(tapIntent(work))
         assertEquals(work, app.reader.value.selectedSessionId)
-        assertTrue("the read failed: the alert stays: ${tags()}", holdsFor(1_500) { "turn-a6#later1" in tags() })
+        assertTrue("the read failed: the alert stays: ${identities()}", holdsFor(1_500) { "turn-a6#later1" in identities() })
         failReaderSend = false
         hide()
         show()
-        assertTrue("read again successfully: removed", await { "turn-a6#later1" !in tags() })
+        assertTrue("read again successfully: removed", await { "turn-a6#later1" !in identities() })
     }
 }

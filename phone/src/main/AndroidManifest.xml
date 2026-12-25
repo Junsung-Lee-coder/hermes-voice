@@ -26,6 +26,7 @@
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <!-- "Use headset": a Bluetooth headset's microphone needs a communication link (audio mode / SCO) and, on Android 12+, the Bluetooth permission. -->
     <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
+    <uses-permission android:name="android.permission.BLUETOOTH" android:maxSdkVersion="30" />
     <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
 
     <!-- Package visibility (Android 11+) for the platform speech recognizer used by the foreground

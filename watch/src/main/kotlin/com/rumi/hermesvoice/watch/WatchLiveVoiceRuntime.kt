@@ -1,5 +1,12 @@
 package com.rumi.hermesvoice.watch
 
+import com.rumi.hermesvoice.core.diag.DiagClassified
+import com.rumi.hermesvoice.core.diag.DiagLabels
+import com.rumi.hermesvoice.core.diag.DiagTrace
+import com.rumi.hermesvoice.core.diag.FieldTrace
+import com.rumi.hermesvoice.core.diag.LiveObservation
+import com.rumi.hermesvoice.core.diag.LiveBound
+import com.rumi.hermesvoice.core.diag.liveWait
 import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -55,6 +62,7 @@ class WatchLiveVoiceRuntime(private val app:WatchApp,private val phone:suspend()
     private var listenOnly=false
     /** This media is an automatic late-reply playback, whose microphone (if any) is only the opt-in's. */
     private var automaticMedia=false
+    private var quietFailure=false
     /** This Watch told the Phone once, for this media, that it decided by itself the media has no microphone. */
     private var listenOnlyReported=false
     /** One-way and once per media, on the exact media fence. The Phone's own word needs none. */
@@ -85,6 +93,9 @@ class WatchLiveVoiceRuntime(private val app:WatchApp,private val phone:suspend()
     private fun settleWakeCapture(){val ended=wakeCaptureEnded;wakeCaptureEnded=null;ended?.invoke()}
     /** R32: this media's open time, whether its one setup observation was made and whether the Phone relayed its session.started. */
     private var openedAtMs=0L;private var setupObserved=false;private var callStarted=false
+    private var talkAt: Long? = null
+    private var setup = DiagTrace()
+    private var failure: WatchLiveWire.Refusal? = null
     internal var now:()->Long={android.os.SystemClock.elapsedRealtime()}
     internal var mediaFactory:()->WatchLiveMedia={if(direct)WatchWebRtcMedia(app,listenOnly) else relayMedia()}
     private fun relayMedia():WatchLiveMedia{
@@ -127,11 +138,17 @@ class WatchLiveVoiceRuntime(private val app:WatchApp,private val phone:suspend()
         if(!app.phoneSignedIn){running?.residentReleased();if(mediaId==null)mutable.value=mutable.value.copy(status=SIGN_IN_STATUS);return}
         // Visibility decides only the microphone type, which Android refuses to add from the background. The resident itself is always asked for; a refusal is said, and the next visit or setting change asks again.
         val microphone=app.isInForeground&&app.checkSelfPermission(Manifest.permission.RECORD_AUDIO)==PackageManager.PERMISSION_GRANTED
-        if(running?.resident==true&&(running.microphoneHeld||!microphone))return
+        if(running?.resident==true&&(running.microphoneHeld||!microphone)){residentStarted();return}
         try{ContextCompat.startForegroundService(app,WatchLiveVoiceService.resident(app,microphone))}
         catch(error:Exception){
             Log.w(TAG,"resident start refused cause=${error.javaClass.simpleName}")
             if(mediaId==null)mutable.value=mutable.value.copy(status="Live is on, but Android refused its notification service; opening the app tries again")
+        }
+    }
+    internal fun residentStarted() {
+        if (residentWanted() && mediaId == null && !awaitingMedia && !mutable.value.active && !mutable.value.pending &&
+            mutable.value.status == "Watch Live ended; Hermes work continues") {
+            mutable.value = mutable.value.copy(status = "Watch Live")
         }
     }
     internal fun residentWanted()=app.settings.value.watchLiveEnabled&&app.phoneSignedIn
@@ -164,6 +181,7 @@ class WatchLiveVoiceRuntime(private val app:WatchApp,private val phone:suspend()
     fun toggle(recognizedText:String?=null,wakeTurn:Boolean=false,wakeClaimId:String?=null,captureEnded:(()->Unit)?=null){
         if(id!=null){if(mediaId!=null){hangup();return};if(mutable.value.pending){end();return};end(restart=app.settings.value.watchLiveEnabled)}
         if(!app.settings.value.watchLiveEnabled)return
+        talkAt=now()
         authorized=true;awaitingMedia=true;id=UUID.randomUUID().toString();sequence=-1;phoneEpoch=null
         pendingWakeClaim=wakeClaimId;wakeSent=false
         wakeCaptureEnded=captureEnded
@@ -172,7 +190,15 @@ class WatchLiveVoiceRuntime(private val app:WatchApp,private val phone:suspend()
             val request=id
             wakeStartDeadline=app.scope.launch{
                 delay(WAKE_START_TIMEOUT_MS)
-                if(id==request&&awaitingMedia)failWakeStart("phone_open_timeout","Phone did not open Watch Live. Say a new wake phrase")
+                if(id==request&&awaitingMedia){
+                    val step=WatchLiveSetupStep.PHONE_OPEN
+                    val result=DiagClassified(DiagFail.TIMEOUT, DiagCause.TIMEOUT, null)
+                    val call=LiveObservation(DiagOrigin.WATCH,talkAt ?: now(),now)
+                    call.failed(step.stage,LiveBound.WATCH_OPEN,result,step=step.n)
+                    app.diag.record(DiagCode.LIVE_SETUP_FAILED,DiagOrigin.WATCH,n=step.n,ms=call.elapsed(),
+                        stage=step.stage,fail=result.fail,cause=result.cause)
+                    failWakeStart("phone_open_timeout","Watch Live setup timed out while ${DiagLabels.stage(step.stage)}. Phone did not open Watch Live. Say a new wake phrase")
+                }
             }
             Log.i(TAG,"wake start queued recognized=${!recognizedText.isNullOrBlank()} claim=${wakeClaimId!=null}")
         }
@@ -305,7 +331,11 @@ class WatchLiveVoiceRuntime(private val app:WatchApp,private val phone:suspend()
         if(!active){
             if(awaitingMedia)Log.i(TAG,"Phone returned inactive before media open")
             observeDirectControl(DirectControlObservation.INACTIVE)
-            stopMedia(settleCapture=true)
+            val kind=when(val reason=j.optString("end_reason")){
+                "idle","provider","failure","scope","fence","privacy","cap" -> reason
+                else -> "explicit"
+            }
+            stopMedia(settleCapture=true,kind=kind)
             owedHere=j.opt("owes")==true
             // Work the Phone still owes this device keeps its control through any end: a reopen is a fresh media with fresh admission. With nothing owed, an end that is no hang-up or idle clears it.
             if(j.opt("owes")==true)authorized=app.settings.value.watchLiveEnabled
@@ -345,6 +375,21 @@ class WatchLiveVoiceRuntime(private val app:WatchApp,private val phone:suspend()
                 framelessControl = options?.opt(WatchDirectLive.FRAMELESS_CONTROL) == true,
             ) else null
             automaticMedia=options?.optBoolean("automatic")==true
+            // Proactive messages also use automatic media. Only Phone knows which opens carry replies.
+            quietFailure=automaticMedia && options?.optBoolean("quiet_failure")==true
+            val trigger = when {
+                automaticMedia -> "automatic"
+                options?.optString("trigger") == "wake" || pendingWakeClaim != null -> "wake"
+                else -> "manual"
+            }
+            val reason = options?.optString("automatic_reason")?.takeIf { it == "report" || it == "reply" }
+            val start = if (automaticMedia) openedAtMs else talkAt ?: openedAtMs
+            talkAt=null
+            failure=null
+            val observation = FieldTrace.current?.let { LiveObservation(DiagOrigin.WATCH, start, now) }
+            observation?.event("live_admitted", "trigger" to trigger, "automatic" to reason)
+            setup=DiagTrace(DiagStage.LIVE_INPUT, observation)
+            observation?.watchStep(WatchLiveSetupStep.ADMISSION_SETUP)
             // Never inferred: the wearer's opt-in, as this Watch holds it, and its current admission. The Phone's word can only take a microphone away.
             val phoneSaidListenOnly=options?.optBoolean("listen_only")==true
             // A phrase already heard keeps its claim and handoff: this media plays and leaves them alone.
@@ -411,7 +456,11 @@ class WatchLiveVoiceRuntime(private val app:WatchApp,private val phone:suspend()
         }
     }
     private fun providerStarted(){
-        if(!callStarted)Log.i(TAG,"session.started direct=$direct")
+        if(!callStarted){
+            setup.live?.milestone("session_started")
+            setup.live?.event("live_started")
+            Log.i(TAG,"session.started direct=$direct")
+        }
         lifetime?.connected(now());callStarted=true
     }
     internal fun isCurrent(token:Long)=authorized&&mediaId!=null&&generation==token
@@ -473,8 +522,9 @@ class WatchLiveVoiceRuntime(private val app:WatchApp,private val phone:suspend()
         Log.i(TAG,"media admitted direct=$direct listen_only=$listenOnly")
         if(!listenOnly)app.voice.coordinator.onBusy();app.stopPlayback("Watch Live owns audio")
         cpu=app.getSystemService(android.os.PowerManager::class.java).newWakeLock(android.os.PowerManager.PARTIAL_WAKE_LOCK,"HermesVoice:watch-live").apply{setReferenceCounted(false);acquire(LiveLifetime.ABSOLUTE_CAP_MS + 60_000L)}
-        connection=app.scope.launch{
-            var step=WatchLiveSetupStep.ROUTE_THREW // R32: the setup step this connection is in, for its one observation
+        val trace=setup
+        connection=app.scope.launch(trace){
+            var step=WatchLiveSetupStep.ROUTE_THREW;trace.live?.watchStep(step) // R32: the setup step this connection is in, for its one observation
             // Inside connect the media names its own Channel step.
             fun at():WatchLiveSetupStep {
                 val adapterStep=media?.setupStep
@@ -512,10 +562,10 @@ class WatchLiveVoiceRuntime(private val app:WatchApp,private val phone:suspend()
                         }
                     }catch(error:Exception){if(isCurrent(token))refuse("Watch audio interruption could not be applied safely; no fallback",WatchLiveSetupStep.ROUTE_LOST,error)}
                 }
-                step=WatchLiveSetupStep.MEDIA_FACTORY
+                step=WatchLiveSetupStep.MEDIA_FACTORY;trace.live?.watchStep(step)
                 val t=mediaFactory();media=t
                 if(focusPaused)t.focusPaused(true)
-                step=WatchLiveSetupStep.MEDIA_SETUP
+                step=WatchLiveSetupStep.MEDIA_SETUP;trace.live?.watchStep(step)
                 if(privateOwned)selectPrivate(outputToken)
                 t.observeActivity{input->app.scope.launch{if(isCurrent(token)){lifetime?.dialogue(now());emit("activity",if(input) "input" else "output")}}}
                 t.observeMicrophone{active->app.scope.launch{if(isCurrent(token)&&!listenOnly){val admitted=active&&!focusPaused;mutable.value=mutable.value.copy(inputActive=admitted);emit("microphone",admitted.toString())}}}
@@ -525,19 +575,21 @@ class WatchLiveVoiceRuntime(private val app:WatchApp,private val phone:suspend()
                 inputHold?.takeUnless{listenOnly}?.let{hold->if(t.holdInput(true)){inputHeld=true;check(emit("input_ready",hold))}}
                 step=WatchLiveSetupStep.CHANNEL_OPEN
                 t.connect({offer->
-                    step=WatchLiveSetupStep.OFFER_NOT_SENT
+                    step=WatchLiveSetupStep.OFFER_NOT_SENT;trace.live?.watchStep(step)
                     val deferred=CompletableDeferred<String>()
                     answer=deferred
                     check(emit("offer",offer))
                     Log.i(TAG,"media offer queued")
-                    step=WatchLiveSetupStep.ANSWER
+                    step=WatchLiveSetupStep.ANSWER;trace.live?.watchStep(step)
                     observeDirectControl(DirectControlObservation.ANSWER_WAITING)
-                    withTimeout(150_000){deferred.await()}
+                    liveWait(LiveBound.WATCH_ANSWER,150_000){deferred.await()}
                 }) { raw ->
                     val receivedAtMs = now()
                     app.scope.launch {
                         if (isCurrent(token)) {
                             if (runCatching { JSONObject(raw).optString("type") }.getOrNull() == "session.started") providerStarted()
+                            if (direct && !callStarted && raw == """{"type":"error"}""")
+                                observeSetup(WatchLiveSetupStep.DIRECT_PEER,java.net.SocketException(),null)
                             if (!direct) emit("event", raw)
                             // The Phone handles the canonical caption or allowed control on its owned call.
                             else for (event in providerEventRelay?.forwardAll(raw, receivedAtMs).orEmpty()) {
@@ -549,14 +601,17 @@ class WatchLiveVoiceRuntime(private val app:WatchApp,private val phone:suspend()
                     }
                 }
                 if(!isCurrent(token)){t.close();return@launch}
-                step=WatchLiveSetupStep.CONNECTED_NOT_SENT
+                step=WatchLiveSetupStep.CONNECTED_NOT_SENT;trace.live?.watchStep(step)
                 check(emit("connected"));if(focusPaused)emit("focus","paused") // R146 F10: a pause from before the stream existed
                 Log.i(TAG,"media connected direct=$direct")
                 mutable.value=mutable.value.copy(pending=false,status=if(listenOnly)LISTEN_ONLY_STATUS else if(privateOwned)"Watch microphone · Phone private Live output" else if(direct)"Watch microphone/speaker · Watch network (direct)" else "Watch microphone/speaker · Phone network relay")
             }catch(c:TimeoutCancellationException){
                 // Our own setup bound, not a caller's Stop: close only this current generation
                 // and settle its accepted handoff even while healthy Phone pings keep arriving.
-                if(isCurrent(token))refuse("Watch Live setup timed out; microphone closed, no automatic retry",at(),c)
+                if(isCurrent(token)) {
+                    if(trace.peerFailed)refuse(networkPathText(at()),at(),java.net.SocketException())
+                    else refuse(timeoutText(at()),at(),c)
+                }
                 throw c
             }catch(c:CancellationException){
                 // Preserve ordinary caller/Task cancellation and stale-generation semantics.
@@ -567,7 +622,7 @@ class WatchLiveVoiceRuntime(private val app:WatchApp,private val phone:suspend()
             catch(error:Exception){if(isCurrent(token)){
                 // A route that refused is the app's own refusal, not an exception.
                 val at=at()
-                if(at==WatchLiveSetupStep.DIRECT_NETWORK)refuse("Watch has no validated internet route (Bluetooth via Phone, Wi-Fi or LTE); direct Watch Live stopped, no Phone audio relay",at)
+                if(at==WatchLiveSetupStep.DIRECT_NETWORK)refuse("Watch Live connection failed while ${DiagLabels.stage(at.stage)}. Watch has no validated internet route (Bluetooth via Phone, Wi-Fi or LTE); direct Watch Live stopped, no Phone audio relay",at)
                 else refuse("Watch Live unavailable: check paired Phone/network, Watch microphone/background permission and audio route; no automatic retry",at,error.takeUnless{at.n in 11..16})
             }}
         }
@@ -575,12 +630,18 @@ class WatchLiveVoiceRuntime(private val app:WatchApp,private val phone:suspend()
     internal fun checkLifetime(){
         lifetime?.grace(app.settings.value.liveIdleSeconds)
         val reason=lifetime?.expired(now())?:return
-        if(reason=="idle"){val muted=mutable.value.muted;emit("suspend");stopMedia(settleCapture=true);mutable.value=WatchLiveState(muted=muted,status="Watch Live idle; replies from its conversations can still resume Live")}
+        if(reason=="idle"){val muted=mutable.value.muted;emit("suspend");stopMedia(settleCapture=true,kind="idle");mutable.value=WatchLiveState(muted=muted,status="Watch Live idle; replies from its conversations can still resume Live")}
         else refuse("Watch Live absolute cost limit reached",WatchLiveSetupStep.COST_LIMIT)
     }
-    private fun emit(op:String,body:String=""):Boolean {
+    private fun networkPathText(step: WatchLiveSetupStep) =
+        "Watch Live connection failed while ${DiagLabels.stage(step.stage)} (network path); no automatic retry"
+
+    private fun timeoutText(step: WatchLiveSetupStep) =
+        "Watch Live setup timed out while ${DiagLabels.stage(step.stage)}; microphone closed, no automatic retry"
+
+    private fun emit(op:String,body:String="",evidence:WatchLiveWire.Refusal?=null):Boolean {
         val i=id?:return false;val m=mediaId?:return false;val e=phoneEpoch?:return false
-        val packet=runCatching{WatchLiveWire.packet(i,m,e,++tx,op,body)}.getOrNull()?:return false
+        val packet=runCatching{WatchLiveWire.packet(i,m,e,++tx,op,body,evidence)}.getOrNull()?:return false
         return outgoing?.trySend(packet)?.isSuccess==true
     }
     /** [step]: where this Watch refusal happened; [error]: the exception that ended it, if one did; [fail]: the type of the app's own refusal. */
@@ -588,7 +649,16 @@ class WatchLiveVoiceRuntime(private val app:WatchApp,private val phone:suspend()
         if(direct)Log.w(TAG,"direct_refusal=${step.name}")
         else Log.w(TAG,"media refused step=$step cause=${error?.javaClass?.simpleName ?: "none"}")
         observeSetup(step,error,fail,refusal=true)
-        emit("refused",message);authorized=false;stopMedia(settleCapture=true);mutable.value=WatchLiveState(status=message)
+        val text = when {
+            callStarted -> message
+            failure?.result?.fail == DiagFail.TIMEOUT -> timeoutText(step)
+            step in listOf(WatchLiveSetupStep.CHANNEL_OPEN, WatchLiveSetupStep.CHANNEL_STREAMS,
+                WatchLiveSetupStep.DIRECT_PEER, WatchLiveSetupStep.DIRECT_REMOTE_DESCRIPTION) &&
+                (error is ApiException || failure?.result?.fail in listOf(DiagFail.DISCONNECTED, DiagFail.IO)) -> networkPathText(step)
+            else -> message
+        }
+        val status = if (quietFailure) "" else text
+        emit("refused",text,failure);authorized=false;stopMedia(settleCapture=true);mutable.value=WatchLiveState(status=status)
     }
     private fun ineligible()=if(app.checkSelfPermission(Manifest.permission.RECORD_AUDIO)!=PackageManager.PERMISSION_GRANTED)DiagFail.AUTH else DiagFail.CANCELLED
     /** R32: a Watch refusal of this media before the Phone relayed its session.started, or a setup bound that elapsed (a cancellation
@@ -606,18 +676,34 @@ class WatchLiveVoiceRuntime(private val app:WatchApp,private val phone:suspend()
         val notAllowed=chain.any{it.javaClass.simpleName=="ForegroundServiceStartNotAllowedException"}
         val typed=error?.let{DiagClassify.of(it)}
         val kind=when{notAllowed->DiagFail.REFUSED;typed!=null->typed.fail;else->fail?:step.fail}
-        val cause=when{notAllowed->DiagCause.REJECTED;typed!=null->typed.cause;kind==DiagFail.AUTH->DiagCause.AUTH;kind==DiagFail.TIMEOUT->DiagCause.TIMEOUT;kind==DiagFail.CANCELLED->DiagCause.CANCELLED;else->DiagCause.LOCAL}
+        val cause=when{notAllowed->DiagCause.REJECTED;typed!=null->typed.cause;kind==DiagFail.AUTH->DiagCause.AUTH;kind==DiagFail.TIMEOUT->DiagCause.TIMEOUT;kind==DiagFail.CANCELLED->DiagCause.CANCELLED;kind==DiagFail.DISCONNECTED->DiagCause.CONNECT;else->DiagCause.LOCAL}
+        val bound=when {
+            kind!=DiagFail.TIMEOUT -> if (setup.peerFailed) setup.expired else LiveBound.NONE
+            step==WatchLiveSetupStep.CONTROL_LEASE -> LiveBound.CONTROL_LEASE
+            step==WatchLiveSetupStep.NOT_ADMITTED -> LiveBound.WATCH_ADMISSION
+            setup.expired!=LiveBound.NONE -> setup.expired
+            else -> LiveBound.CONNECT
+        }
+        val result=DiagClassified(kind,cause,null)
+        failure=WatchLiveWire.Refusal(step.n,step.stage,result,bound)
+        if(!callStarted)setup.live?.failed(step.stage,bound,result,error,step.n)
         app.diag.record(if(callStarted)DiagCode.LIVE_ENDED else DiagCode.LIVE_SETUP_FAILED,DiagOrigin.WATCH,n=step.n,ms=(now()-openedAtMs).coerceAtLeast(0),fail=kind,
             stage=if(callStarted)DiagStage.LIVE_START else step.stage,cause=cause,status=chain.firstNotNullOfOrNull{(it as? ApiException)?.statusCode})
     }
     /** R37: [publish] false only where the caller publishes the call's next busy state in the same turn (a new media's open). */
-    private fun stopMedia(settleCapture:Boolean=false,publish:Boolean=true){
+    private fun stopMedia(settleCapture:Boolean=false,publish:Boolean=true,kind:String="explicit"){
+        if(mediaId!=null)setup.live?.event("live_ended","kind" to when(failure?.step){
+            null -> kind
+            WatchLiveSetupStep.COST_LIMIT.n -> "cap"
+            else -> "failure"
+        },
+            "step" to failure?.step,"fail" to failure?.result?.fail?.wire,"bound" to failure?.bound?.wire)
         observeDirectControl(DirectControlObservation.RETIRED)
         ++generation;awaitingMedia=false;mediaId?.let{retired+=it};mediaId=null
         wakeStartDeadline?.cancel();wakeStartDeadline=null
         guard?.cancel();guard=null;connection?.cancel();connection=null;answer?.cancel();answer=null
         val old=media;media=null;old?.silence();old?.close();route?.close();route=null;lifetime=null
-        outputToken=null;streamId=null;privateOwned=false;direct=false;inputHold=null;inputHeld=false;listenOnly=false;automaticMedia=false;focusPaused=false
+        outputToken=null;streamId=null;privateOwned=false;direct=false;inputHold=null;inputHeld=false;listenOnly=false;automaticMedia=false;quietFailure=false;focusPaused=false
         providerEventRelay = null
         outgoing?.close();outgoing=null;val worker=sender;sender=null
         if(worker!=null)app.scope.launch{withTimeoutOrNull(3000){worker.join()};worker.cancel()}

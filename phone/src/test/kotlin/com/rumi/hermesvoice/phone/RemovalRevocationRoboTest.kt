@@ -53,7 +53,7 @@ class RemovalRevocationRoboTest : PhoneRoboBase() {
         }
     }
     private fun alerts() = app.getSystemService(NotificationManager::class.java).activeNotifications
-        .filter { it.notification.channelId in setOf("reply_arrival", "reply_arrival_quiet") && !it.tag.endsWith("#notice") }
+        .filter { it.notification.channelId in setOf("reply_arrival", "reply_arrival_quiet") && it.replyIdentity?.endsWith("#notice") == false }
     /** The JVM's one consistent record of [thread]'s state and the owner of the monitor it waits for (java.lang.management is on the
      * test JVM, not on the Android compile classpath). */
     private fun blockedBehind(thread: Thread, owner: Thread): Boolean {

@@ -558,7 +558,6 @@ private fun PhoneScreen(model: PhoneViewModel, recognizerAvailable: Boolean, onT
             view.performHapticFeedback(if (android.os.Build.VERSION.SDK_INT >= 30) HapticFeedbackConstants.CONFIRM else HapticFeedbackConstants.LONG_PRESS)
         }
     }
-    val requestBackgroundAnswers = rememberBackgroundRelayRequest(model)
     val goBack: () -> Unit = {
         if (tab != Tab.CONVERSATIONS) {
             // Leaving a fixed entry was never a navigation of the work: a call and its answer follow stay as they were.
@@ -604,7 +603,7 @@ private fun PhoneScreen(model: PhoneViewModel, recognizerAvailable: Boolean, onT
                 model.openFixedReader(it)
                 tab = Tab.CHAT
             })
-            Tab.CHAT -> ChatTab(state, model, chatList, chatFollow, goBack, requestBackgroundAnswers)
+            Tab.CHAT -> ChatTab(state, model, chatList, chatFollow, goBack)
             Tab.SETTINGS -> SettingsTab(state, model, recognizerAvailable)
         }
     }
@@ -676,7 +675,7 @@ internal fun PhoneChrome(
 /**
  * Full-width push-to-talk (a 40dp button inside a 48dp touch target), within the horizontal safe area and above the navigation inset.
  * Above it only what needs the user: why the last action did not happen, and a failure the user must act on while it lasts (device
- * storage, or reply alerts that could not be posted). A request's own Stop and a reply's Play again are in their conversation's chat
+ * storage, or reply alerts that could not be posted). A pending request's Stop is in its conversation's chat
  * ([ConversationVoiceActions]). The one stateful control also ends a preparing or active Phone Live; there is no Live panel.
  */
 @Composable
@@ -738,24 +737,18 @@ internal fun ActionFailure(text: String, tag: String = "action_failure") {
 
 /**
  * One conversation's own voice actions, in its chat: each pending request routed to it, and any not yet routed (it may still go here),
- * with its own Stop; each of its replies whose audio did not play, with Play again and the background-answers action. Drawing them
- * stops, plays, records or sends nothing.
+ * with its own Stop. An empty list occupies no space.
  */
 @Composable
 internal fun ConversationVoiceActions(
     state: PhoneUiState,
     conversation: com.rumi.hermesvoice.core.sessions.OwnedSession,
     onStopPending: (String) -> Unit,
-    onPlayAgain: (com.rumi.hermesvoice.core.voice.VoiceTurnOrchestrator.UnplayedReply) -> Unit,
-    onBackgroundAnswers: () -> Unit,
 ) {
     val pending = state.pending.filter { it.alias == null || it.alias.equals(conversation.alias, ignoreCase = true) }
-    val unplayed = state.unplayed.filter { it.storedSessionId.isEmpty() || it.storedSessionId == conversation.storedSessionId }
-    if (pending.isEmpty() && unplayed.isEmpty()) return
+    if (pending.isEmpty()) return
     Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
         PendingTurnsList(pending, onStopPending)
-        UnplayedRepliesList(unplayed, onPlayAgain)
-        if (unplayed.isNotEmpty()) BackgroundAnswersStatus(state, tag = "unplayed_background", onlyWhenNeeded = true, onTurnOn = onBackgroundAnswers)
     }
 }
 
@@ -777,36 +770,14 @@ internal fun PendingTurnsList(pending: List<PendingTurn>, onStop: (String) -> Un
     }
 }
 
-/** Replies that were received and shown but whose audio did not play, each with a real "Play again" (no text here: the reply is in the conversation). */
-@Composable
-internal fun UnplayedRepliesList(unplayed: List<com.rumi.hermesvoice.core.voice.VoiceTurnOrchestrator.UnplayedReply>, onPlayAgain: (com.rumi.hermesvoice.core.voice.VoiceTurnOrchestrator.UnplayedReply) -> Unit) {
-    if (unplayed.isEmpty()) return
-    Column(Modifier.fillMaxWidth().padding(bottom = 6.dp).testTag("unplayed_replies")) {
-        unplayed.forEachIndexed { index, reply ->
-            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
-                Text(if (reply.origin == VoiceOrigin.WATCH) "A Watch request's reply was not played" else "A reply was not played",
-                    style = MaterialTheme.typography.labelMedium, modifier = Modifier.weight(1f).testTag("unplayed_$index"),
-                    color = MaterialTheme.colorScheme.error)
-                if (reply.playableHere) {
-                    TextButton(onClick = { onPlayAgain(reply) }, modifier = Modifier.testTag("unplayed_play_$index")) { Text("Play again") }
-                } else {
-                    Text("Play it again from the Watch", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.padding(start = 8.dp).testTag("unplayed_unavailable_$index"))
-                }
-            }
-        }
-    }
-}
-
 /**
  * The opt-in for hearing headset answers with this app closed (Android 15+): its honest state and, when it can help, the one action
  * that turns on the existing background relay. A tap on this visible screen is the only thing that asks for it.
  */
 @Composable
-internal fun BackgroundAnswersStatus(state: PhoneUiState, tag: String, onlyWhenNeeded: Boolean, onTurnOn: () -> Unit) {
+internal fun BackgroundAnswersStatus(state: PhoneUiState, tag: String, onTurnOn: () -> Unit) {
     val setup = com.rumi.hermesvoice.core.headset.HeadsetBackground.state(state.useHeadset, state.androidSdk, state.relay, state.relayForeground)
     val text = compactHeadsetBackgroundLine(setup) ?: return
-    if (onlyWhenNeeded && !com.rumi.hermesvoice.core.headset.HeadsetBackground.offersAction(setup)) return
     Column(Modifier.fillMaxWidth()) {
         Text(text, style = MaterialTheme.typography.bodySmall, modifier = Modifier.testTag("${tag}_status"),
             color = if (setup == com.rumi.hermesvoice.core.headset.HeadsetBackgroundState.ACTIVE) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.onSurfaceVariant)
@@ -989,8 +960,7 @@ private fun ConnectionFields(state: PhoneUiState, model: PhoneViewModel, primary
 }
 
 @Composable
-private fun ChatTab(state: PhoneUiState, model: PhoneViewModel, listState: LazyListState, follow: ChatFollow, onBack: () -> Unit,
-                    onBackgroundAnswers: () -> Unit) {
+private fun ChatTab(state: PhoneUiState, model: PhoneViewModel, listState: LazyListState, follow: ChatFollow, onBack: () -> Unit) {
     state.fixedReader?.let { reader ->
         val context = androidx.compose.ui.platform.LocalContext.current
         ChatPane(
@@ -1115,7 +1085,7 @@ private fun ChatTab(state: PhoneUiState, model: PhoneViewModel, listState: LazyL
         onOpenLink = { url -> LinkOpener.open(appContext, url)?.let(model::reportStatus) },
         onOpenMessageAttachment = openMessageAttachment,
         voiceActions = {
-            ConversationVoiceActions(state, selected, model::stopPending, model::playAgain, onBackgroundAnswers)
+            ConversationVoiceActions(state, selected, model::stopPending)
             val captions = PhoneApp.from(appContext).live.visibleCaptions(state.live.chatCaptions, selected.storedSessionId)
             if (state.signedIn) LiveCaptionLines(captions)
         },
@@ -1258,7 +1228,7 @@ internal fun ChatPane(
     onBack: (() -> Unit)? = null,
     listState: LazyListState = remember(sessionKey) { LazyListState() },
     follow: ChatFollow = remember(sessionKey) { ChatFollow() },
-    /** This conversation's own pending-request Stop and Play again rows ([ConversationVoiceActions]), above its composer. */
+    /** This conversation's own pending-request Stop rows ([ConversationVoiceActions]), above its composer. */
     voiceActions: @Composable () -> Unit = {},
     /** A fixed entry: the same rows, scrolling, copy and paging, with no composer. */
     readOnly: Boolean = false,
@@ -1498,7 +1468,9 @@ internal fun SettingsTab(state: PhoneUiState, model: PhoneViewModel, recognizerA
         LaterReplyWindowRow(state, model)
         // Android 12+ needs the Bluetooth permission before a Bluetooth headset can be found or its microphone used; the answer only
         // decides the Bluetooth part (a denied permission is told when a recording falls back to the Phone microphone).
-        val bluetoothPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { }
+        val bluetoothPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {
+            model.bluetoothPermissionChanged()
+        }
         SwitchRow("Use headset", state.useHeadset, tag = "use_headset", help = SettingsHelp.useHeadset(), onChange = { on ->
             model.setUseHeadset(on)
             if (on && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
@@ -1510,7 +1482,7 @@ internal fun SettingsTab(state: PhoneUiState, model: PhoneViewModel, recognizerA
             Text(compactHeadsetControlLine(it), style = MaterialTheme.typography.bodySmall, modifier = Modifier.testTag("headset_control_status"))
         }
         val requestBackgroundAnswers = rememberBackgroundRelayRequest(model)
-        BackgroundAnswersStatus(state, tag = "headset_background", onlyWhenNeeded = false, onTurnOn = requestBackgroundAnswers)
+        BackgroundAnswersStatus(state, tag = "headset_background", onTurnOn = requestBackgroundAnswers)
 
         HorizontalDivider()
         SectionTitle("Voice routing", SettingsHelp.routing())

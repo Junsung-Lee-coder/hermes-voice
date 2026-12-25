@@ -12,6 +12,7 @@ import android.os.SystemClock
 import com.rumi.hermesvoice.core.HermesPlaybackException
 import com.rumi.hermesvoice.core.HermesPlaybackTransientException
 import com.rumi.hermesvoice.core.SpokenAudio
+import com.rumi.hermesvoice.core.diag.FieldTrace
 import com.rumi.hermesvoice.core.headset.HeadsetDevices
 import com.rumi.hermesvoice.core.headset.HeadsetText
 import com.rumi.hermesvoice.core.headset.MicPlan
@@ -191,6 +192,12 @@ class PhoneSpeakerSink(
             else -> "mp3"
         }
         val bound = cue.headset
+        // Only fixed codes cross the trace boundary. Keep the original exception and retry semantics.
+        fun failure(detail: String, reason: String, transient: Boolean = false): HermesPlaybackException {
+            if (bound != null) FieldTrace.current?.clip("headset_play_failed", cue.turnId, cue.sequence,
+                "role" to cue.role.name.lowercase(), "origin" to cue.origin.name.lowercase(), "reason" to reason)
+            return if (transient) HermesPlaybackTransientException(detail) else HermesPlaybackException(detail)
+        }
         val file = File(context.cacheDir, "hv-${cue.turnId.hashCode().toUInt()}-${cue.sequence}${if (cue.part > 0) "-p${cue.part}" else ""}.$extension")
         withContext(Dispatchers.IO) { file.writeBytes(audio.bytes) }
         val attributes = AudioAttributes.Builder()
@@ -220,16 +227,16 @@ class PhoneSpeakerSink(
                 try {
                     suspendCancellableCoroutine { continuation ->
                         if (bound != null && devices.outputs().none { it.sameDevice(bound) }) {
-                            continuation.resumeWithException(HermesPlaybackException(HeadsetText.PLAYBACK_LOST))
+                            continuation.resumeWithException(failure(HeadsetText.PLAYBACK_LOST, "headset_lost"))
                             return@suspendCancellableCoroutine
                         }
                         val created = players.create(attributes)
                         player = created
                         // [transient]: nothing was heard and the output is still there, so asking again can work (see AudioFailureClassifier).
-                        fun fail(detail: String, transient: Boolean = false) {
+                        fun fail(detail: String, reason: String, transient: Boolean = false) {
                             if (!continuation.isActive) return
                             closePlayer(stop = true)
-                            continuation.resumeWithException(if (transient) HermesPlaybackTransientException(detail) else HermesPlaybackException(detail))
+                            continuation.resumeWithException(failure(detail, reason, transient))
                         }
                         continuation.invokeOnCancellation {
                             if (Looper.myLooper() == Looper.getMainLooper()) closePlayer(stop = true) else main.post { closePlayer(stop = true) }
@@ -238,15 +245,15 @@ class PhoneSpeakerSink(
                             .setAudioAttributes(attributes)
                             .setOnAudioFocusChangeListener { change ->
                                 if ((change == AudioManager.AUDIOFOCUS_LOSS || change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT) && continuation.isActive) {
-                                    fail("phone playback stopped: audio focus lost")
+                                    fail("phone playback stopped: audio focus lost", "focus_lost")
                                 }
                             }.build()
                         focus = request
                         if (audioManager.requestAudioFocus(request) != AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
                             closePlayer(stop = false)
                             // Android 15 (target 35) grants focus only to the top app or a foreground service: retrying that never helps.
-                            if (focusEligible()) continuation.resumeWithException(HermesPlaybackTransientException("phone playback refused: audio focus denied"))
-                            else continuation.resumeWithException(HermesPlaybackException(HeadsetText.BACKGROUND_FOCUS))
+                            if (focusEligible()) continuation.resumeWithException(failure("phone playback refused: audio focus denied", "focus_denied", transient = true))
+                            else continuation.resumeWithException(failure(HeadsetText.BACKGROUND_FOCUS, "background_focus"))
                             return@suspendCancellableCoroutine
                         }
                         var started = false
@@ -255,26 +262,26 @@ class PhoneSpeakerSink(
                         // watched for as long as it plays: any other route, a missing one or the output going away ends it, muted.
                         fun evaluate() {
                             if (bound == null || !continuation.isActive || closed) return
-                            if (devices.outputs().none { it.sameDevice(bound) }) return fail(HeadsetText.PLAYBACK_LOST)
+                            if (devices.outputs().none { it.sameDevice(bound) }) return fail(HeadsetText.PLAYBACK_LOST, "headset_lost")
                             val routed = created.routedDeviceId()
-                            if (routed != null && routed != bound.id) return fail(HeadsetText.PLAYBACK_UNROUTED, transient = !confirmed)
-                            if (confirmed && routed == null) return fail(HeadsetText.PLAYBACK_UNROUTED)
+                            if (routed != null && routed != bound.id) return fail(HeadsetText.PLAYBACK_UNROUTED, "route_mismatch", transient = !confirmed)
+                            if (confirmed && routed == null) return fail(HeadsetText.PLAYBACK_UNROUTED, "unrouted")
                             if (confirmed || !started || routed == null) return
                             confirmed = true
                             deadline?.let { main.removeCallbacks(it) }
                             tick?.let { main.removeCallbacks(it) }
-                            if (devices.mediaSilent()) return fail(HeadsetText.VOLUME_ZERO)
-                            if (cue.beforeOffer?.invoke() == false) return fail("audio offer revoked")
-                            if (runCatching { created.setMuted(false) }.isFailure) fail(HeadsetText.PLAYBACK_UNROUTED)
+                            if (devices.mediaSilent()) return fail(HeadsetText.VOLUME_ZERO, "volume_zero")
+                            if (cue.beforeOffer?.invoke() == false) return fail("audio offer revoked", "revoked")
+                            if (runCatching { created.setMuted(false) }.isFailure) fail(HeadsetText.PLAYBACK_UNROUTED, "unrouted")
                         }
                         if (bound != null) {
-                            if (runCatching { created.setMuted(true) }.isFailure) return@suspendCancellableCoroutine fail(HeadsetText.PLAYBACK_UNROUTED)
-                            if (!created.setPreferredDevice(bound.id)) return@suspendCancellableCoroutine fail(HeadsetText.PLAYBACK_UNROUTED, transient = true)
+                            if (runCatching { created.setMuted(true) }.isFailure) return@suspendCancellableCoroutine fail(HeadsetText.PLAYBACK_UNROUTED, "unrouted")
+                            if (!created.setPreferredDevice(bound.id)) return@suspendCancellableCoroutine fail(HeadsetText.PLAYBACK_UNROUTED, "route_rejected", transient = true)
                             watch = devices.watch { evaluate() }
                             // It may have gone between the first check and the watch.
-                            if (devices.outputs().none { it.sameDevice(bound) }) return@suspendCancellableCoroutine fail(HeadsetText.PLAYBACK_LOST)
-                            routeWatch = runCatching { created.watchRoute({ evaluate() }, { fail(HeadsetText.PLAYBACK_LOST) }) }.getOrNull()
-                                ?: return@suspendCancellableCoroutine fail(HeadsetText.PLAYBACK_UNROUTED)
+                            if (devices.outputs().none { it.sameDevice(bound) }) return@suspendCancellableCoroutine fail(HeadsetText.PLAYBACK_LOST, "headset_lost")
+                            routeWatch = runCatching { created.watchRoute({ evaluate() }, { fail(HeadsetText.PLAYBACK_LOST, "headset_lost") }) }.getOrNull()
+                                ?: return@suspendCancellableCoroutine fail(HeadsetText.PLAYBACK_UNROUTED, "unrouted")
                             // A loss delivered while the subscription was being made already ended it: nothing may start after it.
                             if (closed || !continuation.isActive) return@suspendCancellableCoroutine
                             val poll = object : Runnable {
@@ -285,7 +292,7 @@ class PhoneSpeakerSink(
                             }
                             tick = poll
                             main.postDelayed(poll, ROUTE_POLL_MS)
-                            val limit = Runnable { if (!confirmed) fail(HeadsetText.PLAYBACK_UNROUTED, transient = true) }
+                            val limit = Runnable { if (!confirmed) fail(HeadsetText.PLAYBACK_UNROUTED, "route_timeout", transient = true) }
                             deadline = limit
                             main.postDelayed(limit, ROUTE_CONFIRM_MS)
                         }
@@ -295,7 +302,7 @@ class PhoneSpeakerSink(
                                 if (bound == null && authorize != null) {
                                     created.playAuthorized(file.absolutePath,
                                         { continuation.isActive && !closed && authorize() },
-                                        { fail("audio offer revoked") }, onStarted, onCompleted, onError)
+                                        { fail("audio offer revoked", "revoked") }, onStarted, onCompleted, onError)
                                 } else created.play(file.absolutePath, onStarted, onCompleted, onError)
                             }
                             startPlayer(onStarted = {
@@ -304,7 +311,7 @@ class PhoneSpeakerSink(
                             }, onCompleted = {
                                 if (bound != null && !confirmed && continuation.isActive) {
                                     // Finished before the personal output was ever proven: nothing was audible, so it did not play.
-                                    fail(HeadsetText.PLAYBACK_UNROUTED, transient = true)
+                                    fail(HeadsetText.PLAYBACK_UNROUTED, "unrouted", transient = true)
                                 } else {
                                     closePlayer(stop = false)
                                     if (continuation.isActive) {
@@ -316,13 +323,14 @@ class PhoneSpeakerSink(
                                 closePlayer(stop = false)
                                 if (continuation.isActive) {
                                     val message = "phone playback error $what/$extra"
-                                    continuation.resumeWithException(if (transientPlayerError(what, extra)) HermesPlaybackTransientException(message) else HermesPlaybackException(message))
+                                    continuation.resumeWithException(failure(message, "player_error", transientPlayerError(what, extra)))
                                 }
                             })
                         } catch (error: Exception) {
                             closePlayer(stop = false)
                             val message = "phone playback failed: ${error.javaClass.simpleName}"
-                            continuation.resumeWithException(if (error is java.io.IOException) HermesPlaybackTransientException(message) else HermesPlaybackException(message))
+                            val io = error is java.io.IOException
+                            continuation.resumeWithException(failure(message, if (io) "player_io" else "player_error", transient = io))
                         }
                     }
                 } finally {

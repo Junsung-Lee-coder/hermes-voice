@@ -3,9 +3,15 @@ package com.rumi.hermesvoice.phone
 import android.Manifest
 import android.content.Context
 import android.media.AudioDeviceInfo
+import com.google.android.gms.tasks.TaskCompletionSource
 import com.google.android.gms.tasks.Tasks
 import com.google.android.gms.wearable.*
+import com.rumi.hermesvoice.core.VoiceOrigin
+import com.rumi.hermesvoice.core.diag.DiagCause
+import com.rumi.hermesvoice.core.diag.DiagClassified
 import com.rumi.hermesvoice.core.diag.DiagCode
+import com.rumi.hermesvoice.core.diag.DiagFail
+import com.rumi.hermesvoice.core.diag.LiveBound
 import com.rumi.hermesvoice.core.diag.DiagStage
 import com.rumi.hermesvoice.core.headset.AudioEndpoint
 import com.rumi.hermesvoice.core.headset.HeadsetDevices
@@ -15,7 +21,9 @@ import com.rumi.hermesvoice.core.live.WatchRelayAudio
 import com.rumi.hermesvoice.core.settings.WatchSettings
 import com.rumi.hermesvoice.phone.live.PHONE_LIVE_DIAGNOSTICS_TAG
 import com.rumi.hermesvoice.phone.live.PHONE_LIVE_TAG
+import com.rumi.hermesvoice.phone.live.LiveDebtKey
 import io.mockk.*
+import kotlinx.coroutines.runBlocking
 import org.json.JSONObject
 import org.junit.*
 import org.junit.Assert.*
@@ -53,6 +61,7 @@ class WatchDirectSessionR42RoboTest : PhoneRoboBase() {
     @Volatile private var sessionCode = 200
     @Volatile private var headsetPresent = false
     private lateinit var channels: ChannelClient
+    private lateinit var initialSession: String
     private var open: WatchLiveWire.Packet? = null
     private var seq = 0L
 
@@ -107,7 +116,7 @@ class WatchDirectSessionR42RoboTest : PhoneRoboBase() {
     private fun status() = app.live.state.value.status
     private fun ops(op: String) = packets.filter { it.op == op }
     private fun start(direct: Boolean = true, control: String = "direct-control") {
-        if (open == null) conversation("alpha")
+        if (open == null) initialSession = conversation("alpha")
         packets.clear(); seq = 0L
         app.liveWatch.receive("watch-node", JSONObject().put("v", 1).put("id", control).put("op", "start").put("probe", "p").apply { if (direct) put("direct", true) }.toString().toByteArray())
         assertTrue("the Phone opened this Watch call's media", await { packets.any { it.op == "open" } }); open = packets.last { it.op == "open" }
@@ -292,14 +301,124 @@ class WatchDirectSessionR42RoboTest : PhoneRoboBase() {
         assertEquals("the late input transcript reached nothing", "", app.live.state.value.input)
     }
 
+    @Test fun heartbeatBeforeAnswerIsATypedLinkTimeout() {
+        start()
+        watchAlive = false
+        idle(6000); settle()
+        assertTrue(await { !app.live.active })
+        val failure = app.diagnostics.log.snapshot().single { it.code == DiagCode.LIVE_SETUP_FAILED }
+        assertEquals("timeout", failure.fail?.wire)
+        assertEquals(10010, failure.n)
+        assertEquals(DiagStage.LIVE_RELAY, failure.stage)
+        assertTrue(status(), status().startsWith("Live setup timed out while setting up the Watch relay"))
+        assertTrue(sessions.isEmpty())
+    }
+
+    @Test fun typedDirectRefusalAfterConnectedIsObservedOnceBeforeSessionStart() {
+        val rows = capturePhoneTrace {
+            answered(); incoming("connected"); settle()
+            assertTrue(app.live.active && !app.live.state.value.started)
+            val p = open!!
+            val evidence = WatchLiveWire.Refusal(32, DiagStage.LIVE_RELAY,
+                DiagClassified(DiagFail.TIMEOUT, DiagCause.TIMEOUT, null), LiveBound.CONTROL_LEASE)
+            val packet = WatchLiveWire.packet(p.id, p.media, p.epoch, ++seq, "refused", "Phone control lease expired", evidence)
+            repeat(2) { app.liveWatch.receive("watch-node", packet) }
+            assertTrue(await { !app.live.active })
+        }
+        val failure = app.diagnostics.log.snapshot().single { it.code == DiagCode.LIVE_SETUP_FAILED }
+        assertEquals(32, failure.n)
+        assertEquals(DiagFail.TIMEOUT, failure.fail)
+        assertEquals(DiagCause.TIMEOUT, failure.cause)
+        assertEquals("control_lease", rows.single { it.getString("ev") == "live_setup_failed" }.getString("bound"))
+    }
+
+    @Test fun heartbeatAfterConnectedBeforeSessionStartBelongsOnlyToTheCurrentMedia() {
+        val rows = capturePhoneTrace {
+            start()
+            val old = open!!
+            app.live.end(); settle()
+            watchAlive = false // the old peer must not advance the new call's packet sequence in pump()
+            start(control = "next-control")
+            incoming("connected"); settle()
+            assertTrue(app.live.active && !app.live.state.value.started)
+            val late = WatchLiveWire.packet(old.id, old.media, old.epoch, 1, "refused", "old refusal")
+            app.liveWatch.receive("watch-node", late); settle()
+            assertTrue(app.diagnostics.log.snapshot().none { it.code == DiagCode.LIVE_SETUP_FAILED })
+            idle(6000); settle()
+            assertFalse(app.live.active)
+        }
+        val failure = app.diagnostics.log.snapshot().single { it.code == DiagCode.LIVE_SETUP_FAILED }
+        assertEquals(10010, failure.n)
+        assertEquals("timeout", failure.fail?.wire)
+        assertEquals("timeout", failure.cause?.wire)
+        assertEquals("heartbeat", rows.single { it.getString("ev") == "live_setup_failed" }.getString("bound"))
+    }
+
     @Test fun P11_aWatchThatStopsAnsweringEndsTheDirectCallOnThePhone() {
         running(); incoming("microphone", "true")
         assertTrue(await { app.live.state.value.listening })
         watchAlive = false; idle(6000); settle() // the Watch's own pings stop: no packet for more than five seconds
         assertTrue("the Phone ends the call itself", await { !app.live.active })
         assertTrue(status(), status().contains("Watch stopped answering"))
+        assertEquals("timeout", app.diagnostics.log.snapshot().last { it.code == DiagCode.LIVE_ENDED }.fail?.wire)
         assertTrue("the Watch media was told to stop", ops("silence").isNotEmpty())
         assertEquals(1, sessions.size); assertNoPhoneMedia()
+    }
+
+    @Test fun failedDirectReportTasksCanSpendOnlyTwoAutomaticCalls() = silentDirectTasks(pending = false)
+    @Test fun pendingDirectReportTasksSpendOneCallEachAndLateSuccessCannotSettle() = silentDirectTasks(pending = true)
+
+    private fun silentDirectTasks(pending: Boolean) {
+        running()
+        assertTrue(await { app.live.state.value.ready })
+        val session = initialSession
+        val scope = requireNotNull(app.bodyScope())
+        val key = LiveDebtKey(scope, session, VoiceOrigin.WATCH, "watch-node")
+        app.live.bindSession(session)
+        assertTrue(await { app.live.state.value.boundSessionId == session })
+        app.live.end(kind = "idle", confirmed = true)
+        val messages = Wearable.getMessageClient(app)
+        val attempts = CopyOnWriteArrayList<TaskCompletionSource<Int>>()
+        every { messages.sendMessage(any(), any(), any()) } answers {
+            val p = WatchLiveWire.parse(thirdArg<ByteArray>())
+            if (p != null) packets += p
+            if (p?.op == "send" && JSONObject(p.body).optString("type") == "session.commentary.append" &&
+                JSONObject(p.body).optString("content").contains("direct-final")) {
+                val task = TaskCompletionSource<Int>()
+                attempts += task
+                if (!pending) task.setException(IllegalStateException("synthetic task failure"))
+                task.task
+            } else Tasks.forResult(1)
+        }
+        fake.injectFinalRow(session, "direct-final", 1_800_000_000.0, "direct-uid")
+        val history = runBlocking { app.wiring().core.sessions.history(session) }
+        val row = history.messages.single { it.messageUid == "direct-uid" }.rowId
+        val identity = requireNotNull(app.outputHandoff.identity(scope, session, row, "direct-uid"))
+        app.live.follow.page(scope, history, app.live.clockNow())
+        repeat(2) { index ->
+            assertTrue(await { ops("open").size == index + 2 })
+            open = ops("open").last()
+            seq = 0
+            assertTrue(app.live.automaticCall)
+            incoming("offer", WATCH_OFFER)
+            assertTrue(await { ops("answer").any { it.media == open!!.media } })
+            incoming("connected"); incoming("event", started())
+            assertTrue(await { attempts.size == index + 1 })
+            if (pending) {
+                app.live.end(kind = "provider", confirmed = true)
+                attempts[index].setResult(1)
+            }
+        }
+        assertTrue(await { !app.live.active })
+        app.live.follow.page(scope, history, app.live.clockNow())
+        app.live.follow.foreground(); settle()
+        assertTrue(app.live.canReopenWatch("watch-node"))
+        assertFalse(app.live.active)
+        assertEquals(3, ops("open").size)
+        assertEquals(2, attempts.size)
+        assertTrue(row in app.live.follow.rowsOwed(key))
+        assertFalse(app.outputHandoff.told(identity))
+        assertNoPhoneMedia()
     }
 
     @Test fun P12_aProviderCommandBurstBeyondTheBoundIsBackpressureNeverAnEndOrASequenceGap() {

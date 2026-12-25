@@ -5,7 +5,8 @@ import com.rumi.hermesvoice.core.headset.EndpointType
 import com.rumi.hermesvoice.core.headset.HeadsetDevices
 import com.rumi.hermesvoice.core.headset.HeadsetPolicy
 import com.rumi.hermesvoice.core.headset.MicChoice
-import com.rumi.hermesvoice.core.headset.WristWatchEndpoint
+import com.rumi.hermesvoice.core.headset.BluetoothHeadset
+import com.rumi.hermesvoice.core.headset.BluetoothHeadset.DeviceClass
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Test
@@ -26,7 +27,9 @@ class WristWatchHeadsetPolicyTest {
         override fun inputs() = inputs
         override fun watch(onChange: () -> Unit) = AutoCloseable {}
         override fun headsetExclusions(endpoints: List<AudioEndpoint>) = endpoints
-            .filter { WristWatchEndpoint.basis(it, nodes, isWristWatch) != null }.toSet()
+            .filter { endpoint ->
+                BluetoothHeadset.classify(endpoint, nodes) { if (isWristWatch(it)) DeviceClass.WRIST_WATCH else DeviceClass.UNKNOWN }?.excluded == true
+            }.toSet()
     })
 
     @Test fun wristWatchClassExcludesItsOutputAndItsMicrophone() {
@@ -68,10 +71,10 @@ class WristWatchHeadsetPolicyTest {
     @Test fun hiddenOrInvalidAddressesCanOnlyMatchByNodeName() {
         for (address in listOf("", "02:00:00:00:00:00", "00:00:00:00:00:00", "redacted")) {
             val masked = watchOutput.copy(address = address)
-            assertNull(WristWatchEndpoint.basis(masked, emptySet()) { error("Bluetooth class lookup") })
-            assertEquals(WristWatchEndpoint.Basis.NODE, WristWatchEndpoint.basis(masked, setOf("Galaxy Watch")) { error("Bluetooth class lookup") })
+            assertNull(BluetoothHeadset.classify(masked, emptySet()) { error("Bluetooth class lookup") }?.watch)
+            assertEquals(BluetoothHeadset.WatchBasis.NODE, BluetoothHeadset.classify(masked, setOf("Galaxy Watch")) { error("Bluetooth class lookup") }?.watch)
         }
-        assertNull(WristWatchEndpoint.basis(watchOutput.copy(name = " "), setOf("")) { false })
+        assertNull(BluetoothHeadset.classify(watchOutput.copy(name = " "), setOf("")) { DeviceClass.OTHER }?.watch)
     }
 
     @Test fun useHeadsetOffReturnsNormalEvenWithEligibleEarbuds() {

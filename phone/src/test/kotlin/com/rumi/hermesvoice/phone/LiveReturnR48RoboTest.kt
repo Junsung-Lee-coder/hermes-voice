@@ -302,6 +302,50 @@ class LiveReturnR48RoboTest : PhoneRoboBase() {
         assertEquals(0, fake.rawPrompts.size)
     }
 
+    @Test fun refusedReopenAfterFailedRoutingPostsOnlyAGenericRequestNotice() {
+        shadowOf(app).grantPermissions(Manifest.permission.POST_NOTIFICATIONS)
+        worker("alpha")
+        val m = ready(watch)
+        fake.liveRouterBehavior = "hold"
+        fake.liveRouter = { prompt -> routed += prompt; "not a decision" }
+        request(m)
+        routerHeld()
+        hangUp(watch)
+        app.live.admission = { throw IllegalStateException("synthetic OS refusal") }
+        fake.liveRouterBehavior = "start_first"
+        finishRouter()
+        val manager = app.getSystemService(android.app.NotificationManager::class.java)
+        assertTrue(await { manager.activeNotifications.any { it.id == ReplyAlertNotifier.LIVE_NOTICE_ID } })
+        app.live.onForeground(); settle()
+        val notice = manager.activeNotifications.single { it.id == ReplyAlertNotifier.LIVE_NOTICE_ID }
+        assertTrue(notice.tag?.startsWith("request-") == true)
+        assertEquals(ReplyAlertNotifier.NOT_SUBMITTED,
+            notice.notification.extras.getCharSequence(android.app.Notification.EXTRA_TEXT).toString())
+        assertEquals(0, fake.rawPrompts.size)
+        assertEquals(1, media.size)
+    }
+
+    @Test fun refusedClarificationDoesNotReportSubmissionFailure() {
+        shadowOf(app).grantPermissions(Manifest.permission.POST_NOTIFICATIONS)
+        worker("alpha")
+        val m = ready()
+        fake.liveRouterBehavior = "hold"
+        decide(ask("Which conversation?"))
+        request(m)
+        routerHeld()
+        hangUp()
+        var attempts = 0
+        app.live.admission = { attempts++; throw IllegalStateException("synthetic OS refusal") }
+        fake.liveRouterBehavior = "start_first"
+        finishRouter()
+        assertTrue(await { attempts == 1 && !app.live.active })
+        settle()
+        assertTrue(app.getSystemService(android.app.NotificationManager::class.java).activeNotifications.none {
+            it.id == ReplyAlertNotifier.LIVE_NOTICE_ID
+        })
+        assertEquals(0, fake.rawPrompts.size)
+    }
+
     // Nothing owed: nothing wakes.
     @Test fun N1_finishedWorkThenHangupHearsTheSessionsNextReply() {
         val alpha = worker("alpha")
@@ -341,6 +385,63 @@ class LiveReturnR48RoboTest : PhoneRoboBase() {
         assertEquals(1, media.size)
         finish(alpha, "u1")
         woken()
+    }
+
+    @Test fun anImmediateCanonicalFinalWithALostReceiptReturnsOnceOnANewCall() = immediateFinal(ack = false)
+    @Test fun anAcknowledgedImmediateCanonicalFinalDoesNotReopenLive() = immediateFinal(ack = true)
+    @Test fun anImmediateCanonicalFinalHeardWithoutItsReceiptDoesNotReopenLive() = immediateFinal(ack = false, heard = true)
+
+    private fun immediateFinal(ack: Boolean, heard: Boolean = false) {
+        val settled = ack || heard
+        val alpha = holding("alpha")
+        val m = ready()
+        decide(route("alpha", "회의록을 요약해 줘"))
+        request(m)
+        assertTrue(said(m, "accepted", "d1"))
+        assertTrue(await { fake.heldTurns.containsKey(alpha) &&
+            app.live.follow.noticesFor(app.bodyScope(), phone, null, app.live.callIdentity(), false).isEmpty() })
+        m.acks = ack
+        val payload = fake.heldTurns.getValue(alpha).events.single { it.first == "message.complete" }.second!!
+        val row = fake.rows.getValue(alpha).messages.size + 1L
+        payload.put("message_uid", "delivered").put("persisted_turn", JSONObject()
+            .put("final_assistant_row_id", row).put("complete", true))
+        // Let the completion name the row before polling can project it as history.
+        fake.finishHeldTurnWithoutCommit(alpha)
+        assertTrue(said(m, "alpha-done", "d1"))
+        if (heard) m.assistant("alpha-done. ")
+        fake.injectFinalRow(alpha, "alpha-done", 1_800_000_000.0, "delivered")
+        assertEquals(row, fake.rows.getValue(alpha).messages.last().getLong("id"))
+        val identity = requireNotNull(app.outputHandoff.identity(app.bodyScope(), alpha, row, "delivered"))
+        recover(); app.live.checkLifetime(); settle()
+        fun recorded(field: String): Boolean {
+            val leases = JSONObject(requireNotNull(app.localStore.getString("live_returns_v1"))).getJSONArray("leases")
+            return (0 until leases.length()).any { index ->
+                val lease = leases.getJSONObject(index)
+                val ids = lease.getJSONArray(field)
+                lease.optString("session") == alpha && (0 until ids.length()).any { ids.getLong(it) == row }
+            }
+        }
+        assertEquals(!settled, recorded("owed"))
+        assertFalse(recorded("suppressed_rows"))
+        assertFalse(recorded("in_flight"))
+        assertEquals("the output record waits for the receipt while the call can still get it", ack, app.outputHandoff.told(identity))
+        val first = m.comments().single { it.getString("content").contains("alpha-done") }
+        hangUp()
+        if (settled) assertTrue("heard and never confirmed: recorded when the call ended", app.outputHandoff.told(identity))
+        if (!settled) {
+            woken()
+            val next = media.last()
+            assertTrue(said(next, "alpha-done"))
+            assertTrue("the resumed report needs its own output", await { app.outputHandoff.told(identity) })
+            val second = next.comments().single { it.getString("content").contains("alpha-done") }
+            assertTrue(second.isNull("delegation_id"))
+            assertNotEquals(first.getString("event_id"), second.getString("event_id"))
+            hangUp()
+        }
+        recover(); app.live.onForeground(); settle()
+        assertEquals(if (settled) 1 else 2, media.size)
+        assertEquals(media.size, media.sumOf { call -> call.comments().count { it.getString("content").contains("alpha-done") } })
+        assertEquals(1, fake.rawPrompts.size)
     }
 
     // Duplicates, order, independent obligations.
@@ -424,19 +525,21 @@ class LiveReturnR48RoboTest : PhoneRoboBase() {
         return alpha
     }
     private fun noWake(alpha: String) { finish(alpha, "u1"); recover(); settle(); assertEquals(1, media.size); assertFalse(app.live.active); assertEquals(1, fake.rawPrompts.size) }
-    @Test fun R8_anOwedHandoffLiveCannotReopenForIsAlertedInPlainWords() {
+    @Test fun R8_aRefusedReopenHasNoWarningOrFailureAlert() {
         holding("alpha")
         val m = ready(); m.acks = false
         decide(route("alpha", "회의록을 요약해 줘"))
         request(m)
         assertTrue(said(m, "accepted", "d1"))
         shadowOf(app).grantPermissions(Manifest.permission.POST_NOTIFICATIONS)
-        app.live.admission = { throw SecurityException("synthetic OS refusal") }
+        var attempts = 0
+        app.live.admission = { attempts++; throw SecurityException("synthetic OS refusal") }
         hangUp()
-        assertTrue("truthful: ${app.live.state.value.status}", await { app.live.state.value.status.contains("saved") })
+        assertTrue(await { attempts == 1 && !app.live.active })
+        assertTrue(app.live.state.value.status.isBlank()); assertFalse(app.live.state.value.endFailed)
         assertEquals(1, media.size)
         val posted = shadowOf(app.getSystemService(android.app.NotificationManager::class.java)).allNotifications.map { it.extras.getCharSequence(android.app.Notification.EXTRA_TEXT).toString() }
-        assertTrue(posted.toString(), posted.any { it.contains("handed to alpha") })
+        assertFalse(posted.any { it.contains("handed to alpha") })
         assertFalse(posted.toString(), posted.any { it.contains("Tell the user") })
     }
     @Test fun W1_workCancelledAfterHangupWakesNothingAndLeavesNothingBehind() {
@@ -517,11 +620,24 @@ class LiveReturnR48RoboTest : PhoneRoboBase() {
         assertFalse(app.phoneMic.occupied); assertEquals(0, fake.speakRequests.get())
     }
     @Test fun R5_anOsRefusalKeepsTextWithNoRetryLoop() {
+        shadowOf(app).grantPermissions(Manifest.permission.POST_NOTIFICATIONS)
         val alpha = held()
-        app.live.admission = { throw IllegalStateException("synthetic OS background admission refusal") }
+        var attempts = 0
+        app.live.admission = { attempts++; throw IllegalStateException("synthetic OS background admission refusal") }
+        // finishHeldTurn stamps only the history row. This is one identifiable reply,
+        // unlike R54's independent ID-less completion and equal-text history row.
+        assertTrue(await { fake.heldTurns.containsKey(alpha) })
+        fake.heldTurns.getValue(alpha).events.single { it.first == "message.complete" }.second!!.put("message_uid", "u1")
         finish(alpha, "u1")
-        assertTrue(await { app.live.state.value.status.contains("saved") || app.live.state.value.status.contains("refused") })
+        assertTrue(await { attempts == 1 && !app.live.active })
+        assertTrue(app.live.state.value.status.isBlank())
         settle(); recover(); settle()
+        val history = kotlinx.coroutines.runBlocking { app.wiring().core.sessions.history(alpha, 30) }
+        assertEquals("alpha-done", history.messages.single { it.final && it.messageUid == "u1" }.text)
+        assertTrue(app.getSystemService(android.app.NotificationManager::class.java).activeNotifications.none {
+            it.id == ReplyAlertNotifier.LIVE_NOTICE_ID
+        })
+        assertEquals(1, attempts)
         assertEquals(1, media.size); assertFalse(app.phoneMic.occupied); assertEquals(1, fake.rawPrompts.size)
     }
     @Test fun R6_aDeclinedHoldDuringThePassStillSubmitsNothing() {

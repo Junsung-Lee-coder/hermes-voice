@@ -466,12 +466,14 @@ class WakeDeviceController(
         requestArm(source)
     }
 
-    fun onResults(generation: Long, hypotheses: List<String>, final: Boolean): Unit = step {
+    fun onResults(generation: Long, hypotheses: List<String>, final: Boolean, segment: Boolean = false): Unit = step {
         if (!enabledHere) return@step
-        // Claim the episode at the first leading wake phrase, before anything is recorded or sent.
-        if (arbitrated && claim == null && generation == this.generation && window.listening &&
+        // Claim the episode at the first leading wake phrase, before anything is recorded or sent. A result the window
+        // is about to discard claims nothing: the other device may still answer the phrase. Both decide at one instant.
+        val now = clock()
+        if (arbitrated && claim == null && generation == this.generation && window.accepts(final || segment, now) &&
             hypotheses.any { WakePhrasePatterns.leadingRequest(settings.wakePatterns, it) != null }) beginClaim()
-        window.onResults(generation, hypotheses, final, settings.wakePatterns)
+        window.onResults(generation, hypotheses, final, settings.wakePatterns, segment, now)
     }
 
     /** The Phone's answer to a claim or renewal. Answers about any other claim are ignored. */
@@ -504,6 +506,10 @@ class WakeDeviceController(
         acceptedWithCharging = false
         if (sent) forgetClaim() else releaseClaim()
     }
+
+    fun onSpeech(generation: Long, speaking: Boolean): Unit = step { window.onSpeech(generation, speaking) }
+
+    fun onSegmentedEnd(generation: Long): Unit = step { window.onSegmentedEnd(generation) }
 
     fun onError(generation: Long, code: Int): Unit = step { window.onError(generation, code) }
 

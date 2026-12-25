@@ -59,8 +59,8 @@ class CallerClosureWatchWireRoboTest {
         fun hasReceipt(field:String)=sent.any{it.first=="/hv/v1/finals/receipt"&&JSONObject(String(it.second)).optJSONArray(field)?.toString()?.contains(identity)==true}
         try{
             deliver();val manager=app.getSystemService(NotificationManager::class.java)
-            await("actual Watch notifier posts the emitted final"){manager.activeNotifications.any{it.tag==identity}}
-            val notification=manager.activeNotifications.single{it.tag==identity}.notification
+            await("actual Watch notifier posts the emitted final"){manager.activeNotifications.any{it.replyIdentity==identity}}
+            val notification=manager.activeNotifications.single{it.replyIdentity==identity}.notification
             assertEquals(ReplyAlertContent.QUIET_CHANNEL_ID,notification.channelId)
             assertNull(notification.sound);assertNull(notification.vibrate)
             assertEquals(0,notification.defaults and (Notification.DEFAULT_SOUND or Notification.DEFAULT_VIBRATE))
@@ -69,8 +69,8 @@ class CallerClosureWatchWireRoboTest {
             assertFalse(hasReceipt("read"));assertFalse(saved()!!.optBoolean("read"))
             app.onSessionFinalReceipt("phone-node",JSONObject().put("v",1).put("scope",scope).put("posted",JSONArray().put(identity)).toString().toByteArray())
             await("matching posted ACK is separately persisted"){saved()?.optBoolean("posted_ack")==true}
-            manager.cancel(identity,WatchReplyAlertNotifier.NOTIFICATION_ID);deliver();app.onForeground(true);idle()
-            assertTrue("duplicate final never creates a replacement audible alert",manager.activeNotifications.none{it.tag==identity})
+            manager.dismissReply(identity);deliver();app.onForeground(true);idle()
+            assertTrue("duplicate final never creates a replacement audible alert",manager.activeNotifications.none{it.replyIdentity==identity})
             // The actual Watch reader display callback has a distinct read obligation.
             app.selectSession(session);app.onForeground(true)
             app.contentDisplayed(session,listOf(ReaderMessageRow(row.getLong("row_id"),"assistant","canonical body",false,row.getString("uid"),1800000000.0)))
@@ -78,7 +78,7 @@ class CallerClosureWatchWireRoboTest {
             app.onSessionFinalReceipt("phone-node",JSONObject().put("v",1).put("scope",scope).put("read",JSONArray().put(identity)).toString().toByteArray())
             await("read ACK is independently persisted"){saved()?.optBoolean("read_ack")==true}
             app.applySettings(WatchSettings(watchLiveEnabled=true,privateAudio=true,revision=101).toJson());deliver();idle()
-            assertTrue(manager.activeNotifications.none{it.tag==identity})
+            assertTrue(manager.activeNotifications.none{it.replyIdentity==identity})
         }finally{controller.destroy()}
     }
     @Test fun initialPrivateDrainWireIsQuietWithoutAWatchSettingsUpdate()=boundary("initial")

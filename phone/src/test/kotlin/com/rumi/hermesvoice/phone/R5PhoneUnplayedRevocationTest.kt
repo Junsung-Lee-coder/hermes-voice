@@ -34,8 +34,8 @@ import org.robolectric.annotation.LooperMode
 
 /**
  * R5 (F-02, F-04) through the PRODUCTION Phone boundaries Robolectric can run: the real PhoneApp wiring, the real PhoneViewModel
- * sign-out and connection-save actions, the real SharedPreferences backing of the unplayed-reply cache, the real Phone replay
- * entrypoint ([PhoneApp.replayReply]) and the real Watch REPLAY ingress through PhoneWatchListenerService. Simulated: the Data
+ * sign-out and connection-save actions, the real SharedPreferences backing of the unplayed-reply cache, the core replay
+ * entrypoint (VoiceTurnOrchestrator.replayAudio) and the real Watch REPLAY ingress through PhoneWatchListenerService. Simulated: the Data
  * Layer (mockk, records what the Phone sent); no audio hardware (no headset output exists here, so nothing can be heard).
  */
 @RunWith(RobolectricTestRunner::class)
@@ -90,12 +90,12 @@ class R5PhoneUnplayedRevocationTest : PhoneRoboBase() {
     @Test fun F04_signingOutClearsTheCachedReplyTextAndTheListButNotTheOtherPhoneData() {
         val identity = seed("turn-so", "watch-node", isPrivate = true)
         val session = conversation("alias")
+        val original = app.wiring().core.orchestrator
         assertTrue("the real wiring restored it", app.wiring().core.orchestrator.unplayedReplies.value.any { it.identity == identity })
-        assertTrue(await { app.unplayedReplies.value.any { it.identity == identity } })
         val model = PhoneViewModel(app)
         model.signOut()
         assertFalse("the answer text is gone from the stored file", storedAnywhere())
-        assertTrue("and from the list", await { app.unplayedReplies.value.isEmpty() })
+        assertTrue("and from the original core", original.unplayedReplies.value.isEmpty())
         assertNull("credentials are cleared as before", app.tokens.load())
         assertEquals("settings are not touched", fake.baseUrl, app.settings.dashboardUrl)
         assertNotNull("the owned conversation registry is not touched", app.wiring().core.sessions.activeConversation(session))
@@ -107,7 +107,6 @@ class R5PhoneUnplayedRevocationTest : PhoneRoboBase() {
         val model = PhoneViewModel(app)
         model.saveConnection(app.settings.dashboardUrl, "another-profile")
         assertFalse(storedAnywhere())
-        assertTrue(await { app.unplayedReplies.value.isEmpty() })
         assertTrue("the new identity starts with nothing", app.wiring().core.orchestrator.unplayedReplies.value.isEmpty())
         assertNull("the old bearer pair is not replayed", app.tokens.load())
     }
@@ -117,16 +116,16 @@ class R5PhoneUnplayedRevocationTest : PhoneRoboBase() {
         assertTrue(app.wiring().core.orchestrator.unplayedReplies.value.any { it.identity == identity })
         PhoneViewModel(app).saveConnection(app.settings.dashboardUrl, app.settings.profile)
         assertTrue(storedAnywhere())
-        assertTrue(await { app.unplayedReplies.value.any { it.identity == identity } })
+        assertTrue(app.wiring().core.orchestrator.unplayedReplies.value.any { it.identity == identity })
     }
 
-    @Test fun F02_aRestoredPrivateWatchReplyStartsFromThePhoneEntrypointAndReportsOnceWithoutAnySpeaker() {
+    @Test fun F02_aRestoredPrivateWatchReplyStartsFromTheCoreAndReportsOnceWithoutAnySpeaker() {
         val identity = seed("turn-private", "watch-node", isPrivate = true)
         app.settings.useHeadset = true
         assertTrue(app.wiring().core.orchestrator.unplayedReplies.value.any { it.identity == identity })
         val calls = AtomicInteger()
         val result = AtomicReference<Pair<Boolean, String>?>(null)
-        assertTrue("accepted: a private reply needs no Watch link", app.replayReply(identity) { heard, detail -> result.set(heard to detail); calls.incrementAndGet() })
+        assertTrue("accepted: a private reply needs no Watch link", app.wiring().core.orchestrator.replayAudio(identity) { heard, detail -> result.set(heard to detail); calls.incrementAndGet() })
         assertTrue("the result arrives", await(30_000) { calls.get() > 0 })
         settle()
         assertEquals("exactly once", 1, calls.get())
@@ -135,12 +134,12 @@ class R5PhoneUnplayedRevocationTest : PhoneRoboBase() {
         assertTrue("nothing was sent to the Watch or Hermes", sent.isEmpty() && fake.rawPrompts.isEmpty())
     }
 
-    @Test fun F02_aRestoredNonPrivateWatchReplyIsRefusedFromThePhoneEntrypointAndKept() {
+    @Test fun F02_aRestoredNonPrivateWatchReplyIsRefusedFromTheCoreAndKept() {
         val identity = seed("turn-open", "watch-node", isPrivate = false)
         app.settings.useHeadset = true
         assertTrue(app.wiring().core.orchestrator.unplayedReplies.value.any { it.identity == identity })
         val calls = AtomicInteger()
-        assertFalse(app.replayReply(identity) { _, _ -> calls.incrementAndGet() })
+        assertFalse(app.wiring().core.orchestrator.replayAudio(identity) { _, _ -> calls.incrementAndGet() })
         settle()
         assertEquals(0, calls.get())
         assertTrue(UnplayedReplyStore(SharedPreferencesKeyValueStore(prefs()), key = storeKey()).get(identity) != null)

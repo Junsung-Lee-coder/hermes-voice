@@ -267,7 +267,7 @@ class R37InputCustodyRoboTest : R37InputCustodyFixture() {
     }
 
     private fun knownUid(hungup: Boolean, unreadable: Boolean, reconcile: Boolean = false,
-                         watch: Boolean = false, moveOwner: Boolean = false, retrySilent: Boolean = false) {
+                         watch: Boolean = false, moveOwner: Boolean = false, endSilent: Boolean = false) {
         val a = conversation("alpha")
         fake.scripts[a] = { listOf(FakeHermesDashboard.complete("r37-known-answer").let { (k, p) -> k to p.put("message_uid", "real-U") }) }
         fake.turnBehavior = { if (it == a) "hold" else "start_first" }
@@ -309,9 +309,9 @@ class R37InputCustodyRoboTest : R37InputCustodyFixture() {
         if (reconcile) { fake.refuseGatewayUpgrades = false; app.wiring().core.reconcileAccepted() }
         fixture(await(20_000) { total("r37-known-answer") == 1 }, "first UID completion was not delivered")
         if (unreadable) fixture(await { reads.get() > 0 }, "history failure injection never reached")
-        var knownContexts = 1
+        val knownContexts = 1
         if (unavailableOnResume) {
-            var resumed = media.last()
+            val resumed = media.last()
             assertTrue("the continuation must offer the saved UID while history is still unavailable", app.live.automaticCall)
             assertEquals(destination, resumed.device)
             assertNull(app.live.state.value.boundSessionId)
@@ -321,29 +321,23 @@ class R37InputCustodyRoboTest : R37InputCustodyFixture() {
                 .single { app.live.follow.noticeIdentity(it.seq) == uidReceipt }
             val owed = pendingUid()
             assertEquals("the pending UID still belongs to its original conversation", a, app.live.follow.noticeSession(owed.seq))
-            if (retrySilent) {
+            if (endSilent) {
                 val acks = contextAcks(destination)
-                val logs = ShadowLog.getLogsForTag("HermesVoiceHandoff").size
                 app.live.end(kind = "hangup", confirmed = true)
-                fixture(await(20_000) { media.last() !== resumed && total("r37-known-answer") == 2 && contextAcks(destination) > acks },
-                    "silent unreadable result did not retry")
-                assertNull(app.live.state.value.boundSessionId)
-                assertEquals("retry retains the same notice identity", owed.seq, pendingUid().seq)
+                app.live.onForeground(); settle()
+                assertSame(resumed, media.last())
+                assertEquals(1, total("r37-known-answer"))
+                assertEquals(acks, contextAcks(destination))
+                assertNull(app.live.follow.noticeSession(owed.seq))
                 assertFalse(app.outputHandoff.told(uidReceipt))
-                assertFalse("a ready but silent connection does not count as a refused reopen", ShadowLog.getLogsForTag("HermesVoiceHandoff").drop(logs).any {
-                    it.msg == "followup_result device=$destination mode=text played=false reason=reopen"
-                })
-                resumed = media.last()
-                knownContexts++
-            }
-            resumed.speak("r37-known-answer")
+            } else resumed.speak("r37-known-answer")
             silentWords = null
         }
-        assertTrue("first UID completion must settle on observed output", await {
+        if (!endSilent) assertTrue("first UID completion must settle on observed output", await {
             app.outputHandoff.told(uidReceipt, app.outputHandoff.outputDevice(destination, destinationNode))
         })
         fake.messagesHook = null; fake.reconciliationMessagesHook = null
-        if (unavailableOnResume) {
+        if (unavailableOnResume && !endSilent) {
             fixture(await(12_000) { app.live.state.value.boundSessionId == a }, "the original conversation did not bind after history recovered")
         }
         if (!unreadable) fake.injectFinalRow(a, "r37-known-answer", 1_800_000_000.0, "real-U")
@@ -370,7 +364,7 @@ class R37InputCustodyRoboTest : R37InputCustodyFixture() {
     @Test fun uid_unreadableRowReconcilerAfterHangup() = knownUid(true, true, true)
     @Test fun uid_unreadablePhoneRowReturnsToLatestWatchBeforeBinding() = knownUid(true, true, moveOwner = true)
     @Test fun uid_unreadableWatchRowReturnsToLatestPhoneBeforeBinding() = knownUid(true, true, watch = true, moveOwner = true)
-    @Test fun uid_unreadableSilentReturnRetriesTheSameNotice() = knownUid(true, true, retrySilent = true)
+    @Test fun uid_unreadableSilentReturnDoesNotRepeatWhenHistoryRecovers() = knownUid(true, true, endSilent = true)
 
     private fun legacyOrder(hungup: Boolean, typed: Boolean, enablePhoneLiveAfterAck: Boolean = false) {
         // The modes are independent: a Phone legacy request and a retained Watch Live return.

@@ -11,6 +11,8 @@ val uiFixture = providers.gradleProperty("hv.uiFixture").orNull == "true"
 android {
     namespace = "com.rumi.hermesvoice.phone"
     compileSdk = 35
+    sourceSets["main"].java.srcDir("../android-shared/src/main/kotlin")
+    sourceSets["androidTest"].java.srcDir("../android-shared/src/androidTest/kotlin")
 
     defaultConfig {
         // Wear Data Layer delivery is package-scoped: the Watch APK uses the same applicationId.
@@ -18,9 +20,9 @@ android {
         applicationId = "com.rumi.hermesvoice"
         minSdk = 29
         targetSdk = 35
-        versionCode = 95
-        versionName = "0.1.70-live-dev"
-        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+        versionCode = 97
+        versionName = "0.1.72-live-dev"
+        testInstrumentationRunner = "com.rumi.hermesvoice.lab.HvTestRunner"
         buildConfigField("boolean", "LIVE_PROFILE_DEV", "false")
     }
 
@@ -74,5 +76,6 @@ dependencies {
     androidTestImplementation("androidx.compose.ui:ui-test-junit4")
     androidTestImplementation("androidx.test.ext:junit:1.2.1")
     androidTestImplementation("androidx.test:runner:1.6.2")
+    androidTestImplementation("com.squareup.okhttp3:mockwebserver:4.12.0")
     if (uiFixture) debugImplementation("androidx.compose.ui:ui-test-manifest")
 }

@@ -1,5 +1,8 @@
 package com.rumi.hermesvoice.watch
 
+import com.rumi.hermesvoice.core.diag.FieldTrace
+import com.rumi.hermesvoice.core.diag.DiagSource
+import com.rumi.hermesvoice.field.AndroidFieldTrace
 import android.app.Application
 import android.content.Context
 import android.content.SharedPreferences
@@ -35,6 +38,7 @@ import com.rumi.hermesvoice.core.settings.WatchSettingsReplica
 import com.rumi.hermesvoice.core.notify.ReplyAlert
 import com.rumi.hermesvoice.core.notify.ConversationPresence
 import com.rumi.hermesvoice.core.notify.ReplyAlertLedger
+import com.rumi.hermesvoice.core.notify.ReplyAlertOrder
 import com.rumi.hermesvoice.core.notify.ReplyAlertResult
 import com.rumi.hermesvoice.core.watchlink.HapticEvent
 import com.rumi.hermesvoice.core.watchlink.ReplyAlertMessage
@@ -123,7 +127,7 @@ import com.rumi.hermesvoice.core.watchlink.ReaderError
 class WatchApp : Application() {
     val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     /** Typed diagnostic events (bounded ring buffer, last 24 h also kept in private storage): sent to the Phone only inside one user-started export. */
-    val diag = DiagLog(clock = SystemClock::elapsedRealtime)
+    val diag = DiagLog(clock = SystemClock::elapsedRealtime, connectivity = { AndroidFieldTrace.connectivity(this) })
 
     private val diagExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { task ->
         Thread(task, "hv-diag-journal").apply { isDaemon = true }
@@ -194,6 +198,13 @@ class WatchApp : Application() {
     @Volatile private var readerTitleScope: String? = null
     @Volatile private var readerBodyScope: String? = null
     private val bodyGeneration = java.util.concurrent.atomic.AtomicLong()
+    /** The order of this Watch's one alert slot per conversation, shared by [receivedFinals] and [onReplyAlert]; one Phone and account at a time. */
+    internal val alertOrder by lazy {
+        com.rumi.hermesvoice.core.notify.ReplyAlertOrder(localStore) {
+            val phone = readerTitlePhone; val account = readerBodyScope
+            if (phone == null || account == null) null else "$phone|$account"
+        }
+    }
     private val receivedFinals by lazy {
         WatchFinalIntake(this, {
             val phone = readerTitlePhone; val account = readerBodyScope
@@ -202,7 +213,7 @@ class WatchApp : Application() {
             _reader.update { state -> state.copy(sessions = state.sessions.copy(rows = state.sessions.rows.map { if(it.id in ids) it.copy(unread = true) else it })) }
             saveReaderTitles()
             loadSessions() // Retire older list requests before reading the Phone's receive/read knowledge.
-        })
+        }, { replyLedger.isHandled(it) })
     }
     private val READER_TITLES_KEY = "reader_session_titles_v1"
     /** R99 (Owner94): every message this Watch showed, under the Phone and its stable account (see [WatchMessageArchive]). */
@@ -359,8 +370,14 @@ class WatchApp : Application() {
     lateinit var voice: WatchVoiceRuntime
         private set
 
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (level >= android.content.ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN) FieldTrace.current?.background()
+    }
+
     override fun onCreate() {
         super.onCreate()
+        AndroidFieldTrace.install(this, DiagSource.WATCH)
         diagJournal.attach()
         val prefs = getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         val stored = prefs.getString(KEY_SETTINGS, null)
@@ -368,6 +385,7 @@ class WatchApp : Application() {
         // Durable migration: a copy from before the wake-location selector (or an unreadable one) is rewritten once.
         if (stored != null && stored != replica.current.toJson()) prefs.edit().putString(KEY_SETTINGS, replica.current.toJson()).apply()
         _settings.value = replica.current
+        FieldTrace.current?.event("private_applied", "value" to replica.current.privateAudio, "revision" to replica.current.revision)
         hydrateReaderTitles()
         // A final intake can commit before an unrelated title writer. Recover its own binding,
         // but never cross an explicit title-clear tombstone or replace a known newer scope.
@@ -493,6 +511,7 @@ class WatchApp : Application() {
             getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putString(KEY_SETTINGS, current.toJson()).apply()
             val liveRevoked = _settings.value.watchLiveEnabled && !current.watchLiveEnabled
             _settings.value = current
+            FieldTrace.current?.event("private_applied", "value" to current.privateAudio, "revision" to current.revision)
             Log.i(TAG, "voice settings applied revision=${current.revision} wake_location=${current.wakeLocation} watch_live=${current.watchLiveEnabled}")
             if (liveRevoked && ::voice.isInitialized) voice.onLiveModeRevoked()
             live.settingsChanged()
@@ -1342,10 +1361,15 @@ class WatchApp : Application() {
             // The content-free wire cannot bind this final identity to a history row. An older assistant row is not
             // positive display of the new answer: keep one deduplicated alert, even when this conversation is visible.
             // A later explicit open/read uses presence.onOpened to dismiss it only after a successful history read.
-            val shown = if (replica.current.privateAudio) replyNotifier.show(alert, null, true) else replyNotifier.show(alert)
-            if (!shown) return ReplyAlertResult.NOT_SHOWN_HERE
+            val shown = alertOrder.direct(alert, receivedFinals.knownRow(alert.storedSessionId)) {
+                // Still on screen: it was shown before a restart that lost only its record.
+                replyNotifier.isShowing(alert) ||
+                    if (replica.current.privateAudio) replyNotifier.show(alert, null, true) else replyNotifier.show(alert)
+            }
+            if (shown == ReplyAlertOrder.Post.REFUSED) return ReplyAlertResult.NOT_SHOWN_HERE
             spent = true
-            return ReplyAlertResult.SHOWN_HERE
+            // Refused earlier and passed by a newer alert of its conversation since: it never comes back over that one.
+            return if (shown == ReplyAlertOrder.Post.PASSED) ReplyAlertResult.DUPLICATE else ReplyAlertResult.SHOWN_HERE
         } finally {
             if (spent) replyLedger.commit(alert.identity) else replyLedger.release(alert.identity)
         }
@@ -1775,6 +1799,7 @@ class WatchApp : Application() {
 
     /** Source-bound channel admission: a Stop while reading cannot admit an old Phone frame later. */
     fun playReceived(request: PlayRequest, nodeId: String, receivedGeneration: Long) {
+        FieldTrace.current?.clip("clip_received", request.turnId, request.sequence, "bytes" to request.audio.size)
         if (receivedGeneration != playbackStopGeneration || scopedStopped(request, nodeId)) return refusePlayback(request, nodeId, "stopped on the watch")
         if (request.proactiveBodyScope == null) {
             play(request, nodeId)
@@ -1839,6 +1864,7 @@ class WatchApp : Application() {
             val mp = MediaPlayer()
             player = mp
             playing = request
+            playbackStartedMs = SystemClock.elapsedRealtime()
             playingNode = nodeId
             playerStartAttempted = false
             mp.setAudioAttributes(playbackAttributes)
@@ -1869,6 +1895,8 @@ class WatchApp : Application() {
                             finishPlayback(ok = false, error = error.javaClass.simpleName)
                             return
                         }
+                        playbackStartedMs = SystemClock.elapsedRealtime()
+                        FieldTrace.current?.clip("play_started", request.turnId, request.sequence)
                         Log.i(TAG, "playback started turn=${request.turnId.take(12)} seq=${request.sequence}")
                         reportProgress(it, request, nodeId)
                     }
@@ -1924,6 +1952,8 @@ class WatchApp : Application() {
         }
     }
 
+    private var playbackStartedMs = 0L
+
     private fun finishPlayback(ok: Boolean, error: String) {
         val request = playing ?: return
         progressJob?.cancel()
@@ -1937,6 +1967,8 @@ class WatchApp : Application() {
         playingNode = null
         abandonFocus()
         lastPlaybackEndedAtMs = SystemClock.elapsedRealtime()
+        FieldTrace.current?.clip("play_ended", request.turnId, request.sequence, "ok" to ok,
+            "reason" to FieldTrace.reason(ok, error), "ms" to (lastPlaybackEndedAtMs - playbackStartedMs))
         _talk.update { it.playbackEnded(request.turnId) }
         if (node == null) holds.release(HoldReason.PLAYBACK)
         else sendPlayed(request, node, ok, error, releasePlaybackHold = true, noEffect = noEffect)
@@ -1944,6 +1976,7 @@ class WatchApp : Application() {
 
     /** Not played at all: the Phone is told so (it never waits for a timeout, and never takes it for played). */
     private fun refusePlayback(request: PlayRequest, nodeId: String, error: String) {
+        FieldTrace.current?.clip("clip_refused", request.turnId, request.sequence, "reason" to FieldTrace.reason(false, error))
         val key = scoped(request, nodeId)
         val noEffect = key != null && (key to request.sequence) !in startedScoped
         if (noEffect && key != null) fenceScoped(key)
@@ -1960,6 +1993,7 @@ class WatchApp : Application() {
         diag.record(if (ok) DiagCode.PLAYBACK_DONE else DiagCode.PLAYBACK_FAILED, DiagOrigin.WATCH, request.turnId, n = request.sequence,
             fail = if (ok) null else if (error == PlayedAck.BUSY_RECORDING) DiagFail.BUSY else refusal?.let { DiagClassify.failOf(it) } ?: DiagFail.UNKNOWN,
             stage = if (ok) null else DiagStage.PLAYBACK, cause = refusal, modality = if (ok) null else DiagModality.VOICE)
+        val ackStart = SystemClock.elapsedRealtime()
         val token = Any()
         pendingPlayedAcks += token
         playedAckHolds.acquire(HoldReason.PLAYBACK, ACK_HOLD_MS)
@@ -1968,6 +2002,7 @@ class WatchApp : Application() {
         if (releasePlaybackHold) holds.release(HoldReason.PLAYBACK)
         scope.launch {
             try {
+                var sendError: Exception? = null
                 val sent = try {
                     withTimeoutOrNull(ACK_HOLD_MS) {
                         Wearable.getMessageClient(this@WatchApp)
@@ -1976,9 +2011,13 @@ class WatchApp : Application() {
                     } == true
                 } catch (cancelled: CancellationException) {
                     throw cancelled
-                } catch (_: Exception) {
+                } catch (failure: Exception) {
+                    sendError = failure
                     false
                 }
+                FieldTrace.current?.clip("ack_sent", request.turnId, request.sequence, "ok" to ok,
+                    "sent" to sent, "ms" to (SystemClock.elapsedRealtime() - ackStart),
+                    "fail" to "timeout".takeIf { !sent && sendError == null }, error = sendError)
                 Log.i(TAG, "played ack turn=${request.turnId.take(12)} seq=${request.sequence} ok=$ok" +
                     (if (ok) "" else " error=$error") + " sent=$sent")
             } finally {

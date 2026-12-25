@@ -58,14 +58,14 @@ class PhoneAlertDismissRoboTest : PhoneRoboBase() {
         it.notification.channelId == "reply_arrival" || it.notification.channelId == "reply_arrival_quiet"
     }
 
-    private fun tags() = replyAlerts().map { it.tag }.toSet()
+    private fun identities() = replyAlerts().map { it.replyIdentity }.toSet()
 
     /** One distinct final reply for [session], delivered through the app's real decision and notifier; returns its identity. */
     private fun reply(session: String, quiet: Boolean = false, text: String = "answer ${++counter}"): String {
         val identity = ReplyAlert.identityOf("chat-n${++counter}", "reply")
         app.replyAlerts.onFinalReply(FinalReply(identity, session, VoiceOrigin.PHONE, heard = false, cancelled = false,
             source = FinalReplySource.TEXT, text = text, quiet = quiet))
-        assertTrue("alert $identity shown", await { identity in tags() })
+        assertTrue("alert $identity shown", await { identity in identities() })
         return identity
     }
 
@@ -77,19 +77,20 @@ class PhoneAlertDismissRoboTest : PhoneRoboBase() {
 
     private fun model() = androidx.lifecycle.ViewModelProvider(controller!!.get())[PhoneViewModel::class.java]
 
-    @Test fun D01_choosingAConversationFromTheListRemovesEveryStackedAlertOfThatConversationOnly() {
+    @Test fun D01_choosingAConversationRemovesOnlyItsLatestAlert() {
         val work = conversation("work")
         val home = conversation("home")
         val w1 = reply(work)
         val w2 = reply(work, quiet = true)
+        assertEquals(setOf(w2), identities())
         val h1 = reply(home)
         showing()
         val model = model()
         assertTrue(await { model.state.value.conversations.size == 2 })
         rule.onNodeWithTag("conversation_row_$work").performClick()
         assertTrue("work is shown", await { model.state.value.selected?.storedSessionId == work })
-        assertTrue("both of work's alerts (normal and quiet channel) are gone: ${tags()}", await { w1 !in tags() && w2 !in tags() })
-        assertEquals("home's alert is untouched", setOf(h1), tags())
+        assertTrue("work's replacement alert is gone: ${identities()}", await { w1 !in identities() && w2 !in identities() })
+        assertEquals("home's alert is untouched", setOf(h1), identities())
     }
 
     @Test fun D02_aTappedAlertWhileTheAppIsOnScreenOpensAndDismissesThatConversationsAlerts() {
@@ -101,8 +102,8 @@ class PhoneAlertDismissRoboTest : PhoneRoboBase() {
         val h1 = reply(home)
         controller!!.newIntent(replyTap(work))
         assertTrue(await { model().state.value.selected?.storedSessionId == work })
-        assertTrue(await { w1 !in tags() && w2 !in tags() })
-        assertEquals(setOf(h1), tags())
+        assertTrue(await { w1 !in identities() && w2 !in identities() })
+        assertEquals(setOf(h1), identities())
     }
 
     @Test fun D03_aColdOpenFromANotificationTapDismissesTheStack() {
@@ -112,8 +113,8 @@ class PhoneAlertDismissRoboTest : PhoneRoboBase() {
         val h1 = reply(home)
         showing(replyTap(work))
         assertTrue(await { model().state.value.selected?.storedSessionId == work })
-        assertTrue(await { w1 !in tags() })
-        assertEquals(setOf(h1), tags())
+        assertTrue(await { w1 !in identities() })
+        assertEquals(setOf(h1), identities())
     }
 
     @Test fun D04_selectingInTheBackgroundDoesNotCountButComingToTheForegroundDoes() {
@@ -123,12 +124,12 @@ class PhoneAlertDismissRoboTest : PhoneRoboBase() {
         assertTrue(await { model.state.value.selected?.storedSessionId == work })
         controller!!.pause().stop()
         idle(100)
-        val w1 = reply(work)
+        reply(work)
         val w2 = reply(work)
         settle()
-        assertEquals("not visible: both alerts stay", setOf(w1, w2), tags())
+        assertEquals("the latest alert stays in the background", setOf(w2), identities())
         controller!!.restart().start().resume().visible()
-        assertTrue("foreground resume while already selected dismisses them", await { tags().isEmpty() })
+        assertTrue("foreground resume while already selected dismisses them", await { identities().isEmpty() })
     }
 
     @Test fun D05_openingADifferentScreenDoesNotDismissAndAReplyWhileVisibleIsShownNotAlerted() {
@@ -139,12 +140,12 @@ class PhoneAlertDismissRoboTest : PhoneRoboBase() {
         assertTrue(await { model.state.value.conversations.size == 2 })
         val w1 = reply(work)
         settle()
-        assertEquals("the Conversations tab is not the conversation", setOf(w1), tags())
+        assertEquals("the Conversations tab is not the conversation", setOf(w1), identities())
         controller!!.newIntent(replyTap(home))
         assertTrue(await { model.state.value.selected?.storedSessionId == home })
-        assertEquals("opening home leaves work's alert alone", setOf(w1), tags())
+        assertEquals("opening home leaves work's alert alone", setOf(w1), identities())
         settle()
-        val before = tags()
+        val before = identities()
         assertTrue("the creation seed is not a displayed row anchor", model.state.value.history.isEmpty())
         val identity = ReplyAlert.identityOf("chat-visible", "reply")
         val delivered = FinalReply(identity, home, VoiceOrigin.PHONE, false, false, FinalReplySource.TEXT, text = "now")
@@ -153,14 +154,14 @@ class PhoneAlertDismissRoboTest : PhoneRoboBase() {
         assertTrue("arrival still refreshes the actual reader", await { model.state.value.history.any { it.text == "now" } })
         settle()
         // No pre-read visible cursor: new text alone cannot bind this final identity.
-        assertEquals("unbound arrival alerts conservatively, preserving work", before + identity, tags())
+        assertEquals("unbound arrival alerts conservatively, preserving work", before + identity, identities())
         assertEquals(home, model.state.value.selected?.storedSessionId)
         app.replyAlerts.onFinalReply(delivered)
         settle()
-        assertEquals("exact replay never duplicates or changes the decision", before + identity, tags())
+        assertEquals("exact replay never duplicates or changes the decision", before + identity, identities())
         controller!!.newIntent(replyTap(home))
-        assertTrue("a fresh successful opening dismisses only home", await { tags() == before })
-        assertEquals(setOf(w1), tags())
+        assertTrue("a fresh successful opening dismisses only home", await { identities() == before })
+        assertEquals(setOf(w1), identities())
     }
 
     @Test fun D06_aReplyArrivingWhileItsConversationIsShownIsStillShownInTheTranscriptAndPostsNoAlert() {
@@ -211,14 +212,14 @@ class PhoneAlertDismissRoboTest : PhoneRoboBase() {
             assertEquals(work, reply.storedSessionId)
             assertEquals("Visible answer.", reply.text)
             assertTrue(reply.identity.startsWith("chat-") && reply.identity.endsWith("#reply"))
-            assertTrue("one conservative exact-send alert", await { tags() == setOf(reply.identity) })
+            assertTrue("one conservative exact-send alert", await { identities() == setOf(reply.identity) })
             assertEquals(listOf("go"), prompts())
             app.replyAlerts.onFinalReply(reply)
             settle()
-            assertEquals("replay keeps the original exact identity", setOf(reply.identity), tags())
+            assertEquals("replay keeps the original exact identity", setOf(reply.identity), identities())
             assertEquals(work, model.state.value.selected?.storedSessionId)
             controller!!.newIntent(replyTap(work))
-            assertTrue("successful current reader opening dismisses it", await { tags().isEmpty() })
+            assertTrue("successful current reader opening dismisses it", await { identities().isEmpty() })
             assertTrue(model.state.value.history.any { it.text == "Visible answer." })
             assertEquals(listOf("go"), prompts())
         } finally {
@@ -234,15 +235,15 @@ class PhoneAlertDismissRoboTest : PhoneRoboBase() {
         showing()
         val w1 = reply(work)
         controller!!.newIntent(replyTap(work))
-        assertTrue(await { w1 !in tags() })
+        assertTrue(await { w1 !in identities() })
         val replay = FinalReply(w1, work, VoiceOrigin.PHONE, false, false, FinalReplySource.TEXT, text = "answer")
         app.replyAlerts.onFinalReply(replay)
         settle()
-        assertTrue("a viewed identity is never posted again: ${tags()}", tags().isEmpty())
+        assertTrue("a viewed identity is never posted again: ${identities()}", identities().isEmpty())
         controller!!.pause().stop()
         idle(100)
         val w3 = reply(work)
-        assertEquals(setOf(w3), tags())
+        assertEquals(setOf(w3), identities())
     }
 
     @Test fun D08_unrelatedNotificationsAndTheNotifierItselfSurvive_andDismissalIsRecoverableFromPlatformStateAlone() {
@@ -255,8 +256,8 @@ class PhoneAlertDismissRoboTest : PhoneRoboBase() {
         val h1 = reply(home)
         val fresh = ReplyAlertNotifier(app)
         assertEquals("a notifier that never posted anything finds the stack from the platform alone", 1, fresh.dismissConversation(work))
-        assertTrue(w1 !in tags())
-        assertTrue(h1 in tags())
+        assertTrue(w1 !in identities())
+        assertTrue(h1 in identities())
         assertTrue("an unrelated notification with another id/tag is untouched", manager.activeNotifications.any { it.id == 41 })
         assertEquals("dismissing a conversation with none is a quiet no-op", 0, fresh.dismissConversation(work))
     }

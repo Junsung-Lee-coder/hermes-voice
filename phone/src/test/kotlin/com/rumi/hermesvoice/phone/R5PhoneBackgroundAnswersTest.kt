@@ -1,6 +1,6 @@
 package com.rumi.hermesvoice.phone
 
-import androidx.compose.foundation.layout.Column
+import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -14,7 +14,6 @@ import androidx.core.app.ServiceCompat
 import com.rumi.hermesvoice.core.VoiceOrigin
 import com.rumi.hermesvoice.core.auth.HermesDashboardEndpoint
 import com.rumi.hermesvoice.core.voice.UnplayedReplyStore
-import com.rumi.hermesvoice.core.voice.VoiceTurnOrchestrator.UnplayedReply
 import io.mockk.every
 import io.mockk.mockkStatic
 import java.security.MessageDigest
@@ -35,13 +34,7 @@ import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 import org.robolectric.annotation.LooperMode
 
-/**
- * R5 F-01 / F-02 / F-03 through the production composables and actions: the opt-in tap in Settings and in the not-played banner reaches
- * the real PhoneApp relay (visible-activity guard, foreground service); "asked for" and "admitted by Android" are different states;
- * a refusal or a stop is shown truthfully; no other option changes; the banner passes the stored conversation to the replay and shows an
- * honest reason for a reply that cannot play here. Simulated: Android's service start (the test delivers the start intent), the Data
- * Layer; no audio hardware, so nothing here proves a headset is heard.
- */
+/** Background answers remain an explicit Settings action. A failed Watch reply has no chat controls. */
 @RunWith(RobolectricTestRunner::class)
 @LooperMode(LooperMode.Mode.PAUSED)
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
@@ -61,9 +54,6 @@ class R5PhoneBackgroundAnswersTest : PhoneRoboBase() {
         runCatching { app.stopRelay() }
         baseTearDown()
     }
-
-    private fun anUnplayed(session: String = "session-1", playable: Boolean = true) =
-        UnplayedReply("w1#final", "w1", VoiceOrigin.WATCH, session, playable)
 
     private fun deliverStart(): org.robolectric.android.controller.ServiceController<PhoneRelayService> {
         val intent = shadowOf(app).nextStartedService
@@ -137,98 +127,42 @@ class R5PhoneBackgroundAnswersTest : PhoneRoboBase() {
         rule.onNodeWithTag("headset_background_status").assertTextEquals("Background answers: blocked · Try again with this app open")
     }
 
-    @Test fun theBannerOffersTheSameOptInForTheUnplayedReplyAndItIsTheOnlyThingItTurnsOn() {
-        val model = PhoneViewModel(app)
-        model.setUseHeadset(true)
-        app.onActivityStarted()
-        val settingsBefore = app.settings.watchSettings()
-        val state = PhoneUiState(signedIn = true, useHeadset = true, androidSdk = 35, unplayed = listOf(anUnplayed()))
-        // The unplayed reply with its banner as its conversation's chat shows them (parent HOLD I1), beside the Talk bar, which adds none.
-        rule.setContent {
-            val request = rememberBackgroundRelayRequest(model)
-            MaterialTheme { Column {
-                UnplayedRepliesList(state.unplayed) {}
-                BackgroundAnswersStatus(state, tag = "unplayed_background", onlyWhenNeeded = true, onTurnOn = request)
-                TalkBar(state) {}
-            } }
-        }
-        rule.onNodeWithTag("unplayed_background_status").assertExists()
-        rule.onNodeWithTag("unplayed_background_action").performClick()
-        rule.waitForIdle()
-        assertTrue(app.relay.status.running)
-        assertFalse(app.relayForeground.value)
-        assertEquals(settingsBefore, app.settings.watchSettings())
-    }
-
-    @Test fun theBannerShowsNoSetupBeforeAndroid15AndNoneOnceAdmitted() {
-        val model = PhoneViewModel(app)
-        val before35 = PhoneUiState(signedIn = true, useHeadset = true, androidSdk = 34, unplayed = listOf(anUnplayed()))
-        val shown = androidx.compose.runtime.mutableStateOf(before35)
-        rule.setContent { MaterialTheme { Column {
-            UnplayedRepliesList(shown.value.unplayed) {}
-            BackgroundAnswersStatus(shown.value, tag = "unplayed_background", onlyWhenNeeded = true, onTurnOn = {})
-        } } }
-        rule.onNodeWithTag("unplayed_0").assertExists()
-        rule.onNodeWithTag("unplayed_background_status").assertDoesNotExist()
-        rule.onNodeWithTag("unplayed_background_action").assertDoesNotExist()
-        shown.value = before35.copy(androidSdk = 35)
-        rule.waitForIdle()
-        rule.onNodeWithTag("unplayed_background_action").assertExists()
-        shown.value = before35.copy(androidSdk = 35, relayForeground = true)
-        rule.waitForIdle()
-        rule.onNodeWithTag("unplayed_background_status").assertDoesNotExist()
-        rule.onNodeWithTag("unplayed_background_action").assertDoesNotExist()
-        assertFalse("rendering alone never asks for the relay", app.relay.status.wanted)
-        assertNotNull(model)
-    }
-
-    @Test fun aReplyThatCannotPlayHereShowsAnHonestReasonInsteadOfAPlayButton() {
-        val state = PhoneUiState(signedIn = true, unplayed = listOf(anUnplayed(playable = false)))
-        rule.setContent { MaterialTheme { UnplayedRepliesList(state.unplayed) {} } }
-        rule.onNodeWithTag("unplayed_unavailable_0").assertExists()
-        rule.onNodeWithTag("unplayed_play_0").assertDoesNotExist()
-    }
-
-    @Test fun thePlayAgainTapHandsTheWholeReplyWithItsStoredConversationToTheAction() {
-        val tapped = mutableListOf<UnplayedReply>()
-        val reply = anUnplayed(session = "stored-conversation")
-        val state = PhoneUiState(signedIn = true, unplayed = listOf(reply))
-        rule.setContent { MaterialTheme { UnplayedRepliesList(state.unplayed) { tapped += it } } }
-        rule.onNodeWithTag("unplayed_play_0").performClick()
-        assertEquals(listOf(reply), tapped)
-    }
-
     private fun storeKey(): String {
         val endpoint = HermesDashboardEndpoint.parse(app.settings.dashboardUrl)
         val digest = MessageDigest.getInstance("SHA-256").digest("$endpoint|${app.settings.profile}".toByteArray()).take(8).joinToString("") { "%02x".format(it) }
         return UnplayedReplyStore.KEY + "_" + digest
     }
 
-    private fun seedPrivateWatchReply(): String {
+    private fun seedPrivateWatchReply(session: String): String {
         val prefs = app.getSharedPreferences(UnplayedReplyStore.PREFERENCES_NAME, android.content.Context.MODE_PRIVATE)
         val identity = com.rumi.hermesvoice.core.notify.ReplyAlert.identityOf("turn-s", "final")
         UnplayedReplyStore(SharedPreferencesKeyValueStore(prefs), key = storeKey()).put(
-            UnplayedReplyStore.Entry(identity, "turn-s", VoiceOrigin.WATCH, "watch-node", "stored-conversation", true, "Stored private answer.", System.currentTimeMillis()))
+            UnplayedReplyStore.Entry(identity, "turn-s", VoiceOrigin.WATCH, "watch-node", session, true, "Stored private answer.", System.currentTimeMillis()))
         return identity
     }
 
-    @Test fun playAgainUsesTheStoredConversationNotTheOneOnScreen() {
-        val identity = seedPrivateWatchReply()
+    @Test fun aRestoredWatchPlaybackFailureDrawsNoWarningReplayOrBackgroundSetup() {
+        val identity = seedPrivateWatchReply("stored-conversation")
         app.settings.useHeadset = true
-        val onScreen = conversation("onscreen")
-        val model = open(onScreen)
-        assertTrue(await { app.unplayedReplies.value.any { it.identity == identity } })
-        val reply = app.unplayedReplies.value.first { it.identity == identity }
-        assertEquals("the banner metadata carries the stored conversation", "stored-conversation", reply.storedSessionId)
-        assertTrue(reply.playableHere)
-
-        model.playAgain(reply.copy(storedSessionId = "some-other-conversation"))
-        assertTrue(await { model.state.value.voiceStatus == "That reply can't be played again now" })
-        assertTrue("a refused replay keeps the reply", app.unplayedReplies.value.any { it.identity == identity })
-
-        model.playAgain(reply)
-        assertTrue("accepted and finished once, with no headset to hear it", await(30_000) { model.state.value.voiceStatus.startsWith("Reply still not played") })
-        assertTrue("the same reply is kept", app.unplayedReplies.value.any { it.identity == identity })
-        assertTrue("nothing was sent to Hermes", fake.rawPrompts.isEmpty())
+        val cached = app.wiring().core.orchestrator.unplayedReplies.value.single { it.identity == identity }
+        assertTrue(cached.playableHere)
+        assertEquals(VoiceOrigin.WATCH, cached.origin)
+        val conversation = requireNotNull(app.wiring().core.sessions.activeConversation(conversation("chat")))
+            .copy(storedSessionId = cached.storedSessionId)
+        val model = PhoneViewModel(app)
+        rule.setContent {
+            val state by model.state.collectAsState()
+            MaterialTheme {
+                ConversationVoiceActions(state.copy(androidSdk = 35, useHeadset = true), conversation, model::stopPending)
+            }
+        }
+        settle()
+        for (tag in listOf("unplayed_replies", "unplayed_0", "unplayed_play_0", "unplayed_unavailable_0",
+                "unplayed_background_status", "unplayed_background_action", "pending_requests"))
+            rule.onNodeWithTag(tag).assertDoesNotExist()
+        for (line in listOf("Play again", "Play it again from the Watch", "reply was not played"))
+            rule.onNodeWithText(line, substring = true).assertDoesNotExist()
+        assertFalse(app.relayForeground.value)
+        assertTrue(fake.rawPrompts.isEmpty())
     }
 }

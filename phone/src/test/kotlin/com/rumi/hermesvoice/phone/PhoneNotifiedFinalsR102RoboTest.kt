@@ -54,7 +54,7 @@ class PhoneNotifiedFinalsR102RoboTest : PhoneNavRoboBase() {
     }
 
     private fun answers() = app.getSystemService(NotificationManager::class.java).activeNotifications.filter {
-        it.notification.channelId in setOf("reply_arrival", "reply_arrival_quiet") && !it.tag.endsWith("#notice")
+        it.notification.channelId in setOf("reply_arrival", "reply_arrival_quiet") && it.replyIdentity?.endsWith("#notice") == false
     }
 
     @Test fun F01_aReplyOnlyEverShownAsANotificationComesBackFromDiskInAColdApp() {

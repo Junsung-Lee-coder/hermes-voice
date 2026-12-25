@@ -1,5 +1,6 @@
 package com.rumi.hermesvoice.core.net
 
+import com.rumi.hermesvoice.core.diag.LiveObservation
 import okhttp3.Call
 import okhttp3.Connection
 import okhttp3.EventListener
@@ -10,7 +11,7 @@ import java.net.InetSocketAddress
 import java.net.Proxy
 
 /** A one-shot POST's wire stages, with bounded size labels and no content or identifiers. */
-internal class LiveSessionPostTrace(body: JSONObject, request: Request) : EventListener() {
+internal class LiveSessionPostTrace(body: JSONObject, request: Request, private val live: LiveObservation? = null) : EventListener() {
     private val bodySize = bucket(request.body?.contentLength() ?: 0)
     private val sdpSize = bucket(body.optString("sdp").toByteArray(Charsets.UTF_8).size.toLong())
     private val crlf = body.optString("sdp").endsWith("\r\n")
@@ -28,8 +29,8 @@ internal class LiveSessionPostTrace(body: JSONObject, request: Request) : EventL
     override fun connectStart(call: Call, inetSocketAddress: InetSocketAddress, proxy: Proxy) { connecting = true }
     override fun connectionAcquired(call: Call, connection: Connection) { acquired = true }
     override fun requestHeadersEnd(call: Call, request: Request) { headers = true }
-    override fun requestBodyEnd(call: Call, byteCount: Long) { bodySent = true }
-    override fun responseHeadersEnd(call: Call, response: Response) { status = response.code }
+    override fun requestBodyEnd(call: Call, byteCount: Long) { bodySent = true; live?.milestone("post_sent") }
+    override fun responseHeadersEnd(call: Call, response: Response) { status = response.code; live?.milestone("post_response", response.code) }
 
     fun record(): String {
         val connection = when {

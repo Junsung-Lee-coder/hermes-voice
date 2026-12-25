@@ -1,5 +1,7 @@
 package com.rumi.hermesvoice.phone.live
 
+import com.rumi.hermesvoice.core.diag.LiveBound
+import com.rumi.hermesvoice.core.diag.liveWait
 import android.Manifest
 import android.content.pm.PackageManager
 import android.media.*
@@ -77,7 +79,7 @@ internal class LiveCaptureInput(private val app:PhoneApp,private val admitted:Li
             oldDevice=existing
             check(audio.setCommunicationDevice(sink)){"Communication route request refused"};chosen=AudioEndpoint(sink.id,sink.type,sink.address.orEmpty())
         }
-        withTimeout(1000){while(allowed()&&audio.communicationDevice?.id!=sink.id)delay(20)}
+        liveWait(LiveBound.INPUT_COMMUNICATION,1000){while(allowed()&&audio.communicationDevice?.id!=sink.id)delay(20)}
         check(allowed()&&audio.communicationDevice?.id==sink.id)
     }
     // Phone only. Retain the communication lease and exact pin, never the probe recorder.
@@ -141,7 +143,7 @@ internal class LiveCaptureInput(private val app:PhoneApp,private val admitted:Li
                         check(r.setPreferredDevice(source))
                     }
                     synchronized(gate){check(allowed()&&!muted&&version==v&&record===r);r.startRecording();check(r.recordingState==AudioRecord.RECORDSTATE_RECORDING)}
-                    try { withTimeout(600){while(allowed()&&!muted&&version==v&&r.routedDevice==null)delay(20)} }
+                    try { liveWait(LiveBound.INPUT_ROUTE,600){while(allowed()&&!muted&&version==v&&r.routedDevice==null)delay(20)} }
                     catch(timeout:TimeoutCancellationException){
                         if(!closed&&!muted&&version==v)phoneFailure?.report(Reason.INPUT_MISSING_PRE)
                         throw timeout

@@ -6,7 +6,6 @@ import com.rumi.hermesvoice.core.net.GatewayRpc
 import com.rumi.hermesvoice.core.net.GatewaySubscription
 import com.rumi.hermesvoice.core.net.HermesSpeechGateway
 import com.rumi.hermesvoice.core.net.HistoryPage
-import com.rumi.hermesvoice.core.net.RuntimeSetupLimits
 import com.rumi.hermesvoice.core.net.StoredSession
 import com.rumi.hermesvoice.core.net.StoredSessionPage
 import com.rumi.hermesvoice.core.sessions.AppSessionRepository
@@ -14,7 +13,6 @@ import com.rumi.hermesvoice.core.sessions.HermesSessionsApi
 import com.rumi.hermesvoice.core.sessions.OwnedRole
 import com.rumi.hermesvoice.core.sessions.OwnedSession
 import com.rumi.hermesvoice.core.sessions.OwnedSessionRegistry
-import com.rumi.hermesvoice.core.sessions.RouterRuntime
 import com.rumi.hermesvoice.core.settings.AppSettings
 import com.rumi.hermesvoice.core.voice.PlaybackSink
 import com.rumi.hermesvoice.core.voice.RoutingContract
@@ -82,7 +80,7 @@ class RouterCreatePrivacyTest {
         val speech = Speech()
         val gateway = Gateway(failure)
         val registry = OwnedSessionRegistry(InMemoryKeyValueStore())
-        val core = HermesVoiceCore(speech, Api(), GatewayConversationPort(null, RuntimeSetupLimits()) { gateway }, registry,
+        val core = HermesVoiceCore(speech, Api(), GatewayConversationPort(null) { gateway }, registry,
             AppSettings(InMemoryKeyValueStore()).apply { routingEnabled = true }, listener)
         val outcome = runBlocking { withTimeoutOrNull(15_000) {
             core.orchestrator.run(VoiceTurnRequest("o2-${System.nanoTime()}", VoiceOrigin.PHONE, TestAudio.speechWav(), "audio/wav", PlaybackSink { _, _ -> }))
@@ -107,7 +105,6 @@ class RouterCreatePrivacyTest {
         val reason = (outcome as VoiceTurnOutcome.NotDelivered).reason
         assertSafe("rpc", run)
         assertTrue(reason, reason.contains("router_create_refused") && reason.contains("code 5000") && reason.contains("your request was not sent"))
-        assertFalse("no claim about the model switch", reason.contains("router model"))
         assertTrue(run.lines.toString(), run.lines.any { it.contains("router_create=failed reason=router_create_refused") })
     }
 
@@ -145,7 +142,7 @@ class RouterCreatePrivacyTest {
     fun `CTRL a caller cancelling while the router is being created is cancelled, not a failure`() {
         val gateway = Gateway { awaitCancellation() }
         val registry = OwnedSessionRegistry(InMemoryKeyValueStore())
-        val repo = AppSessionRepository(Api(), GatewayConversationPort(null, RuntimeSetupLimits()) { gateway }, registry, routerRuntime = RouterRuntime.LUNA_LOW)
+        val repo = AppSessionRepository(Api(), GatewayConversationPort(null) { gateway }, registry)
         val job = CoroutineScope(Dispatchers.Default).async { repo.ensureRoutingSession() }
         runBlocking { delay(300) }
         job.cancel()
@@ -163,8 +160,6 @@ class RouterCreatePrivacyTest {
                 calls += method
                 return when (method) {
                     "session.create" -> throw HermesRpcException(5000, "create failed: $sentinel")
-                    "session.resume" -> JSONObject().put("session_id", "rt-old").put("session_key", "s-old").put("running", false).put("status", "idle")
-                        .put("info", JSONObject().put("model", "gpt-5.6-luna").put("provider", "openai-codex").put("reasoning_effort", "low"))
                     else -> error(method)
                 }
             }
@@ -174,13 +169,13 @@ class RouterCreatePrivacyTest {
         val registry = OwnedSessionRegistry(store).apply {
             put(OwnedSession("s-old", OwnedRole.ROUTER, "Hermes Voice router", "", "", archived = false, createdAtMs = 1, contract = RoutingContract.VERSION - 1))
         }
-        val repo = AppSessionRepository(Api(), GatewayConversationPort(null, RuntimeSetupLimits()) { rpc }, registry,
-            routerRuntime = RouterRuntime.LUNA_LOW, diagnostic = { lines += it })
+        val repo = AppSessionRepository(Api(), GatewayConversationPort(null) { rpc }, registry,
+            diagnostic = { lines += it })
         val router = runBlocking { repo.ensureRoutingSession() }
         assertEquals("s-old", router.storedSessionId)
         assertFalse(registry.router()!!.retired)
         assertEquals(RoutingContract.VERSION.toString(), store.getString(AppSessionRepository.KEY_ROUTER_MIGRATION))
-        assertEquals(listOf("session.create", "session.resume"), calls.toList())
+        assertEquals(listOf("session.create"), calls.toList())
         assertTrue(lines.none { it.contains("RVSENTINEL") })
     }
 }

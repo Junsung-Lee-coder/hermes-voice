@@ -84,6 +84,7 @@ class WatchMinimalUiRoboTest {
     private lateinit var app: WatchApp
     private var scenario: ActivityScenario<WatchActivity>? = null
     private val sent: MutableList<Triple<String, String, ByteArray>> = Collections.synchronizedList(mutableListOf())
+    private val opened: MutableList<String> = Collections.synchronizedList(mutableListOf())
     private val requests = ConcurrentLinkedQueue<ReaderRequest>()
     private val rows = (1..3).map { ReaderSessionRow("qa-fixture-$it", "QA fixture $it", "qa$it", "synthetic rows", 0.0) }
 
@@ -106,6 +107,7 @@ class WatchMinimalUiRoboTest {
         }
         val channels = mockk<ChannelClient>()
         every { channels.openChannel(any(), any()) } answers {
+            opened += secondArg<String>()
             val c = mockk<ChannelClient.Channel>()
             every { c.path } returns secondArg()
             every { c.nodeId } returns PHONE
@@ -283,6 +285,27 @@ class WatchMinimalUiRoboTest {
         swipeLeft(); swipeLeft()
         assertTrue("never an empty history or the old Home", onSelector())
         assertTwoScreensOnly()
+    }
+
+    @Test fun W27_08_aRestartAndAnUncertainAcceptanceAreSaidAndTheWatchSendsNothingAgain() {
+        launch()
+        assertTrue(onSelector())
+        assertTrue(await { app.reader.value.sessions.rows.isNotEmpty() })
+        val before = sent.size
+        val restarting = "Not sent: Hermes is restarting or updating. Say it again in a few minutes"
+        val uncertain = "Acceptance uncertain: check the conversation. Do not retry this request"
+        for ((id, text) in listOf("watch-ui-0008" to restarting, "watch-ui-0009" to uncertain)) {
+            phoneSays(id, text)
+            assertTrue("said as the Phone said it", compose.onAllNodesWithText(text).fetchSemanticsNodes().size == 1)
+            assertTrue("acknowledged once it was on screen", await { acks(id).isNotEmpty() })
+            idle(120_000)
+            assertEquals("acknowledged once", 1, acks(id).size)
+            assertTrue("still said two minutes later", shown(text))
+        }
+        val since = sent.toList().drop(before).map { it.second }.toSet()
+        assertTrue("only acknowledgements and list reads leave the Watch: $since", since.all { it == WatchLinkPaths.STATE_ACK || it == WatchLinkPaths.READER_REQUEST })
+        assertEquals("no recording is sent", emptyList<String>(), opened.toList())
+        assertEquals(WatchPhase.IDLE, app.talk.value.phase)
     }
 
     companion object {

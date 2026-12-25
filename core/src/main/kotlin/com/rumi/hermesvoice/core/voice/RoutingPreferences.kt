@@ -31,16 +31,29 @@ sealed class TurnRouting {
     }
 }
 
-/**
- * The acknowledgement for a direct turn, worded by the Phone from the conversation
- * the user selected (there is no router sentence). Korean when the request contains Hangul,
- * otherwise English, like [CreateAck].
- */
+/** The default voice prompt and direct turns use the same short confirmations. */
+internal object RouteAck {
+    fun english(alias: String) = "Sending to $alias."
+    fun korean(alias: String) = "$alias 대화로 보냅니다."
+
+    /** A routing session may have its own wording. Only an exact double of a default is redundant. */
+    fun collapseDuplicate(alias: String, ack: String): String {
+        val en = english(alias)
+        val ko = korean(alias)
+        return when (ack) {
+            "$en $en" -> en
+            "$ko $ko" -> ko
+            else -> ack
+        }
+    }
+}
+
+/** A direct turn has no router sentence. Use Korean for Hangul input, otherwise English. */
 object DirectAck {
     private val HANGUL = Regex("[\\uAC00-\\uD7A3\\u1100-\\u11FF\\u3130-\\u318F]")
 
     fun compose(alias: String, transcript: String): String =
-        if (HANGUL.containsMatchIn(transcript)) "$alias 대화로 보냅니다." else "Sending to $alias."
+        if (HANGUL.containsMatchIn(transcript)) RouteAck.korean(alias) else RouteAck.english(alias)
 }
 
 /**

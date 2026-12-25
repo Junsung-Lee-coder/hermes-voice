@@ -82,7 +82,7 @@ class ReceivedFinalR10RoboTest : PhoneNavRoboBase() {
             .put("rest_requests", reads.size).toString()
     }
     private fun answers()=app.getSystemService(NotificationManager::class.java).activeNotifications.filter {
-        it.notification.channelId in setOf("reply_arrival","reply_arrival_quiet") && !it.tag.endsWith("#notice")
+        it.notification.channelId in setOf("reply_arrival","reply_arrival_quiet") && it.replyIdentity?.endsWith("#notice") == false
     }
     @Test fun R01_onlyGenuineReceiveOrdersListNotOutgoingOrRefresh() {
         val a=titled("First","first");val b=titled("Second","second")
@@ -152,9 +152,9 @@ class ReceivedFinalR10RoboTest : PhoneNavRoboBase() {
             val text=answers().map { it.notification.extras.getCharSequence(Notification.EXTRA_TEXT).toString() }
             text.any { it.contains("retained later final") } && text.any { it.contains("other distinct final") }
         }
-        val initial=answers().map { it.tag }.toSet()
+        val initial=answers().map { it.replyIdentity }.toSet()
         vm.refresh();waitFor("replayed refresh completed") { vm.state.value.status.isEmpty() }
-        assertEquals(initial,answers().map { it.tag }.toSet())
+        assertEquals(initial,answers().map { it.replyIdentity }.toSet())
         assertEquals(listOf("exactly one prompt"),fake.rawPrompts.map { it.second })
     }
 
@@ -169,10 +169,15 @@ class ReceivedFinalR10RoboTest : PhoneNavRoboBase() {
         assertTrue(answers().isEmpty()); assertTrue(fake.prompts.isEmpty())
         shadowOf(app).grantPermissions(Manifest.permission.POST_NOTIFICATIONS)
         vm.refresh()
-        waitFor("both pending finals recover on permitted execution") { answers().size==2 }
-        val keys=answers().map { it.tag }.toSet()
+        val rows = fake.rows.getValue(a).messages.filter { it.optString("message_uid") in setOf("denied-1", "denied-2") }
+        assertEquals(2, rows.size)
+        waitFor("both finals are acknowledged individually, with one active alert") {
+            rows.all { app.received.canonicalRow(a, it.getLong("id"))?.optBoolean("phone") == true } && answers().size == 1
+        }
+        assertEquals("second pending final", answers().single().notification.extras.getCharSequence(Notification.EXTRA_TEXT).toString())
+        val keys=answers().map { it.replyIdentity }.toSet()
         vm.refresh();waitFor("duplicate scan settles") { vm.state.value.status.isEmpty() }
-        assertEquals(keys,answers().map { it.tag }.toSet()); assertTrue(fake.prompts.isEmpty())
+        assertEquals(keys,answers().map { it.replyIdentity }.toSet()); assertTrue(fake.prompts.isEmpty())
         assertFalse(answers().any { it.notification.extras.getCharSequence(Notification.EXTRA_TEXT).toString().contains("verification") })
     }
 
@@ -239,8 +244,8 @@ class ReceivedFinalR10RoboTest : PhoneNavRoboBase() {
             waitFor("storage recovery availability is visible") { rule.onAllNodesWithText("storage",substring=true).fetchSemanticsNodes().isNotEmpty() }
             fail.set(false);vm.refresh()
             waitFor("retained final is recovered after permitted storage resumes") { answers().size==1 }
-            val tags=answers().map { it.tag };vm.refresh();waitFor("replay completed") { vm.state.value.status.isEmpty() }
-            assertEquals(tags,answers().map { it.tag });assertTrue(fake.prompts.isEmpty())
+            val tags=answers().map { it.replyIdentity };vm.refresh();waitFor("replay completed") { vm.state.value.status.isEmpty() }
+            assertEquals(tags,answers().map { it.replyIdentity });assertTrue(fake.prompts.isEmpty())
         } finally { fail.set(false);unmockkAll() }
     }
 
@@ -340,7 +345,7 @@ class ReceivedFinalR10RoboTest : PhoneNavRoboBase() {
         val a=titled("Cancel source","cancel");val vm=showWith(a)
         received(a,"canonical final before cancel",1000.0,"cancel-one");vm.refresh()
         waitFor("actual OS final before exact cancellation") { answers().size==1 }
-        val identity=answers().single().tag
+        val identity=checkNotNull(answers().single().replyIdentity)
         val rowId=fake.rows.getValue(a).messages.first { it.optString("message_uid")=="cancel-one" }.getLong("id")
         val reply=com.rumi.hermesvoice.core.notify.FinalReply(identity,a,com.rumi.hermesvoice.core.VoiceOrigin.PHONE,false,true,
             com.rumi.hermesvoice.core.notify.FinalReplySource.TEXT,text="canonical final before cancel")
@@ -353,7 +358,7 @@ class ReceivedFinalR10RoboTest : PhoneNavRoboBase() {
         assertTrue("exact cancellation removes and fences its own arrival",answers().isEmpty())
         received(a,"next distinct final remains eligible",1001.0,"cancel-two");vm.refresh()
         waitFor("cancellation is not a blanket session mute") { answers().size==1 }
-        assertNotEquals(identity,answers().single().tag)
+        assertNotEquals(identity,answers().single().replyIdentity)
         assertTrue(answers().single().notification.extras.getCharSequence(Notification.EXTRA_TEXT).toString().contains("next distinct final"))
         assertTrue(fake.prompts.isEmpty())
     }
@@ -374,9 +379,9 @@ class ReceivedFinalR10RoboTest : PhoneNavRoboBase() {
         systemBack();vm.refresh();waitFor("canonical retained reconciliation finished") { vm.state.value.status.isEmpty() }
         waitFor("canonical final really posted") { answers().isNotEmpty() }
         assertEquals("live and history intake are the SAME final, not two alerts",1,answers().size)
-        val tags=answers().map { it.tag }.toSet()
+        val tags=answers().map { it.replyIdentity }.toSet()
         vm.refresh();waitFor("second replay finishes") { vm.state.value.status.isEmpty() }
-        assertEquals(tags,answers().map { it.tag }.toSet())
+        assertEquals(tags,answers().map { it.replyIdentity }.toSet())
         assertEquals(listOf("canonical once"),fake.rawPrompts.map { it.second })
     }
 

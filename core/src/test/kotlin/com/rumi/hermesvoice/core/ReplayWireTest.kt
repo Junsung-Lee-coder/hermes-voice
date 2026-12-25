@@ -89,10 +89,10 @@ class ReplayWireTest {
     }
 
     @Test
-    fun `a failed reply says why with a fixed phrase only and never an arbitrary exception text`() {
+    fun `delivery status omits audio failure and replay instructions even with a headset note`() {
         val withNote = VoiceTurnOutcome.DeliveredResponseFailed(route(), listOf(SpokenRole.FIRST), "x").also { it.note = HeadsetText.VOLUME_ZERO }
-        assertTrue(VoiceOutcomeText.describe(withNote), VoiceOutcomeText.describe(withNote).endsWith("the media volume is 0 - raise it, then play the reply again"))
-        assertEquals("Delivered to work; reply playback failed", VoiceOutcomeText.describe(VoiceTurnOutcome.DeliveredResponseFailed(route(), emptyList(), "x")))
+        assertEquals("Delivered to work", VoiceOutcomeText.describe(withNote))
+        assertEquals("Delivered to work", VoiceOutcomeText.describe(VoiceTurnOutcome.DeliveredResponseFailed(route(), emptyList(), "x")))
         assertEquals(HeadsetText.BACKGROUND_FOCUS, HeadsetText.fixedNote(HeadsetText.BACKGROUND_FOCUS))
         assertNull(HeadsetText.fixedNote("java.io.IOException: https://example.invalid/secret?token=abc"))
         assertNull(HeadsetText.fixedNote(null))

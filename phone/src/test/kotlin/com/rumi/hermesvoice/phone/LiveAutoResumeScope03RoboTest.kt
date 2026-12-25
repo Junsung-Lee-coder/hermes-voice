@@ -18,19 +18,28 @@ import org.robolectric.annotation.Config
 class LiveAutoResumeScope03RoboTest:PhoneRoboBase(){
     private var now=1000L
     private val media=ArrayList<Media>()
-    private class Media:LiveTransport{
+    /** Whether the provider confirms and voices each answer. Off, an answer stays owed after its call. */
+    private var confirms=false
+    private class Media(private val confirms:Boolean):LiveTransport{
         var receive:((String)->Unit)?=null;var activity:((Boolean)->Unit)?=null;var mic:((Boolean)->Unit)?=null
         var silenced=false;val packets=java.util.concurrent.ConcurrentLinkedQueue<String>()
         override fun observeActivity(listener:(Boolean)->Unit){activity=listener}
         override fun observeMicrophone(listener:(Boolean)->Unit){mic=listener}
         override suspend fun connect(history:JSONArray,event:(String)->Unit){receive=event;mic?.invoke(true);event("{\"type\":\"session.started\",\"session\":{\"id\":\"new-provider\"}}")}
-        override fun send(json:String):Boolean{packets+=json;return true}
+        override fun send(json:String):Boolean{
+            packets+=json;val packet=JSONObject(json);val type=packet.optString("type")
+            if(confirms&&type.endsWith(".append")){
+                receive?.invoke(JSONObject().put("type",type.removeSuffix(".append")+".appended").put("event_id","ack-"+packet.getString("event_id")).put("client_event_id",packet.getString("event_id")).toString())
+                speakTestReport(packet,receive)
+            }
+            return true
+        }
         override fun mute(muted:Boolean){mic?.invoke(!muted)};override fun output(enabled:Boolean){};override fun silence(){silenced=true;mic?.invoke(false)};override fun close(){}
     }
     @Before fun setUp(){
         baseSetUp();shadowOf(app).grantPermissions(Manifest.permission.RECORD_AUDIO)
         app.live.monotonicMs={now}
-        app.live.transportFactory={Media().also{media+=it}}
+        app.live.transportFactory={Media(confirms).also{media+=it}}
         app.live.routeFactory={object:LiveRoute{override fun open()=true;override fun valid()=true;override fun close(){}}}
         app.live.admission={app.live.admitted(it)}
         // These resumes are about the microphone: the owner's late-reply opt-in, under current admission.
@@ -68,13 +77,31 @@ class LiveAutoResumeScope03RoboTest:PhoneRoboBase(){
         arrival(target,"off");settle();assertEquals(2,media.size);assertFalse(app.live.active)
     }
     @Test fun aMissingPermissionPlaysWithNoMicrophoneAndABackgroundAdmissionRefusalKeepsFinalWithoutFallbackOrRetry(){
+        // The first answer is confirmed and heard. Unconfirmed, it would still be owed and take a start of its own below.
+        confirms=true
         val target=conversation("alpha");ready(target);idleLive();shadowOf(app).denyPermissions(Manifest.permission.RECORD_AUDIO)
         arrival(target,"denied");assertTrue(await{media.size==2&&app.live.state.value.ready&&app.live.state.value.listenOnly});assertFalse(app.phoneMic.occupied)
-        assertTrue(await{media.last().packets.any{it.contains("late-denied")}});idleLive()
+        assertTrue(await{media.last().packets.any{it.contains("late-denied")}});settle();idleLive()
         shadowOf(app).grantPermissions(Manifest.permission.RECORD_AUDIO);ready(target);idleLive()
-        app.live.admission={throw IllegalStateException("synthetic OS background admission refusal")}
-        arrival(target,"background");assertTrue(await{app.live.state.value.status.contains("Late answer saved")});assertEquals(3,media.size);assertFalse(app.phoneMic.occupied)
-        app.finalRecovery.requestReconcile();settle();assertEquals(3,media.size);assertTrue(fake.prompts.isEmpty());assertEquals(0,fake.speakRequests.get())
+        // No background microphone admission. The one playback-only start itself is refused.
+        app.live.backgroundMicAdmitted={false}
+        var attempts=0
+        app.live.admission={attempts++;throw IllegalStateException("synthetic OS background admission refusal")}
+        arrival(target,"background");assertTrue(await{attempts==1&&!app.live.active});assertFalse(app.live.state.value.endFailed);assertTrue(app.live.state.value.status.isBlank());assertEquals(3,media.size);assertFalse(app.phoneMic.occupied)
+        app.finalRecovery.requestReconcile();app.live.onForeground();settle();assertEquals(1,attempts);assertEquals(3,media.size);assertTrue(fake.prompts.isEmpty());assertEquals(0,fake.speakRequests.get())
+    }
+    @Test fun aRefusedStartSpendsOnlyTheAnswerItCarriedAndNeitherAnswerIsRetried(){
+        val target=conversation("alpha");ready(target);idleLive();arrival(target,"unconfirmed")
+        assertTrue(await{media.size==2&&media.last().packets.any{it.contains("late-unconfirmed")}})
+        app.live.backgroundMicAdmitted={false}
+        var attempts=0
+        app.live.admission={attempts++;throw IllegalStateException("synthetic OS background admission refusal")}
+        // The provider never confirmed the first answer, so it is still owed and gets one more start.
+        idleLive();app.finalRecovery.requestReconcile();assertTrue(await{attempts==1&&!app.live.active});settle();assertEquals(1,attempts)
+        arrival(target,"next");assertTrue(await{attempts==2&&!app.live.active})
+        repeat(3){app.finalRecovery.requestReconcile();app.live.onForeground();settle()}
+        assertEquals("one start for each answer",2,attempts);assertEquals(2,media.size);assertFalse(app.live.state.value.endFailed)
+        assertTrue(fake.prompts.isEmpty());assertEquals(0,fake.speakRequests.get())
     }
     @Test fun actualNavigationAndLogoutFencesRejectStaleBoundReply(){
         val target=conversation("alpha");val other=conversation("other");ready(target);idleLive()

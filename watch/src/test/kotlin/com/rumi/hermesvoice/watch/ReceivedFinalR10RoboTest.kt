@@ -158,9 +158,9 @@ class ReceivedFinalR10RoboTest {
             deliver(JSONObject(String(wire)).put("scope","c".repeat(64)).toString().toByteArray());deliver(wire,"foreign-phone")
             assertEquals("wrong account and Phone cannot replace pending intake",before,original.localStore.getString("received_finals_v1"))
             shadowOf(original).grantPermissions(Manifest.permission.POST_NOTIFICATIONS);original.onForeground(true)
-            waitFor("the exact received Phone final reaches Watch NotificationManager") { manager.activeNotifications.any { it.tag==identity } }
+            waitFor("the exact received Phone final reaches Watch NotificationManager") { manager.activeNotifications.any { it.replyIdentity==identity } }
             val expectedQuiet=final.optBoolean("quiet",true) || final.optBoolean("private_origin")
-            val posted=manager.activeNotifications.single { it.tag==identity }.notification
+            val posted=manager.activeNotifications.single { it.replyIdentity==identity }.notification
             assertEquals("durable Phone policy reaches real Watch post after permission recovery",
                 if(expectedQuiet) com.rumi.hermesvoice.core.notify.ReplyAlertContent.QUIET_CHANNEL_ID else com.rumi.hermesvoice.core.notify.ReplyAlertContent.CHANNEL_ID,posted.channelId)
             if(expectedQuiet) assertNull(posted.sound)
@@ -168,9 +168,9 @@ class ReceivedFinalR10RoboTest {
             assertFalse("OS posting is not foreground reading",sent.any { it.first=="/hv/v1/finals/receipt" && JSONObject(String(it.second)).optJSONArray("read")?.toString()?.contains(identity)==true })
             original.loadSessions();idle();val removeReq=original.reader.value.sessions.pendingReqId!!
             original.onReaderResponse("phone-node",ReaderResponse(removeReq,ReaderKind.SESSIONS,true,scope=scope,removedSessionIds=listOf(session)).encode());idle()
-            waitFor("explicit removal cancels actual Watch alert") { manager.activeNotifications.none { it.tag==identity } }
+            waitFor("explicit removal cancels actual Watch alert") { manager.activeNotifications.none { it.replyIdentity==identity } }
             deliver(wire);original.onForeground(true);idle()
-            assertTrue("late exact-byte replay cannot revive a removed conversation",manager.activeNotifications.none { it.tag==identity })
+            assertTrue("late exact-byte replay cannot revive a removed conversation",manager.activeNotifications.none { it.replyIdentity==identity })
         } finally { controller.destroy() }
     }
 
@@ -178,7 +178,7 @@ class ReceivedFinalR10RoboTest {
         shadowOf(original).grantPermissions(Manifest.permission.POST_NOTIFICATIONS)
         response(original,true)
         val manager=original.getSystemService(NotificationManager::class.java)
-        waitFor("actual Watch arrival before cancellation") { manager.activeNotifications.any { it.tag==watchIdentity } }
+        waitFor("actual Watch arrival before cancellation") { manager.activeNotifications.any { it.replyIdentity==watchIdentity } }
         val controller=Robolectric.buildService(WatchListenerService::class.java).create()
         fun deliver(row:JSONObject) {
             val bytes=JSONObject().put("v",1).put("scope",namespace).put("finals",JSONArray().put(row)).toString().toByteArray()
@@ -189,13 +189,13 @@ class ReceivedFinalR10RoboTest {
         try {
             val row=JSONObject().put("identity",watchIdentity).put("session_id",id).put("row_id",19).put("uid","native-watch-final").put("final",true)
             deliver(JSONObject(row.toString()).put("cancelled",true))
-            waitFor("canonical Watch cancellation removes the actual OS post") { manager.activeNotifications.none { it.tag==watchIdentity } }
+            waitFor("canonical Watch cancellation removes the actual OS post") { manager.activeNotifications.none { it.replyIdentity==watchIdentity } }
             deliver(row);original.onForeground(true);idle()
-            assertTrue("late replay cannot revive this cancelled final",manager.activeNotifications.none { it.tag==watchIdentity })
+            assertTrue("late replay cannot revive this cancelled final",manager.activeNotifications.none { it.replyIdentity==watchIdentity })
             val uid="watch-after-cancel"
             val next="f"+java.security.MessageDigest.getInstance("SHA-256").digest("$namespace|$id|$uid".toByteArray()).joinToString("") { "%02x".format(it) }
             deliver(JSONObject().put("identity",next).put("session_id",id).put("row_id",20).put("uid",uid).put("final",true))
-            waitFor("the next distinct Watch final remains eligible") { manager.activeNotifications.any { it.tag==next } }
+            waitFor("the next distinct Watch final remains eligible") { manager.activeNotifications.any { it.replyIdentity==next } }
         } finally { controller.destroy() }
     }
 
@@ -207,7 +207,7 @@ class ReceivedFinalR10RoboTest {
         assertTrue(manager.activeNotifications.isEmpty())
         shadowOf(original).grantPermissions(Manifest.permission.POST_NOTIFICATIONS)
         val next=cold();next.onForeground(true)
-        waitFor("durable Watch pending reaches real OS post") { manager.activeNotifications.any { it.tag==watchIdentity } }
+        waitFor("durable Watch pending reaches real OS post") { manager.activeNotifications.any { it.replyIdentity==watchIdentity } }
         waitFor("post receipt follows persistence and real presentation attempt") { sent.any { it.first=="/hv/v1/finals/receipt" } }
         val count=manager.activeNotifications.size
         next.onForeground(true);idle();assertEquals(count,manager.activeNotifications.size)

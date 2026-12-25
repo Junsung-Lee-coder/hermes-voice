@@ -9,13 +9,12 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
-import android.service.notification.StatusBarNotification
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import com.rumi.hermesvoice.core.notify.ReplyAlert
 import com.rumi.hermesvoice.core.notify.ReplyAlertContent
 import com.rumi.hermesvoice.core.notify.ReplyAlertPort
-import com.rumi.hermesvoice.core.voice.DestinationAllowlist
+import com.rumi.hermesvoice.notify.AndroidReplyNotifications
 
 /**
  * The Watch's arrival alert for an unspoken final answer the Phone told it about ([com.rumi.hermesvoice.core.watchlink.ReplyAlertMessage]).
@@ -24,6 +23,8 @@ import com.rumi.hermesvoice.core.voice.DestinationAllowlist
  * lock screen, and a tap that opens exactly the conversation it names.
  */
 class WatchReplyAlertNotifier(private val context: Context) : ReplyAlertPort {
+    private val replies = AndroidReplyNotifications(context, ::openIntent)
+
     override fun show(alert: ReplyAlert): Boolean = show(alert, null, false)
 
     /** [quiet]: the headset is the private output, so this alert makes no sound (its low-importance channel, silent): visual only. */
@@ -31,7 +32,7 @@ class WatchReplyAlertNotifier(private val context: Context) : ReplyAlertPort {
         val manager = context.getSystemService(NotificationManager::class.java) ?: return false
         return try {
             if (!allowed(manager, quiet)) return false
-            manager.notify(alert.identity, NOTIFICATION_ID, build(alert, quiet))
+            replies.post(manager, alert, build(alert, quiet))
             true
         } catch (error: RuntimeException) {
             Log.w(TAG, "reply alert not shown: ${error.javaClass.simpleName}")
@@ -39,53 +40,11 @@ class WatchReplyAlertNotifier(private val context: Context) : ReplyAlertPort {
         }
     }
 
-    /** Removes every stacked reply alert of this Watch for [storedSessionId] (matched by its extra, or for an alert without one by its content intent: see [belongsTo]; so it survives a restart); nothing else is touched. */
-    override fun dismissConversation(storedSessionId: String): Int {
-        val manager = context.getSystemService(NotificationManager::class.java) ?: return 0
-        return try {
-            var removed = 0
-            for (posted in manager.activeNotifications) {
-                if (posted.id != NOTIFICATION_ID || posted.packageName != context.packageName) continue
-                val channel = posted.notification.channelId
-                if (channel != ReplyAlertContent.CHANNEL_ID && channel != ReplyAlertContent.QUIET_CHANNEL_ID) continue
-                if (!belongsTo(posted, storedSessionId)) continue
-                manager.cancel(posted.tag, posted.id)
-                removed += 1
-            }
-            removed
-        } catch (error: RuntimeException) {
-            Log.w(TAG, "reply alerts not dismissed: ${error.javaClass.simpleName}")
-            0
-        }
-    }
+    override fun dismissConversation(storedSessionId: String): Int = replies.dismissConversation(storedSessionId)
 
-    /**
-     * An alert carrying the session extra belongs to exactly that conversation: a different, non-string or otherwise malformed value is
-     * never second-guessed. Only an alert WITHOUT the extra (posted by the previously installed build, which kept the conversation in its
-     * content intent alone) falls back to [legacyContentIntentIs].
-     */
-    private fun belongsTo(posted: StatusBarNotification, storedSessionId: String): Boolean {
-        val extras = posted.notification.extras
-        if (extras != null && extras.containsKey(ReplyAlertContent.EXTRA_SESSION_ID)) {
-            return extras.getString(ReplyAlertContent.EXTRA_SESSION_ID) == storedSessionId
-        }
-        return legacyContentIntentIs(posted, storedSessionId)
-    }
+    override fun cancel(alert: ReplyAlert): Int = replies.cancel(alert)
 
-    /**
-     * Read-only exact identity probe for a legacy alert: the previous build's content PendingIntent was immutable, explicit, and keyed by
-     * request code = identity.hashCode() and the data URI naming conversation + identity. FLAG_NO_CREATE without FLAG_UPDATE_CURRENT returns
-     * the already registered token or null; it never creates, updates or sends anything. The alert matches only when that token is the
-     * alert's own content intent, so another conversation's alert (different data URI) or a hash collision never matches.
-     */
-    private fun legacyContentIntentIs(posted: StatusBarNotification, storedSessionId: String): Boolean {
-        val identity = posted.tag ?: return false
-        val shown = posted.notification.contentIntent ?: return false
-        if (!ReplyAlert.isValidIdentity(identity) || !DestinationAllowlist.isValidSessionId(storedSessionId)) return false
-        val existing = PendingIntent.getActivity(context, identity.hashCode(), openIntent(context, ReplyAlert(identity, storedSessionId)),
-            PendingIntent.FLAG_NO_CREATE or PendingIntent.FLAG_IMMUTABLE) ?: return false
-        return existing == shown
-    }
+    override fun isShowing(alert: ReplyAlert): Boolean = replies.isShowing(alert)
 
     private fun allowed(manager: NotificationManager, quiet: Boolean): Boolean {
         if (android.os.Build.VERSION.SDK_INT >= 33 &&
@@ -161,14 +120,17 @@ class WatchReplyAlertNotifier(private val context: Context) : ReplyAlertPort {
             .setLocalOnly(true)
             .setAutoCancel(false)
             .setContentIntent(open)
-            .addExtras(android.os.Bundle().apply { putString(ReplyAlertContent.EXTRA_SESSION_ID, alert.storedSessionId) })
+            .addExtras(android.os.Bundle().apply {
+                putString(ReplyAlertContent.EXTRA_SESSION_ID, alert.storedSessionId)
+                putString(ReplyAlertContent.EXTRA_IDENTITY, alert.identity)
+            })
         if (quiet) builder.setSilent(true)
         return builder.build()
     }
 
     companion object {
         private const val TAG = "HermesVoiceReply"
-        const val NOTIFICATION_ID = 7
+        const val NOTIFICATION_ID = AndroidReplyNotifications.ID
 
         fun createChannel(context: Context) {
             val manager = context.getSystemService(NotificationManager::class.java)

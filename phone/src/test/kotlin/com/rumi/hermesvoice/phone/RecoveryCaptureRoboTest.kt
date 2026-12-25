@@ -35,7 +35,7 @@ class RecoveryCaptureRoboTest : PhoneRoboBase() {
     @After fun tearDown() { release.countDown(); fake.reconciliationMessagesHook = null; fake.listPageHook = null; baseTearDown() }
 
     private fun alerts() = app.getSystemService(NotificationManager::class.java).activeNotifications
-        .filter { it.notification.channelId in setOf("reply_arrival", "reply_arrival_quiet") && !it.tag.endsWith("#notice") }
+        .filter { it.notification.channelId in setOf("reply_arrival", "reply_arrival_quiet") && it.replyIdentity?.endsWith("#notice") == false }
     /** The recovery run's history read of [id] waits at the dashboard double until released. */
     private fun holdRecoveryRead(id: String) {
         fake.reconciliationMessagesHook = { session, _, _ -> if (session == id) { entered.countDown(); check(release.await(30, TimeUnit.SECONDS)) { "fixture recovery latch not released" } }; 0 }
@@ -148,5 +148,51 @@ class RecoveryCaptureRoboTest : PhoneRoboBase() {
         settle()
         assertTrue(alerts().isEmpty())
         assertTrue(fake.rawPrompts.isEmpty())
+    }
+
+    @Test fun olderPendingFinalCannotReplaceOrReviveANewerSessionAlert() {
+        val target = conversation("ordered")
+        val first = finalOf(target, "older", "older")
+        val second = finalOf(target, "newer", "newer")
+        // Delay the older row's visibility until after B has been swiped away.
+        val messages = fake.rows.getValue(target).messages
+        val delayed = synchronized(messages) { messages.removeAt(messages.lastIndex - 1) }
+        assertEquals(first, delayed.getLong("id"))
+        assertTrue(runBlocking { app.replyAlerts.deliver(reply(target, second)) })
+        val newest = ReceivedConversations.identity(app.bodyScope()!!, target, second, "newer")
+        assertTrue(await(20_000) { app.received.canonicalRow(target,second)?.optBoolean("phone") == true &&
+            alerts().singleOrNull()?.replyIdentity == newest })
+        val manager = app.getSystemService(NotificationManager::class.java)
+        val posted = alerts().single()
+        manager.cancel(posted.tag, posted.id)
+        ReflectionHelpers.setField(app, "received\$delegate", lazyOf(ReceivedConversations(app.localStore, app::bodyScope)))
+        assertNull(app.received.canonicalRow(target, first))
+        synchronized(messages) { messages.add(messages.lastIndex, delayed) }
+        assertTrue(runBlocking { app.replyAlerts.deliver(reply(target, first)) })
+        runBlocking { withTimeout(20_000) { app.finalRecovery.reconcile() } }
+        assertTrue(await { app.received.canonicalRow(target, first)?.optBoolean("phone") == true })
+        assertTrue(alerts().isEmpty())
+        assertTrue(app.received.unread(target))
+    }
+
+    @Test fun R25_07_cancellingAnOlderCanonicalRowPreservesTheNewerAlert() {
+        val target = conversation("target")
+        fun arrive(uid: String): Long {
+            val row = finalOf(target, "answer of $uid", uid)
+            assertTrue(runBlocking { app.replyAlerts.deliver(reply(target, row)) })
+            val identity = ReceivedConversations.identity(app.bodyScope()!!, target, row, uid)
+            assertTrue(await(20_000) {
+                app.received.canonicalRow(target, row)?.optBoolean("phone") == true &&
+                    alerts().singleOrNull()?.replyIdentity == identity
+            })
+            return row
+        }
+        val first = arrive("first")
+        val second = arrive("second")
+        val current = checkNotNull(alerts().single().replyIdentity)
+        assertTrue(runBlocking { app.replyAlerts.deliver(reply(target, first, cancelled = true)) })
+        assertEquals(current, alerts().single().replyIdentity)
+        assertTrue(runBlocking { app.replyAlerts.deliver(reply(target, second, cancelled = true)) })
+        assertTrue(alerts().isEmpty())
     }
 }

@@ -88,14 +88,12 @@ class R5PhoneFailedClearFenceTest : PhoneRoboBase() {
         assertTrue("nothing is claimed deleted: the stored string still holds it", storedAnywhere())
         assertTrue("the user is told, with fixed text", model.state.value.status.contains(PhoneViewModel.UNPLAYED_NOT_CLEARED))
         assertFalse("the note never carries the answer", model.state.value.status.contains(secret))
-        assertTrue(await { app.unplayedReplies.value.isEmpty() })
 
         val fresh = app.wiring()
         settle()
         assertTrue("a new wiring of the same dashboard/profile does not load the stored text", fresh.core.orchestrator.unplayedReplies.value.isEmpty())
-        assertTrue(app.unplayedReplies.value.isEmpty())
         val calls = AtomicInteger()
-        assertFalse("and it cannot be replayed", app.replayReply(identity) { _, _ -> calls.incrementAndGet() })
+        assertFalse("and it cannot be replayed", app.wiring().core.orchestrator.replayAudio(identity) { _, _ -> calls.incrementAndGet() })
         settle()
         assertEquals(0, calls.get())
         assertTrue(fake.rawPrompts.isEmpty())
@@ -118,13 +116,11 @@ class R5PhoneFailedClearFenceTest : PhoneRoboBase() {
         model.saveConnection(app.settings.dashboardUrl, original)
         settle()
         assertTrue("back on the old identity the stored text is still not read", app.wiring().core.orchestrator.unplayedReplies.value.isEmpty())
-        assertTrue(app.unplayedReplies.value.isEmpty())
-        assertFalse(app.replayReply(identity) { _, _ -> })
+        assertFalse(app.wiring().core.orchestrator.replayAudio(identity) { _, _ -> })
     }
 
     @Test fun aSuccessfulClearReportsNothingExtraAndLeavesTheFenceOpen() {
         val identity = seed("turn-ok")
-        assertTrue(app.wiring().core.orchestrator.unplayedReplies.value.any { it.identity == identity })
         val model = PhoneViewModel(app)
         model.signOut()
         assertEquals("Signed out on this phone", model.state.value.status)

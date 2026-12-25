@@ -17,9 +17,10 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.channels.ClosedReceiveChannelException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.isActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeout
@@ -69,73 +70,8 @@ object AttachmentPolicy {
 data class CreatedSession(
     val runtimeId: String,
     val storedSessionId: String,
-    /** What `session.create` reported for the session's model and provider (its `info`), "" when absent. */
-    val model: String = "",
-    val provider: String = "",
-    val reasoningEffort: String = "",
     val revision: Long? = null,
 )
-
-/**
- * A model, provider and reasoning effort pinned to ONE session through tui_gateway's own per-session
- * mechanisms: canonical `session.create` and `session.mutate`, or standalone `config.set` key "model" with the
- * `--session` flag on that session's live runtime id (model_switch: `--session` never persists to
- * config.yaml; `--reasoning` rides with the pick and shares its scope). Never the "reasoning" key,
- * which writes the profile's config when its session isn't live.
- */
-data class SessionRuntimeSpec(val model: String, val provider: String, val reasoningEffort: String) {
-    /** The `config.set` value: `<model> --provider <p> --reasoning <effort> --session`. */
-    fun switchValue(): String = "$model --provider $provider --reasoning $reasoningEffort --session"
-
-    /** A stable key recorded once this spec was verified on a session. */
-    val key: String get() = "$model|$provider|$reasoningEffort"
-
-    /**
-     * Whether a session's reported `info` shows this runtime: model and provider must match;
-     * the effort must match when it is reported (a session whose agent isn't built yet omits it).
-     */
-    fun matches(info: JSONObject?, requireEffort: Boolean): Boolean {
-        if (info == null || info.optString("model") != model || info.optString("provider") != provider) return false
-        val effort = info.optString("reasoning_effort")
-        return if (requireEffort) effort == reasoningEffort else effort.isEmpty() || effort == reasoningEffort
-    }
-}
-
-/** How [HermesConversationPort.ensureRuntime] went: whether it switched, and how long it waited for the session's agent. */
-data class RuntimeSetup(val switched: Boolean, val polls: Int, val waitedMs: Long)
-
-/**
- * The limits of one [GatewayConversationPort.ensureRuntime], all on one monotonic clock. The defaults are the
- * production values; tests inject shorter ones.
- */
-data class RuntimeSetupLimits(
-    /** The whole setup: connecting, waiting for the agent, at most one switch, and reading it back. */
-    val budgetMs: Long = GatewayConversationPort.RUNTIME_SETUP_BUDGET_MS,
-    /** Between two reads of a session whose agent isn't built. */
-    val pollMs: Long = GatewayConversationPort.RUNTIME_POLL_MS,
-    /** Time that must be left before a switch of a built agent is sent; [switchReadbackMs] of it stays for the readback. */
-    val switchReserveMs: Long = 5_000L,
-    val switchReadbackMs: Long = 2_000L,
-) {
-    init {
-        require(budgetMs > 0) { "budgetMs must be positive" }
-        require(pollMs > 0) { "pollMs must be positive (no busy polling)" }
-        require(switchReadbackMs > 0 && switchReserveMs > switchReadbackMs) { "switchReserveMs must exceed a positive switchReadbackMs" }
-    }
-}
-
-/**
- * A per-session runtime could not be set or proven on the server ([reason]: a short machine word, then detail written
- * by the app, never the server's own error text). [stage] is where it stopped (connect, poll, switch, readback);
- * [write] whether a switch was sent ("none", "switch"). Once one was sent its effect may exist even when the answer
- * never came.
- */
-class SessionRuntimeException(val reason: String, message: String, val stage: String = "", val write: String = WRITE_NONE) : HermesException(message) {
-    companion object {
-        const val WRITE_NONE = "none"
-        const val WRITE_SWITCH = "switch"
-    }
-}
 
 /** Why following a session's later replies ended ([SubmittedTurn.collectLater]). */
 enum class LaterEnd {
@@ -152,6 +88,10 @@ enum class LaterEnd {
     RELEASED,
 }
 
+/** Optional progress of the admitted turn only. Delta text is a timing hint, never a reply. */
+class TurnProgress(val userRowId: Long? = null, val started: Boolean = false, val text: String = "",
+                   val lastDeltaMs: Long? = null)
+
 /** A prompt accepted by a Hermes session; [collect] streams that turn's recipient events until terminal. */
 interface SubmittedTurn {
     /** Hermes's `prompt.submit` status (`streaming`, `queued`, ...). */
@@ -165,6 +105,9 @@ interface SubmittedTurn {
      * certainty; [collect] then refuses (fail closed) rather than speak another turn's reply.
      */
     val attributable: Boolean
+
+    /** Opt in before collect. Other consumers need not retain a copy of the streamed text. */
+    fun watchProgress(): StateFlow<TurnProgress>? = null
 
     suspend fun collect(timeoutMs: Long, onEvent: suspend (RecipientEvent) -> Unit)
 
@@ -233,38 +176,26 @@ internal class RouterTitleRepair(val run: suspend (String, suspend () -> Unit) -
 }
 
 interface HermesConversationPort {
+    /** Open or reuse the transport only. No session is resumed or prompt submitted. */
+    suspend fun prepareConnection() {}
+
     /**
      * Create a stored row for the app role. The canonical gateway has no hidden seed field.
      */
     suspend fun create(source: String, title: String, seedInstruction: String, hidden: Boolean): CreatedSession
 
-    /** Router creation retains the same request across lost replies and process restarts. */
-    suspend fun createRouter(requestId: String, runtime: SessionRuntimeSpec?, fallback: Boolean,
-                             registeredIds: Set<String> = emptySet()): CreatedSession {
+    /**
+     * Router creation retains the same request across lost replies and process restarts. No model, reasoning
+     * effort or service tier is sent: a new routing session runs on what Hermes gives any new session.
+     */
+    suspend fun createRouter(requestId: String, fallback: Boolean, registeredIds: Set<String> = emptySet()): CreatedSession {
         val source = if (fallback) "tool" else AppSources.ROUTER
         val title = if (fallback) LEGACY_ROUTER_TITLE else INTERACTIVE_ROUTER_TITLE
-        return if (runtime == null) create(source, title, "", true)
-            else create(source, title, "", true, runtime)
+        return create(source, title, "", true)
     }
 
     /** Gateway naming is deferred until registration. Other ports supply the title at create. */
     suspend fun nameInteractiveRouter(created: CreatedSession): Boolean = true
-
-    /** As [create], with [runtime] pinned to the new session only (see [SessionRuntimeSpec]). */
-    suspend fun create(source: String, title: String, seedInstruction: String, hidden: Boolean, runtime: SessionRuntimeSpec): CreatedSession =
-        throw SessionRuntimeException("unsupported", "this connection can't pin a session's model")
-
-    /**
-     * Makes the EXISTING stored session [storedSessionId] run on [runtime], for that session only,
-     * and proves it by reading the session back ([RuntimeSetup.switched]: false when it already was).
-     * A session whose build is starting is waited for first, within one bounded budget; nothing is ever
-     * sent to a session that isn't built (one that may have failed, or not started, ends the setup).
-     * Throws [SessionRuntimeException] when the session isn't confirmed built, the server refused, asked
-     * for confirmation, deferred it, reads back anything else or the outcome is unknown: nothing is
-     * retried here and nothing falls back silently.
-     */
-    suspend fun ensureRuntime(storedSessionId: String, runtime: SessionRuntimeSpec): RuntimeSetup =
-        throw SessionRuntimeException("unsupported", "this connection can't pin a session's model")
 
     suspend fun submit(storedSessionId: String, text: String, attachments: List<OutgoingAttachment> = emptyList()): SubmittedTurn
 
@@ -299,14 +230,8 @@ interface HermesConversationPort {
  */
 class GatewayConversationPort(
     private val profile: String? = null,
-    /** One [ensureRuntime]: connecting, waiting for the agent, at most one switch and its readback (monotonic). */
-    private val runtimeLimits: RuntimeSetupLimits = RuntimeSetupLimits(),
     private val connections: suspend () -> GatewayRpc,
 ) : HermesConversationPort {
-    /** Only the total budget differs from production's limits. */
-    constructor(profile: String?, runtimeSetupBudgetMs: Long, connections: suspend () -> GatewayRpc) :
-        this(profile, RuntimeSetupLimits(budgetMs = runtimeSetupBudgetMs), connections)
-
     /** Turns submitted here whose subscription is still open, per runtime session id. */
     private val open = ConcurrentHashMap<String, MutableSet<GatewaySubmittedTurn>>()
 
@@ -323,21 +248,23 @@ class GatewayConversationPort(
     }
     private val submitOrder = ConcurrentHashMap<String, SubmitOrder>()
 
+    override suspend fun prepareConnection() {
+        try { connections() }
+        catch (cancelled: CancellationException) { throw cancelled }
+        catch (_: Exception) { /* Best effort. A real submit still acquires its own connection. */ }
+    }
+
     /** Every RPC is stamped with the same `profile` the REST calls use, so both hit one session store. */
     private fun params(): JSONObject = JSONObject().apply { if (!profile.isNullOrBlank()) put("profile", profile) }
 
     override suspend fun create(source: String, title: String, seedInstruction: String, hidden: Boolean): CreatedSession =
-        createWith(source, title, hidden, null)
-
-    override suspend fun create(source: String, title: String, seedInstruction: String, hidden: Boolean, runtime: SessionRuntimeSpec): CreatedSession =
-        createWith(source, title, hidden, runtime)
+        createWith(source, title, hidden)
 
     private fun requestId(): String = java.util.UUID.randomUUID().toString().replace("-", "")
 
-    override suspend fun createRouter(requestId: String, runtime: SessionRuntimeSpec?, fallback: Boolean,
-                                      registeredIds: Set<String>) =
+    override suspend fun createRouter(requestId: String, fallback: Boolean, registeredIds: Set<String>) =
         createWith(if (fallback) "tool" else AppSources.ROUTER,
-            if (fallback) LEGACY_ROUTER_TITLE else "", true, runtime, requestId, registeredIds)
+            if (fallback) LEGACY_ROUTER_TITLE else "", true, requestId, registeredIds)
 
     override suspend fun nameInteractiveRouter(created: CreatedSession): Boolean {
         val revision = created.revision ?: return false
@@ -406,7 +333,7 @@ class GatewayConversationPort(
         return highest
     }
 
-    private suspend fun createWith(source: String, title: String, hidden: Boolean, runtime: SessionRuntimeSpec?,
+    private suspend fun createWith(source: String, title: String, hidden: Boolean,
                                    createId: String = requestId(), registeredIds: Set<String> = emptySet()): CreatedSession {
         val canonicalSource = when (source) {
             "tool" -> "tool"
@@ -416,7 +343,6 @@ class GatewayConversationPort(
         }
         val create = params().put("source", canonicalSource).put("hidden", hidden).put("request_id", createId)
         if (source == AppSources.ROUTER) create.put("toolsets", JSONArray())
-        runtime?.let { create.put("model", it.model).put("provider", it.provider).put("reasoning", it.reasoningEffort) }
         val connection = connections()
         val result = connection.call("session.create", create)
         val runtimeId = result.optString("session_id")
@@ -424,7 +350,6 @@ class GatewayConversationPort(
         if (runtimeId.isBlank() || storedId.isBlank()) throw HermesProtocolException("session.create returned no session ids")
         if (storedId in registeredIds || runtimeId in registeredIds)
             throw HermesProtocolException("session.create returned an existing registration")
-        val info = result.optJSONObject("info")
         val revision = (result.opt("revision") as? Number)?.toLong()
         if (revision != null && title.isNotBlank()) {
             // A titled create can resolve someone else's session. Name only the newly created one.
@@ -436,192 +361,7 @@ class GatewayConversationPort(
                 // The create was accepted and its exact identity is already known.
             }
         }
-        return CreatedSession(runtimeId, storedId, info?.optString("model").orEmpty(),
-            info?.optString("provider").orEmpty(), info?.optString("reasoning_effort").orEmpty(), revision)
-    }
-
-    /** Where one [ensureRuntime] is, so that every way it can end is reported for what it is. */
-    private class Setup(val budgetMs: Long) {
-        var stage = STAGE_CONNECT
-        var write = SessionRuntimeException.WRITE_NONE
-        var polls = 0
-
-        /** Reads of the session the gateway answered before any switch. */
-        var reads = 0
-
-        fun fail(reason: String, detail: String) = SessionRuntimeException(reason, detail, stage, write)
-
-        /** After a switch was sent, a lost answer or readback leaves its effect unknown; it may have been applied. */
-        fun unknown(cause: String) = fail("outcome_unknown",
-            "the switch was sent but $cause, so whether it was applied is unknown")
-
-        /** The connection failed or broke (or a call timed out on its own) at this stage. */
-        fun lost(error: Throwable): SessionRuntimeException = when {
-            write != SessionRuntimeException.WRITE_NONE -> unknown("the connection then failed (${error.javaClass.simpleName})")
-            stage == STAGE_CONNECT -> fail("transport", "the gateway couldn't be reached (${error.javaClass.simpleName}); nothing was switched")
-            else -> fail("transport", "reading the routing session failed (${error.javaClass.simpleName}); nothing was switched")
-        }
-
-        /** The one budget ran out (whatever any single call does with its own timeout). */
-        fun timedOut(): SessionRuntimeException = when {
-            write != SessionRuntimeException.WRITE_NONE -> unknown("no answer came within the ${budgetMs / 1000} s setup time")
-            stage == STAGE_CONNECT -> fail("transport", "the gateway couldn't be reached within ${budgetMs / 1000} s; nothing was switched")
-            reads == 0 -> fail("transport", "the gateway didn't answer reading the routing session within ${budgetMs / 1000} s; nothing was switched")
-            else -> fail("not_ready", "the routing session's model was still being built after ${budgetMs / 1000} s " +
-                "(read $reads times); nothing was switched")
-        }
-    }
-
-    override suspend fun ensureRuntime(storedSessionId: String, runtime: SessionRuntimeSpec): RuntimeSetup {
-        val setup = Setup(runtimeLimits.budgetMs)
-        // One monotonic budget for everything (connecting, every call, every wait, the one switch and its readback).
-        // A caller's cancellation goes straight through; every other ending is named from the stage it stopped in
-        // and from whether a switch was already sent, never from how a single call reports its own timeout.
-        try {
-            return withTimeoutOrNull(runtimeLimits.budgetMs) { setUp(storedSessionId, runtime, setup) } ?: throw setup.timedOut()
-        } catch (error: SessionRuntimeException) {
-            throw error
-        } catch (error: CancellationException) {
-            // Still active: not this caller's cancellation but a call's own timeout or cancellation surfacing here.
-            if (currentCoroutineContext().isActive) throw setup.timedOut()
-            throw error
-        } catch (error: HermesRpcException) {
-            // Only the numeric code is kept: the server's own error text (paths, provider details) is never shown.
-            if (setup.write != SessionRuntimeException.WRITE_NONE) throw setup.unknown("reading it back was refused (code ${error.code})")
-            throw setup.fail("rpc_${error.code}", if (setup.stage == STAGE_CONNECT) "the gateway refused the connection (code ${error.code}); nothing was switched"
-                else "the gateway answered reading the routing session with error code ${error.code}; nothing was switched")
-        } catch (error: HermesAuthRequiredException) {
-            if (setup.write == SessionRuntimeException.WRITE_NONE) throw error
-            throw setup.unknown("the connection then needed signing in again")
-        } catch (error: HermesException) {
-            throw setup.lost(error)
-        }
-    }
-
-    private suspend fun setUp(storedSessionId: String, runtime: SessionRuntimeSpec, setup: Setup): RuntimeSetup {
-        val limits = runtimeLimits
-        val started = System.nanoTime()
-        val deadline = started + limits.budgetMs * 1_000_000
-        fun leftMs() = (deadline - System.nanoTime()) / 1_000_000
-        fun done(switched: Boolean) = RuntimeSetup(switched, setup.polls, (System.nanoTime() - started) / 1_000_000)
-        val connection = connections()
-        setup.stage = STAGE_POLL
-        val resume = params().put("session_id", storedSessionId).put("omit_messages", true)
-        suspend fun resumeNow(): JSONObject = connection.call("session.resume", resume, leftMs().coerceIn(1, RESUME_TIMEOUT_MS))
-        var resumed = resumeNow()
-        setup.reads = 1
-        // Every later read must be of the same live record: the runtime id and the session key never change in one setup.
-        val runtimeId = resumed.optString("session_id").ifBlank { throw HermesProtocolException("session.resume returned no runtime session id") }
-        if (resumed.has("revision") && resumed.has("execution_generation"))
-            return setUpCanonical(connection, resumed, runtime, setup, ::resumeNow, ::done, ::leftMs)
-
-        val sessionKey = resumed.optString("session_key")
-        fun same(read: JSONObject) = read.optString("session_id") == runtimeId && read.optString("session_key") == sessionKey
-        // tui_gateway: a cold resume returns _lazy_resume_info and only schedules the agent build; until it is
-        // built, a live resume reports _fallback_session_info (both "lazy": true, no "reasoning_effort").
-        // A config.set with an explicit provider does NOT wait for that build (methods_config_set._set_model), and
-        // the build then prefers the stored runtime over an override pinned meanwhile. So: wait for a built agent.
-        // A live record without an agent that is not "starting" reports "idle" (server._session_live_status) both when
-        // its build completed and FAILED and when its build has NOT STARTED yet (the cold resume only schedules it on a
-        // timer, and another client's lazy or hydrating record never starts it). No answer tells the two apart, so no
-        // switch is ever sent to such a record: recovering a failed build is unsupported here (protocol ambiguity).
-        var idleReads = 0
-        while (!initialized(resumed.optJSONObject("info"))) {
-            // The first read may be the cold resume itself (status "idle" while the build is only scheduled): never judged.
-            if (setup.reads > 1) {
-                when (buildState(resumed)) {
-                    BUILD_STARTING -> idleReads = 0
-                    BUILD_IDLE -> idleReads += 1
-                    else -> throw setup.fail("build_state_unknown", "the routing session's model isn't built and the gateway " +
-                        "didn't say whether it is still being built; nothing was switched")
-                }
-                if (idleReads >= IDLE_READS_UNCONFIRMED) throw setup.fail("initialization_unconfirmed",
-                    "the routing session's model isn't built and the gateway doesn't show it being built (its build may not " +
-                        "have started yet, or may have failed; the gateway doesn't say which); nothing was switched, try again shortly")
-            }
-            if (leftMs() < limits.pollMs + MIN_CALL_MS) throw setup.timedOut()
-            delay(limits.pollMs)
-            setup.polls += 1
-            resumed = resumeNow()
-            setup.reads += 1
-            if (!same(resumed)) throw setup.fail("identity_changed", "the gateway answered for another live session; nothing was switched")
-        }
-        if (runtime.matches(resumed.optJSONObject("info"), requireEffort = true)) return done(switched = false)
-        setup.stage = STAGE_SWITCH
-        if (leftMs() < limits.switchReserveMs) throw setup.fail("insufficient_time",
-            "the routing session's model was built with too little setup time left to switch it safely; nothing was switched")
-        val result = try {
-            switchModel(connection, runtimeId, runtime, setup, SessionRuntimeException.WRITE_SWITCH, leftMs() - limits.switchReadbackMs)
-        } catch (error: HermesRpcException) {
-            throw setup.fail("refused", "the server answered the switch with error code ${error.code}; whether any of it was applied is unknown")
-        }
-        checkAnswer(result, runtime, setup)
-        // The built agent was switched in place: reading it back must show the model, provider AND effort.
-        setup.stage = STAGE_READBACK
-        val readback = resumeNow()
-        val info = readback.optJSONObject("info")
-        return when {
-            !same(readback) || !initialized(info) -> throw setup.unknown("reading the routing session back didn't show a built model")
-            !runtime.matches(info, requireEffort = true) -> throw setup.fail("readback", "reading it back showed another model or effort")
-            else -> done(switched = true)
-        }
-    }
-
-    /** Canonical snapshots report the frozen policy even if the agent has yet to be built. */
-    private suspend fun setUpCanonical(connection: GatewayRpc, snapshot: JSONObject, runtime: SessionRuntimeSpec,
-                                       setup: Setup, resume: suspend () -> JSONObject, done: (Boolean) -> RuntimeSetup,
-                                       leftMs: () -> Long): RuntimeSetup {
-        val id = snapshot.optString("session_id")
-        val storedId = snapshot.optString("stored_session_id")
-        if (storedId.isBlank()) throw setup.fail("identity_changed", "the gateway did not return a stored session id")
-        if (runtime.matches(snapshot.optJSONObject("info"), requireEffort = true)) return done(false)
-        setup.stage = STAGE_SWITCH
-        if (leftMs() < runtimeLimits.switchReserveMs) throw setup.fail("insufficient_time",
-            "the routing session has too little setup time left to switch it safely; nothing was switched")
-        val revision = (snapshot.opt("revision") as? Number)?.toLong()
-        val generation = (snapshot.opt("execution_generation") as? Number)?.toLong()
-        if (revision == null || generation == null) throw setup.fail("build_state_unknown", "the gateway did not return the session revision")
-        val params = JSONObject().put("session_id", id).put("request_id", requestId())
-            .put("expected_revision", revision).put("expected_generation", generation).put("operation", "model")
-            .put("payload", JSONObject().put("model", runtime.model).put("provider", runtime.provider)
-                .put("reasoning", runtime.reasoningEffort))
-        setup.write = SessionRuntimeException.WRITE_SWITCH
-        val result = try {
-            connection.call("session.mutate", params,
-                (leftMs() - runtimeLimits.switchReadbackMs).coerceIn(1, CONFIG_SET_TIMEOUT_MS))
-        } catch (error: HermesRpcException) {
-            throw setup.fail("refused", "the server answered the switch with error code ${error.code}; whether any of it was applied is unknown")
-        }
-        if (result.optBoolean("confirm_required") || result.optString("status") == "confirmation_required")
-            throw setup.fail("confirmation_required", "the server asks for a confirmation the app never gives on your behalf, so it wasn't applied")
-        setup.stage = STAGE_READBACK
-        val readback = resume()
-        if (readback.optString("session_id") != id || readback.optString("stored_session_id") != storedId)
-            throw setup.unknown("reading the routing session back showed another session")
-        if (!runtime.matches(readback.optJSONObject("info"), requireEffort = true))
-            throw setup.fail("readback", "reading it back showed another model or effort")
-        return done(true)
-    }
-
-    /** The app's only `config.set`: key "model" with `--session`, on the live runtime id just resumed, on this connection. */
-    private suspend fun switchModel(connection: GatewayRpc, runtimeId: String, runtime: SessionRuntimeSpec, setup: Setup,
-                                    write: String, timeoutMs: Long): JSONObject {
-        // Marked before sending: once it may have left, its effect may exist whatever happens to the answer.
-        setup.write = write
-        // Never sessionless (refused for "model"), never the "reasoning" key (a sessionless call writes that to the profile's config).
-        return connection.call("config.set", JSONObject().put("session_id", runtimeId).put("key", "model").put("value", runtime.switchValue()),
-            timeoutMs.coerceIn(1, CONFIG_SET_TIMEOUT_MS))
-    }
-
-    /** The switch's own answer: a confirmation is never given, a deferral or another scope or model is not this switch. */
-    private fun checkAnswer(result: JSONObject, runtime: SessionRuntimeSpec, setup: Setup) {
-        when {
-            result.optBoolean("confirm_required") -> throw setup.fail("confirmation_required",
-                "the server asks for a confirmation the app never gives on your behalf, so it wasn't applied")
-            result.optBoolean("deferred") -> throw setup.fail("deferred", "the session was busy; the server would apply it only at its next turn")
-            result.optString("scope") != "session" -> throw setup.fail("scope", "the server didn't limit the switch to this session")
-            result.optString("value") != runtime.model -> throw setup.fail("not_applied", "the server answered with another model")
-        }
+        return CreatedSession(runtimeId, storedId, revision)
     }
 
     override suspend fun submit(storedSessionId: String, text: String, attachments: List<OutgoingAttachment>): SubmittedTurn =
@@ -746,7 +486,8 @@ class GatewayConversationPort(
                     proof.verify(event)
                 }
                 val turn = GatewaySubmittedTurn(subscription, status, turnsToSkip, status == "queued" && turnsToSkip >= 0, acceptance, reopener,
-                    deliveryUnrecoverable = deliveryUnrecoverable, completionProof = completionProof) { done -> open[runtimeId]?.remove(done) }
+                    deliveryUnrecoverable = deliveryUnrecoverable, completionProof = completionProof,
+                    userRowId = result.optLong("user_row_id", -1).takeIf { it > 0 }) { done -> open[runtimeId]?.remove(done) }
                 if (turnsToSkip >= 0 && !deliveryUnrecoverable) open.getOrPut(runtimeId) { ConcurrentHashMap.newKeySet() }.add(turn)
                 turn
             } catch (error: Throwable) {
@@ -773,7 +514,8 @@ class GatewayConversationPort(
         }
         val acceptance = TurnAcceptance(id, anchor, epoch, 0, "canonical-v1", admission)
         return GatewaySubmittedTurn(subscription, status, 0, status == "queued", acceptance,
-            TurnReopener { after -> reopen(storedSessionId, acceptance, after) }) { done -> open[id]?.remove(done) }
+            TurnReopener { after -> reopen(storedSessionId, acceptance, after) },
+            userRowId = result.optLong("user_row_id", -1).takeIf { it > 0 }) { done -> open[id]?.remove(done) }
     }
 
     private class OrdinalBasis(val anchor: Long?, val remaining: Int = 0, val lost: Boolean = false)
@@ -991,50 +733,6 @@ class GatewayConversationPort(
     companion object {
         const val ATTACH_TIMEOUT_MS = 240_000L
         private const val RENAME_TIMEOUT_MS = 3_000L
-        const val CONFIG_SET_TIMEOUT_MS = 90_000L
-
-        /** One [ensureRuntime] as a whole, including every call's own timeout and every wait. */
-        const val RUNTIME_SETUP_BUDGET_MS = 180_000L
-        const val RUNTIME_POLL_MS = 750L
-        private const val RESUME_TIMEOUT_MS = 60_000L
-        private const val MIN_CALL_MS = 250L
-
-        private const val STAGE_CONNECT = "connect"
-        private const val STAGE_POLL = "poll"
-        private const val STAGE_SWITCH = "switch"
-        private const val STAGE_READBACK = "readback"
-
-        private const val BUILD_STARTING = "starting"
-        private const val BUILD_IDLE = "idle"
-        private const val BUILD_UNKNOWN = "unknown"
-
-        /** Later "idle" reads in a row (0.75 s apart in production) after which the setup stops, with no switch sent. */
-        private const val IDLE_READS_UNCONFIRMED = 2
-
-        /**
-         * A live resume of a session whose agent isn't built (lazy info): tui_gateway's _session_live_status says
-         * "starting" while its build runs, and "idle" (not running) when no build is running: after a build that
-         * completed without an agent (failed) AND before a build has started. No status, another status, a non-lazy
-         * info or no running flag is unknown.
-         */
-        private fun buildState(read: JSONObject): String {
-            val info = read.optJSONObject("info")
-            if (info == null || !info.optBoolean("lazy", false)) return BUILD_UNKNOWN
-            return when (read.opt("status") as? String) {
-                "starting" -> BUILD_STARTING
-                "idle" -> if (read.opt("running") == false) BUILD_IDLE else BUILD_UNKNOWN
-                else -> BUILD_UNKNOWN
-            }
-        }
-
-        /**
-         * A session whose agent is built: tui_gateway's session.resume reports it with server._session_info, which
-         * always carries "reasoning_effort" (possibly "") and never "lazy"; both not-yet-built shapes
-         * (_lazy_resume_info, _fallback_session_info) carry "lazy": true and no "reasoning_effort". A bare model
-         * name is not readiness.
-         */
-        fun initialized(info: JSONObject?): Boolean =
-            info != null && !info.optBoolean("lazy", false) && info.has("reasoning_effort")
     }
 }
 
@@ -1067,9 +765,30 @@ private class GatewaySubmittedTurn(
      * normal terminal-failure path instead of silently returning Accepted/untracked. */
     private val deliveryUnrecoverable: Boolean = false,
     private val completionProof: (suspend (RecipientEvent.Complete) -> Boolean)? = null,
+    private val userRowId: Long? = null,
     private val onReleased: (GatewaySubmittedTurn) -> Unit,
 ) : SubmittedTurn {
     override val attributable: Boolean = turnsToSkip >= 0
+    private var progress: MutableStateFlow<TurnProgress>? = null
+    override fun watchProgress(): StateFlow<TurnProgress> =
+        progress ?: MutableStateFlow(TurnProgress(userRowId)).also { progress = it }
+
+    // Replays can have fresh sequence numbers. Hermes offsets, like String indices,
+    // count UTF-16 code units within one segment. Append only the unseen suffix.
+    private val offsets by lazy { mutableMapOf<Int, Int>() }
+    private fun delta(payload: JSONObject?) {
+        val flow = progress ?: return
+        val chunk = payload?.opt("text") as? String ?: return
+        val segment = payload.optInt("segment", -1)
+        val offset = payload.optInt("offset", -1)
+        val suffix = if (segment >= 0 && offset >= 0) {
+            val seen = offsets[segment] ?: 0
+            if (offset > seen || seen - offset >= chunk.length) return
+            offsets[segment] = offset + chunk.length
+            chunk.drop(seen - offset)
+        } else chunk
+        if (suffix.isNotEmpty()) flow.value = TurnProgress(userRowId, true, flow.value.text + suffix, System.nanoTime() / 1_000_000)
+    }
 
     /** This turn's own reply has completed; the subscription stays open only for [collectLater]. */
     @Volatile private var ownDone = false
@@ -1220,7 +939,9 @@ private class GatewaySubmittedTurn(
                         owned = true
                         started = true
                         ownedAfterMs = elapsed()
+                        progress?.value = TurnProgress(userRowId, started = true)
                     }
+                    "message.delta" -> if (owned) delta(event.payload)
                     "message.complete" -> if (!owned && admissionId.isEmpty()) {
                         if (turnsToSkip > 0) turnsToSkip--
                         // This session's next turn is ours (turnsToSkip is 0), and it ended in failure before it

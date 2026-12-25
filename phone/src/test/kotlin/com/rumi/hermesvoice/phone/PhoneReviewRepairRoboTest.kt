@@ -61,7 +61,7 @@ class PhoneReviewRepairRoboTest : PhoneRoboBase() {
         it.notification.channelId == "reply_arrival" || it.notification.channelId == "reply_arrival_quiet"
     }
 
-    private fun tags() = alerts().map { it.tag }.toSet()
+    private fun identities() = alerts().map { it.replyIdentity }.toSet()
 
     private fun showing(intent: android.content.Intent? = null) {
         controller = Robolectric.buildActivity(MainActivity::class.java, intent ?: android.content.Intent(app, MainActivity::class.java)).setup()
@@ -97,7 +97,7 @@ class PhoneReviewRepairRoboTest : PhoneRoboBase() {
     @Test fun A1_theAlertIsNotRemovedByTheTapItself() {
         val work = conversation("work")
         val identity = arrive(work, "Away answer.")
-        assertTrue(await { identity in tags() })
+        assertTrue(await { identity in identities() })
         assertEquals("kept until the conversation was read again", 0, alerts().single().notification.flags and Notification.FLAG_AUTO_CANCEL)
     }
 
@@ -108,20 +108,20 @@ class PhoneReviewRepairRoboTest : PhoneRoboBase() {
         idle(100)
         fake.injectRow(work, "assistant", "Away answer.")
         val identity = arrive(work, "Away answer.")
-        assertTrue(await { identity in tags() })
+        assertTrue(await { identity in identities() })
         closeScreen()
         val failing = AtomicBoolean(true)
         failReads(work, failing)
         showing(replyTap(work))
         settle()
-        assertTrue("the conversation could not be read, so its alert stays: ${tags()}", identity in tags())
+        assertTrue("the conversation could not be read, so its alert stays: ${identities()}", identity in identities())
         assertEquals("and the open request is kept for the next tap", work, app.pendingOpen.value)
         failing.set(false)
         controller!!.newIntent(replyTap(work))
         val model = model()
         assertTrue("the second tap opens it", await(20_000) { model.state.value.selected?.storedSessionId == work })
         assertTrue("the request is spent only now", await { app.pendingOpen.value == null })
-        assertTrue("and the alert goes once the history was read: ${tags()}", await(20_000) { tags().isEmpty() })
+        assertTrue("and the alert goes once the history was read: ${identities()}", await(20_000) { identities().isEmpty() })
     }
 
     @Test fun A3_aRefusedShowKeepsTheIdentityUnspent_theRetryShowsItOnce_andTheNextRepeatIsDeduplicated() {
@@ -129,10 +129,10 @@ class PhoneReviewRepairRoboTest : PhoneRoboBase() {
         shadowOf(app).denyPermissions(Manifest.permission.POST_NOTIFICATIONS)
         val identity = arrive(work, "Away answer.", "chat-refused")
         settle()
-        assertTrue("nothing could be shown: ${tags()}", tags().isEmpty())
+        assertTrue("nothing could be shown: ${identities()}", identities().isEmpty())
         shadowOf(app).grantPermissions(Manifest.permission.POST_NOTIFICATIONS)
         arrive(work, "Away answer.", "chat-refused")
-        assertTrue("the same final identity is shown once the surface works", await { identity in tags() })
+        assertTrue("the same final identity is shown once the surface works", await { identity in identities() })
         arrive(work, "Away answer.", "chat-refused")
         settle()
         assertEquals("one alert per final identity", 1, alerts().size)
@@ -145,15 +145,15 @@ class PhoneReviewRepairRoboTest : PhoneRoboBase() {
         failReads(work, failing)
         fake.injectRow(work, "assistant", "Arrived answer.")
         val identity = arrive(work, "Arrived answer.", "chat-unread")
-        assertTrue("alerted because nothing proves the answer is on screen: ${tags()}", await(20_000) { identity in tags() })
+        assertTrue("alerted because nothing proves the answer is on screen: ${identities()}", await(20_000) { identity in identities() })
         failing.set(false)
         arrive(work, "Arrived answer.", "chat-unread")
         settle()
-        assertEquals("the final identity is decided once", setOf(identity), tags())
+        assertEquals("the final identity is decided once", setOf(identity), identities())
         controller!!.pause().stop()
         idle(100)
         controller!!.restart().start().resume().visible()
-        assertTrue("read again successfully: removed", await(20_000) { tags().isEmpty() })
+        assertTrue("read again successfully: removed", await(20_000) { identities().isEmpty() })
         assertTrue(model.state.value.history.any { it.text == "Arrived answer." })
     }
 
@@ -172,7 +172,7 @@ class PhoneReviewRepairRoboTest : PhoneRoboBase() {
         fake.finishHeldTurn(work)
         app.settings.profile = profile
         app.wiring()
-        assertTrue("a notice is shown: ${tags()}", await(20_000) { alerts().isNotEmpty() })
+        assertTrue("a notice is shown: ${identities()}", await(20_000) { alerts().isNotEmpty() })
         settle()
         val shown = alerts().single().notification
         assertEquals(AcceptedTurnReconciler.NOTICE_TITLE, shown.extras.getString(Notification.EXTRA_TITLE))
@@ -189,15 +189,15 @@ class PhoneReviewRepairRoboTest : PhoneRoboBase() {
         val failing = AtomicBoolean(true)
         failReads(work, failing)
         val identity = arrive(work, "New unseen answer.", "chat-selected-tap")
-        assertTrue(await(20_000) { identity in tags() })
+        assertTrue(await(20_000) { identity in identities() })
         controller!!.newIntent(replyTap(work))
         settle()
-        assertTrue("failed read keeps the existing alert", identity in tags())
+        assertTrue("failed read keeps the existing alert", identity in identities())
         assertEquals("an already-selected conversation does not consume the tap before reading", work, app.pendingOpen.value)
         failing.set(false)
         controller!!.newIntent(replyTap(work))
         assertTrue("successful re-read consumes the request", await(20_000) { app.pendingOpen.value == null })
-        assertTrue("and then dismisses the alert", await(20_000) { identity !in tags() })
+        assertTrue("and then dismisses the alert", await(20_000) { identity !in identities() })
     }
 
     @Test fun A6_aReplyWhoseStoredDisplayTextDiffersIsNotMistakenForOneOnScreenAndStillAlerts() {
@@ -205,7 +205,7 @@ class PhoneReviewRepairRoboTest : PhoneRoboBase() {
         val model = shownWork(work)
         fake.injectRow(work, "assistant", "Streamed text.", displayContent = "Stored display text.")
         val identity = arrive(work, "Streamed text.", "chat-display")
-        assertTrue("the safe direction: an extra alert, not silence: ${tags()}", await(20_000) { identity in tags() })
+        assertTrue("the safe direction: an extra alert, not silence: ${identities()}", await(20_000) { identity in identities() })
         assertNotNull(model.state.value.selected)
     }
 }

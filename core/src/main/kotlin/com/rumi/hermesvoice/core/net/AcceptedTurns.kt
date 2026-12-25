@@ -221,7 +221,7 @@ class AcceptedTurnReconciler(
         }
         if (reply == null || reply.text.isBlank() || !(reply.status == null || reply.status == "complete")) return noticeAndSettle(turn, NOTICE_NO_ANSWER, if (reply?.status == "cancelled") LiveTurnOutcome.Cancelled else LiveTurnOutcome.NoAnswer(NOTICE_NO_ANSWER))
         tellLive(turn, LiveTurnOutcome.Final(reply.text, reply.finalRowId, reply.messageUid))
-        if (handOff(turn, "reply", "final", reply.text, null, reply.finalRowId)) turns.settle(turn.id)
+        if (handOff(turn, "reply", "final", reply.text, null, reply.finalRowId, reply.messageUid)) turns.settle(turn.id)
     }
 
     private suspend fun noticeAndSettle(turn: AcceptedTurn, text: String, live: LiveTurnOutcome = LiveTurnOutcome.NoAnswer(text)) {
@@ -229,13 +229,13 @@ class AcceptedTurnReconciler(
         if (handOff(turn, "notice", "notice", text, NOTICE_TITLE)) turns.settle(turn.id)
     }
 
-    private suspend fun handOff(turn: AcceptedTurn, textPart: String, voicePart: String, text: String, noticeTitle: String?, finalRowId:Long?=null): Boolean {
+    private suspend fun handOff(turn: AcceptedTurn, textPart: String, voicePart: String, text: String, noticeTitle: String?, finalRowId:Long?=null, messageUid: String = ""): Boolean {
         val isText = turn.kind != AcceptedKind.VOICE
         val reply = FinalReply(ReplyAlert.identityOf(turn.id, if (isText) textPart else voicePart), turn.storedSessionId, turn.origin,
             heard = false, cancelled = false, source = if (isText) FinalReplySource.TEXT else FinalReplySource.OWN,
             // This journal has no original output policy. A current missing headset cannot
             // positively authorize sound for a recovered answer or its recovery notice.
-            text = text, quiet = true, noticeTitle = noticeTitle, canonicalRowId=finalRowId, namespace=turn.namespace, watchNode=turn.watchNode)
+            text = text, quiet = true, noticeTitle = noticeTitle, canonicalRowId=finalRowId, namespace=turn.namespace, watchNode=turn.watchNode, messageUid=messageUid)
         return try {
             val handler = deliver
             if (handler != null) handler(reply) else { finalReply(reply); true }

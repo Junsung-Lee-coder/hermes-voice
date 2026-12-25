@@ -45,7 +45,7 @@ class PhoneQuietReplyAlertTest {
         assertEquals(NotificationManager.IMPORTANCE_LOW, manager.getNotificationChannel("reply_arrival_quiet").importance)
         assertEquals(Notification.GROUP_ALERT_SUMMARY, shown.notification.groupAlertBehavior)
         assertNull(shown.notification.sound)
-        assertEquals("turn-1#later1", shown.tag)
+        assertEquals("turn-1#later1", shown.replyIdentity)
     }
 
     @Test fun `a quiet alert keeps the visible text the tap and the not-local-only bridge behaviour`() {
@@ -71,5 +71,26 @@ class PhoneQuietReplyAlertTest {
         notifier.show(alert, preview, quiet = true)
         notifier.show(alert, preview, quiet = true)
         assertEquals(1, manager.activeNotifications.size)
+    }
+
+    @Test fun differentAnswersSwitchChannelsInPlaceAndNormalAlertsRemainAudible() {
+        assertTrue(notifier.show(alert, preview, quiet = false))
+        val key = manager.activeNotifications.single().key
+        val quiet = alert.copy(identity = "turn-2#final")
+        assertTrue(notifier.show(quiet, preview, quiet = true))
+        val silent = manager.activeNotifications.single()
+        assertEquals(key, silent.key)
+        assertEquals(quiet.identity, silent.replyIdentity)
+        assertEquals("reply_arrival_quiet", silent.notification.channelId)
+        assertEquals(Notification.GROUP_ALERT_SUMMARY, silent.notification.groupAlertBehavior)
+        assertNull(silent.notification.sound)
+        val normal = alert.copy(identity = "turn-3#final")
+        assertTrue(notifier.show(normal, preview, quiet = false))
+        val latest = manager.activeNotifications.single()
+        assertEquals(key, latest.key)
+        assertEquals(normal.identity, latest.replyIdentity)
+        assertEquals("reply_arrival", latest.notification.channelId)
+        assertEquals(0, latest.notification.flags and Notification.FLAG_ONLY_ALERT_ONCE)
+        assertTrue(latest.notification.groupAlertBehavior != Notification.GROUP_ALERT_SUMMARY)
     }
 }

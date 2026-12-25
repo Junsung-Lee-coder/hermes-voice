@@ -14,6 +14,10 @@ import io.mockk.every
 import io.mockk.mockk
 import com.rumi.hermesvoice.core.FakeHermesDashboard
 import com.rumi.hermesvoice.core.VoiceOrigin
+import com.rumi.hermesvoice.core.diag.DiagCode
+import com.rumi.hermesvoice.core.diag.DiagFail
+import com.rumi.hermesvoice.core.diag.DiagStage
+import com.rumi.hermesvoice.core.diag.LiveBound
 import com.rumi.hermesvoice.core.settings.WatchSettings
 import com.rumi.hermesvoice.phone.live.LiveRoute
 import com.rumi.hermesvoice.phone.live.LiveTransport
@@ -128,10 +132,20 @@ class LiveReturnR49RoboTest : PhoneRoboBase() {
     private fun said(m: Media, words: String) = await { m.comments().any { c -> c.getString("content").contains(words) } }
     private fun recover() { val done = java.util.concurrent.atomic.AtomicBoolean(false); app.appScope.launch { try { app.finalRecovery.reconcile() } finally { done.set(true) } }; assertTrue(await { done.get() }) }
     private fun arrival(id: String, uid: String) { fake.injectFinalRow(id, "late-$uid", 1_800_000_100.0, uid); recover() }
-    private fun alerts() = shadowOf(app.getSystemService(NotificationManager::class.java)).activeNotifications.filter { it.notification.channelId.isNotEmpty() }.map { it.notification.extras.getCharSequence(Notification.EXTRA_TEXT).toString() }
-    private fun alerted(words: String) = await { alerts().any { it.contains(words) } }
+    private fun noWarning() {
+        settle()
+        assertTrue(app.getSystemService(NotificationManager::class.java).activeNotifications.none { it.id == ReplyAlertNotifier.LIVE_NOTICE_ID })
+        assertFalse(app.live.state.value.status.contains("saved", ignoreCase = true))
+        assertFalse(app.live.state.value.status.contains("not spoken"))
+        assertFalse(app.live.state.value.endFailed)
+    }
+    private var refusals = 0
+    private fun refused(count: Int = 1) {
+        assertTrue("the attempted reopen ended", await { refusals == count && !app.live.active })
+        noWarning()
+    }
     /** A reopen Android refuses. A missing microphone permission alone no longer refuses one: the reply plays with no microphone. */
-    private fun denyMic() { app.live.admission = { throw SecurityException("synthetic OS refusal") } }
+    private fun denyMic() { app.live.admission = { refusals++; throw SecurityException("synthetic OS refusal") } }
     private fun grantMic() { app.live.admission = { app.live.admitted(it) } }
     /** Accepted and told, or told without acknowledgement, and the call hung up. */
     private fun delegated(origin: VoiceOrigin = phone, acked: Boolean = true): String {
@@ -217,6 +231,36 @@ class LiveReturnR49RoboTest : PhoneRoboBase() {
     @Test fun B2_aFailedHistoryReadAfterHangupIsToldAndNothingIsSent() = failedHistoryReadAfterHangup(phone)
     @Test fun B2_aWatchFailedHistoryReadAfterHangupIsToldAndNothingIsSent() = failedHistoryReadAfterHangup(watch)
 
+    @Test fun failedRequiredHistoryBeforeSendAndRefusedReopenPostOneRequestNotice() {
+        val alpha = worker("alpha")
+        val m = ready()
+        fake.liveRouterBehavior = "hold"
+        decide(route("alpha", "회의록을 요약해 줘"))
+        request(m)
+        routerHeld()
+        hangUp()
+        val failedReads = java.util.concurrent.atomic.AtomicInteger()
+        fake.messagesHook = { id, _, limit ->
+            if (id == alpha && limit == 30) { failedReads.incrementAndGet(); 500 } else 0
+        }
+        var attempts = 0
+        app.live.admission = { attempts++; throw IllegalStateException("synthetic OS refusal") }
+        val manager = app.getSystemService(NotificationManager::class.java)
+        try {
+            finishRouter()
+            assertTrue(await { manager.activeNotifications.any { it.id == ReplyAlertNotifier.LIVE_NOTICE_ID } })
+            assertTrue(failedReads.get() > 0)
+            app.live.onForeground(); settle()
+            val notice = manager.activeNotifications.single { it.id == ReplyAlertNotifier.LIVE_NOTICE_ID }
+            assertTrue(notice.tag?.startsWith("request-") == true)
+            assertEquals(ReplyAlertNotifier.NOT_SUBMITTED,
+                notice.notification.extras.getCharSequence(Notification.EXTRA_TEXT).toString())
+            assertEquals(1, attempts)
+            assertEquals(1, media.size)
+            assertEquals(0, fake.rawPrompts.size)
+        } finally { fake.messagesHook = null }
+    }
+
     // R4-02: ordinary navigation is no revocation.
     private fun navigatedAfterHangup(navigate: (PhoneViewModel) -> Unit) {
         val alpha = delegated(); hangUp()
@@ -228,15 +272,16 @@ class LiveReturnR49RoboTest : PhoneRoboBase() {
     }
     @Test fun N1_BackOrSettingsAfterHangupKeepsTheWork() = navigatedAfterHangup { it.onUserNavigated() }
     @Test fun N2_openingAnotherConversationAfterHangupKeepsTheWork() { val beta = worker("beta"); navigatedAfterHangup { model -> model.open(app.wiring().core.sessions.registry.all().single { it.storedSessionId == beta }) } }
-    @Test fun N3_aSavedHandoffAndItsAlertSurviveBack() {
+    @Test fun N3_backDoesNotReviveARefusedHandoff() {
         val alpha = delegated(acked = false)
         denyMic(); hangUp()
-        assertTrue(alerted("handed to alpha"))
+        refused()
         PhoneViewModel(app).onUserNavigated(); settle()
-        assertTrue("the alert stays", alerts().any { it.contains("handed to alpha") })
+        noWarning()
         grantMic(); finish(alpha, "u1")
         woken()
-        assertTrue("the saved handoff is told", said(media.last(), "Hermes accepted"))
+        assertTrue(said(media.last(), "alpha-done"))
+        assertFalse(media.last().comments().any { it.optString("content").contains("Hermes accepted") })
     }
     @Test fun N4_aConnectedCallStillHearsTheHandoffAfterNavigatingDuringRouting() {
         val alpha = holding("alpha")
@@ -259,28 +304,43 @@ class LiveReturnR49RoboTest : PhoneRoboBase() {
         val alpha = delegated(acked = false)
         fail()
         hangUp()
-        assertTrue("alerted in plain words: ${alerts()}", alerted("handed to alpha"))
-        assertTrue("truthful: ${app.live.state.value.status}", await { app.live.state.value.status.contains("saved") })
-        assertFalse(alerts().any { it.contains("Tell the user") })
+        assertTrue(await { app.live.state.value.endReason == "failure" && !app.live.active })
+        noWarning()
         assertEquals(1, fake.rawPrompts.size)
         app.live.admission = { app.live.admitted(it) }
         finish(alpha, "u1")
         woken()
-        assertTrue("the later final makes progress and the saved handoff goes with it", said(media.last(), "alpha-done"))
-        assertTrue(said(media.last(), "Hermes accepted"))
+        assertTrue("a distinct later final still gets its first delivery", said(media.last(), "alpha-done"))
+        assertFalse(media.last().comments().any { it.optString("content").contains("Hermes accepted") })
     }
-    @Test fun W1_anAsynchronousServiceRefusalIsAlertedAndDoesNotBlockLaterProgress() = failedReopen { app.live.admission = { app.mainScope.launch { app.live.end("Android refused the Live foreground microphone", kind = "failure") } } }
-    @Test fun W2_aSynchronousOsRefusalIsAlertedAndDoesNotBlockLaterProgress() = failedReopen { app.live.admission = { throw IllegalStateException("synthetic OS background admission refusal") } }
-    @Test fun W3_theSetupDeadlineIsAlerted() {
+    @Test fun W1_anAsynchronousServiceRefusalIsQuietAndDoesNotBlockLaterProgress() = failedReopen { app.live.admission = { app.mainScope.launch { app.live.end("Android refused the Live foreground microphone", kind = "failure") } } }
+    @Test fun W2_aSynchronousOsRefusalIsQuietAndDoesNotBlockLaterProgress() = failedReopen { app.live.admission = { throw IllegalStateException("synthetic OS background admission refusal") } }
+    @Test fun W3_theSetupDeadlineIsQuiet() {
         delegated(acked = false)
         app.live.admission = { }
-        hangUp()
-        assertTrue("the reopen is admitted and waits", await { app.live.active })
-        idle(29_000)
-        assertTrue("still awaiting Android admission", app.live.active)
-        idle(1_000)
-        assertFalse("the admission bound ends it", app.live.active)
-        assertTrue("alerted: ${alerts()}", alerted("handed to alpha"))
+        val trace = capturePhoneTrace {
+            hangUp()
+            assertTrue("the reopen is admitted and waits", await { app.live.active })
+            idle(29_000)
+            assertTrue("still awaiting Android admission", app.live.active)
+            idle(1_000)
+            assertFalse("the admission bound ends it", app.live.active)
+        }
+        noWarning()
+        assertTrue(app.live.state.value.status.isBlank())
+        val admitted = trace.single { it.getString("ev") == "live_admitted" }
+        assertEquals("automatic", admitted.getString("trigger"))
+        assertEquals("report", admitted.getString("automatic"))
+        val failure = trace.single { it.getString("ev") == "live_setup_failed" }
+        assertEquals("phone_admission", failure.getString("bound"))
+        assertEquals("timeout", failure.getString("fail"))
+        assertEquals("failure", trace.last { it.getString("ev") == "live_ended" }.getString("kind"))
+        val journal = app.diagnostics.log.snapshot()
+        val setup = journal.single { it.code == DiagCode.LIVE_SETUP_FAILED }
+        assertEquals(DiagStage.LIVE_INPUT, setup.stage)
+        assertEquals(LiveBound.PHONE_ADMISSION.id, setup.n)
+        assertEquals(DiagFail.TIMEOUT, setup.fail)
+        assertEquals(DiagFail.UNKNOWN, journal.last { it.code == DiagCode.LIVE_ENDED }.fail)
     }
     @Test fun W4_aWatchThatLostItsControlTellsThePhoneAndTheFallbackComesAtOnce() {
         val alpha = delegated(watch, acked = false)
@@ -288,51 +348,54 @@ class LiveReturnR49RoboTest : PhoneRoboBase() {
         assertTrue("the reopen starts", await { media.size >= 1 && app.live.active })
         app.liveWatch.receive("watch-node", JSONObject().put("v", 1).put("id", "control-$controls").put("op", "lost").put("probe", "p").toString().toByteArray())
         assertTrue(await { !app.live.active })
-        assertTrue("alerted: ${alerts()}", alerted("handed to alpha"))
+        noWarning()
         val attempts = media.size
         finish(alpha, "u1"); recover(); settle()
         assertEquals("no futile reopen of a control the Watch no longer has", attempts, media.size)
         assertFalse(app.phoneMic.occupied)
     }
-    @Test fun W5_comingToTheForegroundRetriesOncePerDebtWithoutALoop() {
+    @Test fun W5_comingToTheForegroundNeverRetriesFailedDelivery() {
         val alpha = delegated(acked = false)
         var admissions = 0
         app.live.admission = { admissions++; throw IllegalStateException("synthetic OS refusal") }
         hangUp()
         assertTrue(await { admissions == 1 })
-        assertTrue(alerted("handed to alpha"))
+        noWarning()
         app.onActivityStarted(); settle()
-        assertEquals("one more attempt for this debt", 2, admissions)
+        assertEquals("only the first attempt", 1, admissions)
         app.onActivityStarted(); settle()
-        assertEquals("and no more", 2, admissions)
+        assertEquals("and no more", 1, admissions)
         app.live.admission = { app.live.admitted(it) }
         finish(alpha, "u1")
         woken()
-        assertTrue("new debt is new progress", said(media.last(), "Hermes accepted")); assertTrue(said(media.last(), "alpha-done"))
+        assertTrue(said(media.last(), "alpha-done"))
+        assertFalse(media.last().comments().any { it.optString("content").contains("Hermes accepted") })
     }
-    @Test fun W6_theForegroundReopensAfterThePermissionIsGranted() {
+    @Test fun W6_permissionAndForegroundDoNotReopenFailedDelivery() {
+        shadowOf(app).denyPermissions(Manifest.permission.POST_NOTIFICATIONS)
         delegated(acked = false)
         denyMic(); hangUp()
-        assertTrue(alerted("handed to alpha"))
-        grantMic(); app.onActivityStarted()
-        woken()
-        assertTrue(said(media.last(), "Hermes accepted"))
+        refused()
+        assertFalse(app.finalRecovery.notice.value.orEmpty().contains("could not be spoken"))
+        shadowOf(app).grantPermissions(Manifest.permission.POST_NOTIFICATIONS)
+        grantMic(); app.onActivityStarted(); settle()
+        assertEquals(1, media.size); assertFalse(app.live.active)
     }
-    @Test fun W7_theUsersTalkHearsWhatARefusedReopenSaved() {
+    @Test fun W7_theUsersTalkDoesNotReadOutARefusedUpdateOrReply() {
         val alpha = delegated(acked = false)
         denyMic(); hangUp()
-        assertTrue(alerted("handed to alpha"))
+        refused()
         finish(alpha, "u1")
-        assertTrue(await { app.live.state.value.status.contains("saved") })
+        refused(2)
         grantMic()
         val talk = ready()
-        assertTrue("the saved handoff", said(talk, "Hermes accepted"))
-        assertTrue("and the saved result", said(talk, "alpha-done"))
+        settle()
+        assertFalse(talk.comments().any { it.optString("content").contains("Hermes accepted") || it.optString("content").contains("alpha-done") })
         assertTrue(talk.comments().all { it.isNull("delegation_id") })
         settle(); assertEquals(1, fake.rawPrompts.size)
         assertEquals("a manual call, no other connection", 1, media.count { it === talk })
     }
-    @Test fun W8_aHandoffAfterAFailedReopenIsNeverOnlySaved() {
+    @Test fun W8_failedReopenDoesNotResubmitOrWarnAboutAHandoff() {
         val alpha = holding("alpha")
         val m = ready(); fake.liveRouterBehavior = "hold"
         decide(route("alpha", "회의록을 요약해 줘"))
@@ -341,10 +404,10 @@ class LiveReturnR49RoboTest : PhoneRoboBase() {
         denyMic(); hangUp()
         finishRouter()
         assertTrue("sent once", await { fake.rawPrompts.size == 1 })
-        assertTrue("alerted: ${alerts()}", alerted("handed to alpha"))
+        refused()
         assertTrue(fake.heldTurns.containsKey(alpha)); assertEquals(1, media.size)
     }
-    @Test fun W9_anUncertainFailureAfterHangupIsToldAndNeverResent() {
+    @Test fun W9_anUncertainFailureAfterHangupIsNeverResent() {
         worker("alpha")
         val release = java.util.concurrent.CountDownLatch(1)
         fake.turnBehavior = { "async_hold" }
@@ -356,14 +419,13 @@ class LiveReturnR49RoboTest : PhoneRoboBase() {
             assertTrue(await { fake.rawPrompts.size == 1 })
             denyMic(); hangUp()
             release.countDown()
-            assertTrue("alerted: ${alerts()}", await { alerts().isNotEmpty() })
-            assertFalse(alerts().any { it.contains("Hermes accepted") })
+            refused()
             settle(); assertEquals(1, fake.rawPrompts.size)
         } finally { release.countDown(); fake.submitReplyFault = null }
     }
 
-    // R4-07 and R4-08: bounded, never silent.
-    @Test fun L1_the33rdNoticeIsCountedAndTold() {
+    // Overflow removes only delivery metadata, without an aggregate warning.
+    @Test fun L1_theNewest32NoticesGetOneFirstDeliveryWithoutAnOverflowWarning() {
         // Exactly 33 acceptance notices: a completed silent turn owes no result notice.
         val alpha = conversation("alpha")
         fake.scripts[alpha] = { listOf(FakeHermesDashboard.complete("NO_REPLY")) }
@@ -373,35 +435,26 @@ class LiveReturnR49RoboTest : PhoneRoboBase() {
             request(m, "d$i", "요청 $i 부탁해")
             assertTrue("request $i was sent", await { fake.rawPrompts.size == i && !app.live.state.value.working && said(m, "\"요청 $i\"") })
         }
-        denyMic(); hangUp()
-        assertTrue("counted: ${alerts()}", alerted("not kept"))
+        assertEquals(32, app.live.follow.noticesFor(app.bodyScope(), phone, null, app.live.callIdentity(), false).size)
+        noWarning()
         fun contextAcks() = ShadowLog.getLogsForTag("HermesVoiceHandoff").count {
             it.msg == "followup_context device=PHONE mode=live acked=true"
         }
         val before = contextAcks()
-        app.live.transportFactory = { Media().also { it.silentReport = "1 earlier Live update"; media += it } }
-        grantMic(); app.onActivityStarted()
+        hangUp()
         woken()
         val next = media.last()
         val reopenedCall = app.live.callIdentity()
         // 32 retained notices each get a 400 ms quiet boundary, independently
         // of the 500 ms lifetime poll. Advance their full delivery budget.
         idle(400L * 33)
-        assertTrue("the count is told", next.comments().any { it.optString("content").contains("1 earlier") })
+        assertFalse("no overflow warning", next.comments().any { it.optString("content").contains("1 earlier") })
         assertTrue("the newest is told", said(next, "\"요청 33\""))
         assertTrue("every kept one is told", said(next, "\"요청 2\""))
         assertFalse("the dropped one is not claimed", next.comments().any { it.getString("content").contains("\"요청 1\"") })
-        assertTrue("all 33 context ACKs arrived", await { contextAcks() == before + 33 })
-        val remaining = app.live.follow.noticesFor(app.bodyScope(), phone, null, reopenedCall, true)
-        assertTrue("only the silent count remains owed", remaining.size == 1 && remaining.single().aggregate)
-        val countPacket = next.comments().single { it.getString("content").startsWith("1 earlier Live update") }
-        speakTestReport(countPacket, next.event)
-        assertTrue("the aggregate notice settles on its own output", await {
-            app.live.follow.noticesFor(app.bodyScope(), phone, null, reopenedCall, true).isEmpty()
-        })
-        assertEquals("the aggregate is offered once", 1, next.comments().count { it.getString("content").startsWith("1 earlier Live update") })
+        assertTrue("all retained context ACKs arrived", await { contextAcks() == before + 32 })
+        assertTrue(await { app.live.follow.noticesFor(app.bodyScope(), phone, null, reopenedCall, true).isEmpty() })
         for (i in 2..33) assertEquals(1, next.comments().count { it.getString("content").contains("\"요청 $i\"") })
-        assertTrue("all retained notices precede the count", next.comments().last().optString("content").startsWith("1 earlier Live update"))
         assertEquals(reopenedCall, app.live.callIdentity())
         assertEquals(2, media.size)
     }
@@ -423,14 +476,13 @@ class LiveReturnR49RoboTest : PhoneRoboBase() {
         // 17 acceptances and 17 unacknowledged results overflow the same 32-notice bound.
         val firstRetainedResult = app.live.follow.noticesFor(app.bodyScope(), phone, null, app.live.callIdentity(), false)
             .single { it.report && it.text.contains("rowless-answer-2-end") }
-        denyMic(); hangUp()
-        assertTrue("both evicted notices are counted", alerted("2 earlier Live updates"))
+        noWarning()
         fun contextAcks() = ShadowLog.getLogsForTag("HermesVoiceHandoff").count {
             it.msg == "followup_context device=PHONE mode=live acked=true"
         }
         val before = contextAcks()
         app.live.transportFactory = { Media().also { it.silentReport = "rowless-answer-2-end"; media += it } }
-        grantMic(); app.onActivityStarted(); woken()
+        hangUp(); woken()
         val next = media.last()
         val reopenedCall = app.live.callIdentity()
         assertTrue(said(next, "rowless-answer-2-end"))
@@ -444,7 +496,7 @@ class LiveReturnR49RoboTest : PhoneRoboBase() {
         // The first result's output starts the event-driven quiet drain.
         // At most 32 quiet boundaries remain, below 32 lifetime poll periods.
         idle(400L * 33)
-        assertTrue("the overflow count is spoken", next.comments().any { it.optString("content").contains("2 earlier Live updates") })
+        assertFalse("no overflow warning is spoken", next.comments().any { it.optString("content").contains("2 earlier Live updates") })
         assertTrue("all retained notices settle on their own output", await {
             app.live.follow.noticesFor(app.bodyScope(), phone, null, app.live.callIdentity(), true).isEmpty()
         })
@@ -454,14 +506,13 @@ class LiveReturnR49RoboTest : PhoneRoboBase() {
             assertEquals(1, comments.count { it.optString("content") == "A reply from conversation \"alpha\": rowless-answer-$i-end" && it.isNull("delegation_id") })
         }
         assertFalse(comments.any { it.optString("content").contains("\"요청 1\"") || it.optString("content").contains("rowless-answer-1-end") })
-        assertEquals(1, comments.count { it.optString("content").startsWith("2 earlier Live updates") })
-        assertTrue("all retained notices precede the count", comments.last().optString("content").startsWith("2 earlier Live updates"))
+        assertEquals(0, comments.count { it.optString("content").startsWith("2 earlier Live updates") })
         assertEquals(17, fake.rawPrompts.size)
         assertEquals(reopenedCall, app.live.callIdentity())
         assertEquals(2, media.size)
     }
 
-    @Test fun delayedRowlessAnswerRetriesWithItsConversationAndNeedsItsBody() {
+    @Test fun delayedRowlessAnswerUsesItsConversationAndNeedsItsBody() {
         val alpha = conversation("alpha")
         val body = "The build passed every verification step"
         val labelled = "A reply from conversation \"alpha\": $body"
@@ -477,8 +528,7 @@ class LiveReturnR49RoboTest : PhoneRoboBase() {
         val owed = app.live.follow.noticesFor(app.bodyScope(), phone, null, app.live.callIdentity(), false)
         val seq = owed.single { it.text == labelled }.seq
         assertEquals(2, owed.size)
-        denyMic(); hangUp()
-        assertTrue(alerted("2 Live updates saved here, not spoken. Latest: A reply from alpha is saved in that conversation"))
+        noWarning()
         assertEquals(owed.map { it.seq }, app.live.follow.noticesFor(app.bodyScope(), phone, null, app.live.callIdentity(), false).map { it.seq })
         assertEquals(alpha, app.live.follow.noticeSession(seq))
         fun contextAcks() = ShadowLog.getLogsForTag("HermesVoiceHandoff").count {
@@ -486,7 +536,7 @@ class LiveReturnR49RoboTest : PhoneRoboBase() {
         }
         val before = contextAcks()
         app.live.transportFactory = { Media().also { it.silentReport = body; media += it } }
-        grantMic(); app.onActivityStarted(); woken()
+        hangUp(); woken()
         val next = media.last()
         assertTrue(await {
             app.live.state.value.boundSessionId == alpha && contextAcks() == before + 2 &&
@@ -516,7 +566,7 @@ class LiveReturnR49RoboTest : PhoneRoboBase() {
         assertEquals(2, media.size)
     }
 
-    @Test fun L2_expiryAlertsEveryOwedNoticeAndNeverReopens() {
+    @Test fun L2_expirySilentlyRetiresEveryOwedNoticeAndNeverReopens() {
         val alpha = holding("alpha")
         val m = ready(); m.acks = false
         decide(route("alpha", "첫 요청"))
@@ -529,18 +579,12 @@ class LiveReturnR49RoboTest : PhoneRoboBase() {
         assertEquals(2, pending.count { it.text.startsWith("Hermes accepted this request") })
         assertEquals(1, pending.count { it.report && it.text.contains("alpha-done") })
         assertEquals(3, pending.size)
-        denyMic(); hangUp()
-        assertTrue(alerted("handed to alpha"))
-        assertTrue(alerted("3 Live updates"))
-        val savedBeforeExpiry = alerts().count { it.contains("3 Live updates") }
         now += app.settings.laterReplyWindowMillis + 1
-        grantMic(); app.onActivityStarted(); settle()
+        hangUp()
+        app.onActivityStarted(); settle()
         assertEquals("the finite window has ended", 1, media.size)
-        assertTrue("all of them are accounted for at expiry: ${alerts()}", await {
-            alerts().count { it.contains("3 Live updates") } > savedBeforeExpiry &&
-                app.live.follow.noticesFor(app.bodyScope(), phone, null, app.live.callIdentity(), true).isEmpty()
-        })
-        assertTrue(app.live.state.value.status, app.live.state.value.status.contains("saved"))
+        assertTrue(app.live.follow.noticesFor(app.bodyScope(), phone, null, app.live.callIdentity(), true).isEmpty())
+        noWarning()
     }
 
     // R4-05: each call's debt is its own.

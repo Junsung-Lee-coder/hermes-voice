@@ -177,8 +177,6 @@ data class PhoneUiState(
     val voiceBusy: Boolean = false,
     /** The accepted voice requests (either device) that are not finished: sending, queued, waiting for a reply or speaking it. */
     val pending: List<com.rumi.hermesvoice.core.voice.PendingTurn> = emptyList(),
-    /** Replies whose audio did not play and can be played again from here ("Play again"). */
-    val unplayed: List<com.rumi.hermesvoice.core.voice.VoiceTurnOrchestrator.UnplayedReply> = emptyList(),
     /** The Phone's hands-free state: listening for the wake phrase, or recording the request after it. */
     val handsFree: HandsFree = HandsFree.IDLE,
     /** Bumped for each recording start/end haptic of a hands-free request (the activity plays it). */
@@ -428,12 +426,11 @@ class PhoneViewModel(application: Application) : AndroidViewModel(application), 
         // A request heard with the app closed: its result shows here when the app is opened.
         viewModelScope.launch { app.phoneWake.notice.collect { line -> if (line != null) _state.update { it.copy(voiceStatus = line) } } }
         viewModelScope.launch { app.phoneWake.micNotice.collect { line -> if (line != null) _state.update { it.copy(micNotice = line) } } }
-        // A later reply of a delivered request (a background completion) was spoken, or couldn't be.
+        // A later reply of a delivered request (a background completion) was queued or spoken.
         viewModelScope.launch { app.laterReplies.collect { line -> if (line != null) _state.update { it.copy(voiceStatus = line) } } }
         // Phone voice turns run in the application, so one started before this screen was (re)created still counts as busy.
         viewModelScope.launch { app.phoneTurns.collect { running -> _state.update { it.copy(voiceBusy = running > 0) } } }
         viewModelScope.launch { app.pendingTurns.collect { list -> _state.update { it.copy(pending = list) } } }
-        viewModelScope.launch { app.unplayedReplies.collect { list -> _state.update { it.copy(unplayed = list) } } }
         viewModelScope.launch { app.headsetMedia.status.collect { status -> _state.update { it.copy(headsetControl = headsetControlLine(status)) } } }
         app.existingWiring()?.let { attachActivity(it.core) }
         refreshWatchStatus()
@@ -1906,15 +1903,6 @@ class PhoneViewModel(application: Application) : AndroidViewModel(application), 
 
     // ── phone hands-free (wake phrase) ───────────────────────────────────────────────────────
 
-    /** Plays one unplayed reply again from its saved text; nothing is sent to Hermes again. */
-    fun playAgain(reply: com.rumi.hermesvoice.core.voice.VoiceTurnOrchestrator.UnplayedReply) {
-        val started = app.replayReply(reply.identity, reply.storedSessionId.takeIf { it.isNotEmpty() }) { heard, detail ->
-            val line = if (heard) "Reply played" else "Reply still not played: ${com.rumi.hermesvoice.core.headset.HeadsetText.fixedNote(detail)?.removePrefix("not played: ") ?: "try again, or read the text"}"
-            _state.update { it.copy(voiceStatus = line, failure = if (heard) it.failure else line) }
-        }
-        if (!started) _state.update { it.copy(voiceStatus = "That reply can't be played again now", failure = "That reply can't be played again now") }
-    }
-
     /** Stops ONE pending request (the pending list's Stop); the global Stop (relay, later replies) is separate and unchanged. */
     fun stopPending(turnId: String) {
         if (!app.stopPendingTurn(turnId)) _state.update { it.copy(voiceStatus = "That request already ended") }
@@ -2152,6 +2140,8 @@ class PhoneViewModel(application: Application) : AndroidViewModel(application), 
         _state.update { it.copy(speakLater = on) }
     }
 
+    fun bluetoothPermissionChanged() = app.privateAudio.refresh()
+
     /**
      * "Use headset" (off by default; Phone-only). It governs new spoken answers and new recordings; an accepted
      * recording or a playback already on the headset is never changed by toggling it.
@@ -2313,11 +2303,10 @@ class PhoneViewModel(application: Application) : AndroidViewModel(application), 
     }
 }
 
-/** A voice request that did not reach Hermes, may have, or whose reply could not be played: said beside Talk. */
+/** A voice request that did not reach Hermes or whose delivery is uncertain: said beside Talk. */
 internal fun com.rumi.hermesvoice.core.voice.VoiceTurnOutcome.failed(): Boolean = when (this) {
     is com.rumi.hermesvoice.core.voice.VoiceTurnOutcome.NotAdmitted, com.rumi.hermesvoice.core.voice.VoiceTurnOutcome.NoSpeech,
-    is com.rumi.hermesvoice.core.voice.VoiceTurnOutcome.RoutingRejected, is com.rumi.hermesvoice.core.voice.VoiceTurnOutcome.NotDelivered,
-    is com.rumi.hermesvoice.core.voice.VoiceTurnOutcome.DeliveredResponseFailed -> true
+    is com.rumi.hermesvoice.core.voice.VoiceTurnOutcome.RoutingRejected, is com.rumi.hermesvoice.core.voice.VoiceTurnOutcome.NotDelivered -> true
     else -> false
 }
 

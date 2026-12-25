@@ -329,6 +329,24 @@ class LaterReplyWindowFollowTest {
         assertEquals(listOf(VoiceOrigin.WATCH, VoiceOrigin.PHONE, VoiceOrigin.WATCH), heard)
     }
 
+    @Test fun aFollowupSaysWhenPartOfItCouldHaveBeenHeard() = runBlocking {
+        val told = Collections.synchronizedList(mutableListOf<String>())
+        var refusals = 1
+        val sink = PlaybackSink { _, cue ->
+            told += "clip ${cue.part}"
+            if (refusals-- > 0) throw HermesPlaybackBusyException("busy")
+        }
+        val orchestrator = orchestrator()
+        val target = PlaybackTarget(VoiceOrigin.PHONE, sink)
+        val long = (1..60).joinToString(" ") { "Sentence number $it of a longer answer that needs more than one clip." }
+        assertTrue(withTimeout(20_000) { orchestrator.speakFollowup(target, "work_session", 1, long, playing = { told += "playing $it" }) })
+        assertEquals("a refused first clip takes it back", listOf("playing true", "clip 0", "playing false", "playing true", "clip 0", "clip 1"), told.take(6))
+        assertEquals("only the first clip announces it", 2, told.count { it == "playing true" })
+        told.clear()
+        assertFalse(orchestrator.speakFollowup(target, "work_session", 2, "not current", current = { false }, playing = { told += "playing $it" }))
+        assertTrue(told.isEmpty())
+    }
+
     @Test
     fun `a follow uses the stored minutes as exact milliseconds - 1, 30 and 4320 minutes`() {
         val settings = AppSettings(InMemoryKeyValueStore())

@@ -43,7 +43,12 @@ class HermesHttpException(
 open class HermesProtocolException(message: String, cause: Throwable? = null) : HermesException(message, cause)
 
 /** The gateway socket was closed by the server with a WebSocket close code (the code, not the reason text, is what diagnostics keep). */
-class HermesGatewayClosedException(val closeCode: Int, message: String) : HermesProtocolException(message)
+class HermesGatewayClosedException(val closeCode: Int, message: String) : HermesProtocolException(message) {
+    companion object {
+        /** The dashboard could not attach this socket to its gateway (`CLOSE_GATEWAY_UNAVAILABLE` in Hermes): sent before any frame is relayed. */
+        const val GATEWAY_UNAVAILABLE = 4513
+    }
+}
 
 /** No gateway activity for the whole inactivity bound while waiting for a reply. */
 class HermesInactivityTimeoutException(message: String) : HermesProtocolException(message)

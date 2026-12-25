@@ -149,9 +149,10 @@ data class SuppressedRow(val rowId: Long, val uid: String)
 /**
  * [rawIds] are the ids of every row the server returned, shown or not, in the server's order; [messages] keeps the shown ones only.
  * [suppressed] names the returned rows that were hidden by an internal kind or as a whole-response silent control.
+ * [blankStops] identifies empty assistant stops whose body may still be written, without projecting a message.
  */
 data class HistoryPage(val sessionId: String, val messages: List<HistoryMessage>, val returned: Int, val rawIds: List<Long> = emptyList(),
-    val suppressed: List<SuppressedRow> = emptyList(), val nextCursor: String? = null) {
+    val suppressed: List<SuppressedRow> = emptyList(), val nextCursor: String? = null, val blankStops: List<Long> = emptyList()) {
     companion object {
         private val VISIBLE_ROLES = setOf("user", "assistant")
 
@@ -165,6 +166,7 @@ data class HistoryPage(val sessionId: String, val messages: List<HistoryMessage>
         fun parse(json: JSONObject, rawRouting: Boolean = false): HistoryPage {
             val rows = json.optJSONArray("messages") ?: JSONArray()
             val suppressed = ArrayList<SuppressedRow>()
+            val blankStops = ArrayList<Long>()
             val messages = (0 until rows.length()).mapNotNull { index ->
                 val row = rows.optJSONObject(index) ?: return@mapNotNull null
                 val role = row.optString("role")
@@ -177,7 +179,14 @@ data class HistoryPage(val sessionId: String, val messages: List<HistoryMessage>
                 }
                 val useRaw = rawRouting && row.has("content") && !row.isNull("content")
                 val text = contentText(if (!useRaw && row.has("display_content")) row.opt("display_content") else row.opt("content")).trim()
-                if (!rawRouting && text.isEmpty()) return@mapNotNull null
+                if (!rawRouting && text.isEmpty()) {
+                    if (role == "assistant" && kind.isEmpty() && row.optString("finish_reason") == "stop" &&
+                        (row.optJSONArray("tool_calls")?.length() ?: 0) == 0 &&
+                        (!row.has("display_content") || contentText(row.opt("content")).isBlank())) {
+                        row.optLong("id").takeIf { it > 0 }?.let { blankStops += it }
+                    }
+                    return@mapNotNull null
+                }
                 if (!rawRouting && role == "assistant" && kind.isEmpty() && row.optJSONArray("tool_calls").let { it == null || it.length() == 0 } &&
                     SilentControl.isWholeResponse(text)) {
                     if (row.has("id")) suppressed += SuppressedRow(row.optLong("id"), uid)
@@ -199,7 +208,7 @@ data class HistoryPage(val sessionId: String, val messages: List<HistoryMessage>
             val pagination = json.optJSONObject("pagination")
             val rawIds = (0 until rows.length()).mapNotNull { index -> rows.optJSONObject(index)?.takeIf { it.has("id") }?.optLong("id") }
             return HistoryPage(json.optString("session_id"), messages, pagination?.optInt("returned", rows.length()) ?: rows.length(), rawIds, suppressed,
-                (pagination?.opt("next_cursor") as? String)?.takeIf(String::isNotBlank))
+                (pagination?.opt("next_cursor") as? String)?.takeIf(String::isNotBlank), blankStops)
         }
 
         /** Content is a string or an OpenAI-style parts list; only text parts are shown. */
@@ -843,7 +852,8 @@ class HermesDashboardClient(
             }
             val payload = body(login)
             val request = oneShotLiveRequest(scopedUrl(url, scoped = true), payload, login.accessToken)
-            val trace = context?.wireDiagnostic?.let { LiveSessionPostTrace(payload, request) }
+            val observation = currentCoroutineContext()[com.rumi.hermesvoice.core.diag.DiagTrace]?.live
+            val trace = if (context?.wireDiagnostic != null || observation != null) LiveSessionPostTrace(payload, request, observation) else null
             // The derived client shares the existing pool, dispatcher and one-shot policy.
             val client = trace?.let { privateHttp.newBuilder().eventListener(it).build() } ?: privateHttp
             try {
@@ -963,7 +973,7 @@ class HermesDashboardClient(
                 if(beforeCursor != null) addQueryParameter("before_cursor", beforeCursor)
             }
             .build()
-        return HistoryPage.parse(authorized(url, "GET", null), rawRouting = rawRouting)
+        return HistoryPage.parse(authorized(url, "GET", null, cancelBody = rawRouting), rawRouting = rawRouting)
     }
 
     /**
@@ -1109,7 +1119,11 @@ class HermesDashboardClient(
             requireCurrentStartup()
             val response = try {
                 val payload = liveBody?.invoke(session) ?: body
-                execute(request(target, method, payload, session.accessToken), client, callRef)
+                val outgoing = request(target, method, payload, session.accessToken)
+                val observation = if (liveBody != null) currentCoroutineContext()[com.rumi.hermesvoice.core.diag.DiagTrace]?.live else null
+                val observed = if (observation != null && payload != null)
+                    client.newBuilder().eventListener(LiveSessionPostTrace(payload, outgoing, observation)).build() else client
+                execute(outgoing, observed, callRef)
             } catch (error: IOException) {
                 // An exceptionally resumed await can win dispatch over Stop. At the STT boundary and for a stored file,
                 // an inactive caller still owns cancellation, not a failed attempt.

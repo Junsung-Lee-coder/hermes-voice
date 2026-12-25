@@ -134,6 +134,26 @@ class PhoneHiddenWatchReceiptCustodyR24RoboTest : PhoneNavRoboBase() {
     private fun acknowledgedOnWire(): Set<String> = wire.filter { it.first == node && it.second == FinalRecovery.RECEIPT_ACK }
         .flatMap { m -> JSONObject(String(m.third)).getJSONArray("posted").let { a -> (0 until a.length()).map(a::getString) } }.toSet()
 
+    @Test fun coveredReceiptSettlesOnlyTheOriginalWatchObligation() {
+        captureWire()
+        val id = titled("Covered", "covered")
+        clearSyntheticSeed(id)
+        arrive(id, 1, 1, 1)
+        val identity = key(id, 1)
+        val packet = JSONObject().put("v",1).put("scope",app.bodyScope())
+            .put("covered",JSONArray().put(identity)).toString().toByteArray()
+        app.finalRecovery.onReceipt("other-node",packet)
+        app.finalRecovery.onReceipt(node,packet)
+        waitFor("distinct receipt acknowledged to original node") { wire.any { (peer,path,data) ->
+            peer == node && path == FinalRecovery.RECEIPT_ACK &&
+                JSONObject(String(data)).optJSONArray("covered")?.optString(0) == identity
+        } }
+        assertFalse(wire.any { it.first == "other-node" && it.second == FinalRecovery.RECEIPT_ACK })
+        assertTrue(cold().canonicalRow(id,1)!!.getBoolean("watch_done"))
+        assertFalse(savedRow(id,1)!!.getBoolean("read"))
+        assertTrue(acknowledgedOnWire().isEmpty())
+    }
+
     @Test fun W01_aHiddenRowAlreadySentToTheWatchKeepsItsReceiptAuthorityWhileSafeHiddenRowsAreRetired() {
         captureWire()
         val id = titled("Hidden Watch custody", "hidden-watch-w01")

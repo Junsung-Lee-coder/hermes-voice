@@ -2,6 +2,11 @@ package com.rumi.hermesvoice.phone
 
 import android.Manifest
 import android.content.Intent
+import android.os.Build
+import android.os.Bundle
+import android.speech.RecognizerIntent
+import android.speech.SpeechRecognizer
+import com.rumi.hermesvoice.core.wake.RecognizerGuard
 import android.os.BatteryManager
 import android.os.PowerManager
 import com.rumi.hermesvoice.core.settings.WakeLocation
@@ -18,6 +23,7 @@ import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.LooperMode
 import org.robolectric.shadows.ShadowSpeechRecognizer
+import org.robolectric.util.ReflectionHelpers
 
 /** Real PhoneApp store, PhoneBackgroundRuntime receiver/controller, PhoneWakeService; platform ASR and battery inputs are simulated. */
 @RunWith(RobolectricTestRunner::class)
@@ -64,6 +70,71 @@ class ChargingWakeR7PhoneRoboTest : PhoneRoboBase() {
         app.sendBroadcast(Intent(Intent.ACTION_SCREEN_OFF)); idle(50)
     }
     private fun listening() = app.phoneWake.status.value.listeningNow
+
+    @Test fun defaultSdkUsesTheRuntimeOnPre33() {
+        val original = Build.VERSION.SDK_INT
+        try {
+            ReflectionHelpers.setStaticField(Build.VERSION::class.java, "SDK_INT", 32)
+            val intent = backgroundWakeIntent(30_000, "루미")
+            assertFalse(intent.hasExtra(RecognizerIntent.EXTRA_SEGMENTED_SESSION))
+            assertFalse(intent.hasExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS))
+        } finally {
+            ReflectionHelpers.setStaticField(Build.VERSION::class.java, "SDK_INT", original)
+        }
+    }
+
+    @Test fun segmentedIntentNamesItsActualWindowAndRetainsOfflineKoreanOptions() {
+        val intent = backgroundWakeIntent(30_000, "루미")
+        val length = RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS
+        assertEquals(length, intent.getStringExtra(RecognizerIntent.EXTRA_SEGMENTED_SESSION))
+        assertEquals(30_000, intent.getIntExtra(length, -1))
+        assertEquals(3_450, backgroundWakeIntent(3_450, "루미").getIntExtra(length, -1))
+        assertEquals("ko-KR", intent.getStringExtra(RecognizerIntent.EXTRA_LANGUAGE))
+        assertEquals(RecognizerIntent.LANGUAGE_MODEL_FREE_FORM, intent.getStringExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL))
+        assertTrue(intent.getBooleanExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, false))
+        assertTrue(intent.getBooleanExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, false))
+        assertEquals(3, intent.getIntExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 0))
+    }
+
+    @Test fun pre33DoesNotRequestMinimumOrSegments() {
+        val intent = backgroundWakeIntent(30_000, "루미", sdk = 32)
+        assertFalse(intent.hasExtra(RecognizerIntent.EXTRA_SEGMENTED_SESSION))
+        assertFalse(intent.hasExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS))
+    }
+
+    @Test fun api33RequestsSegmentsUsingTheMinimumLength() {
+        val intent = backgroundWakeIntent(30_000, "루미", sdk = 33)
+        val length = RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS
+        assertEquals(length, intent.getStringExtra(RecognizerIntent.EXTRA_SEGMENTED_SESSION))
+        assertEquals(30_000, intent.getIntExtra(length, -1))
+    }
+
+    @Test fun segmentedListenerKeepsAmbientSpeechRearmsAndIgnoresOldCallbacks() {
+        hideAndDark(); battery(1, BatteryManager.BATTERY_STATUS_CHARGING); assertTrue(listening())
+        val runtime = app.phoneWake
+        val wake = runtime.background.wake
+        val guard = PhoneBackgroundRuntime::class.java.getDeclaredField("guard").apply { isAccessible = true }
+            .get(runtime) as RecognizerGuard
+        val gen = wake.generation
+        val listener = runtime.listenerFor(gen, guard.open())
+        fun result(words: String) = Bundle().apply {
+            putStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION, arrayListOf(words))
+        }
+        listener.onReadyForSpeech(Bundle())
+        listener.onSegmentResults(result("ambient"))
+        assertTrue(wake.listening)
+        listener.onEndOfSegmentedSession()
+        assertFalse(wake.listening)
+        idle(350)
+        assertTrue(wake.listening)
+        assertNotEquals(gen, wake.generation)
+        listener.onSegmentResults(result("루미"))
+        listener.onEndOfSegmentedSession()
+        assertTrue(wake.listening)
+        runtime.listenerFor(wake.generation, guard.open()).onSegmentResults(result("루미"))
+        assertFalse(wake.listening)
+        assertTrue(wake.episodePending)
+    }
 
     @Test fun missingExtrasAndUnsupportedStatusAreFailClosedAtTheRealReceiver() {
         hideAndDark()

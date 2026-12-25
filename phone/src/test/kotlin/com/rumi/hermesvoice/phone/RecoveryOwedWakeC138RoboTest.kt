@@ -129,7 +129,7 @@ class RecoveryOwedWakeC138RoboTest : PhoneRoboBase() {
     private fun realInterval(ms: Long) { val end = System.nanoTime() + ms * 1_000_000; while (System.nanoTime() < end) { pump(); Thread.sleep(25) } }
     private fun idleRuns(): Int = FinalRecovery::class.java.getDeclaredField("idleRuns").also { it.isAccessible = true }.getInt(app.finalRecovery)
     private fun cold() = ReceivedConversations(app.localStore) { app.bodyScope() }
-    private fun alerted(identity: String) = app.getSystemService(NotificationManager::class.java).activeNotifications.any { it.tag == identity && it.id == ReplyAlertNotifier.NOTIFICATION_ID }
+    private fun alerted(identity: String) = app.getSystemService(NotificationManager::class.java).activeNotifications.any { it.replyIdentity == identity && it.id == ReplyAlertNotifier.NOTIFICATION_ID }
     private fun history(items: List<Rx>, id: String? = null) = items.filter { it.route == "history" && (id == null || it.path == "/api/sessions/$id/messages") }
 
     private fun cohort(n: Int, pad: Int = 256): List<String> = (0 until n).map { i ->

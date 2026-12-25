@@ -1,8 +1,10 @@
 package com.rumi.hermesvoice.phone.live
 
+import com.rumi.hermesvoice.core.diag.LiveBound
+import com.rumi.hermesvoice.core.diag.liveWait
+import com.rumi.hermesvoice.core.diag.DiagClassify
 import com.rumi.hermesvoice.core.live.LiveLifetime
 import android.util.Log
-import com.rumi.hermesvoice.core.HermesHttpException
 import com.rumi.hermesvoice.core.diag.DiagStage
 import com.rumi.hermesvoice.core.diag.DiagTrace
 import com.rumi.hermesvoice.core.live.LiveDialect
@@ -43,6 +45,7 @@ internal class WatchDirectLiveTransport(
     @Volatile private var inputMuted=false
     private val listenOnly=app.live.listenOnly
     private val automatic=app.live.automaticCall
+    private var setup = DiagTrace(DiagStage.LIVE_RELAY)
     private var micDropped=false
     @Volatile private var outputEnabled=false
     private val ready=CompletableDeferred<Unit>()
@@ -125,15 +128,20 @@ internal class WatchDirectLiveTransport(
 
     /** The admitted controller supplies this call's final startup input once, on Main for the consumed offer. */
     suspend fun connectAtOffer(startup: suspend () -> Pair<JSONArray, LiveStartupContext?>?, event: (String) -> Unit) {
+        setup = currentCoroutineContext()[DiagTrace] ?: setup
         check(current());prepareStartup=startup;events=event;opened=true;lastWatch=app.live.clockNow()
         check(command("open", JSONObject().put(WatchDirectLive.OPEN, true)
             .put(WatchDirectLive.NORMALIZED_TRANSCRIPTS, true).put(WatchDirectLive.FRAMELESS_TURNS, true).put(WatchDirectLive.FRAMELESS_CONTROL, true).put("muted", inputMuted).put("private", false)
-            .put("automatic", automatic).put("listen_only", listenOnly).toString()))
+            .put("automatic", automatic).put("listen_only",listenOnly).put("trigger",app.live.trigger).put("automatic_reason",app.live.automaticReason)
+            .apply { if (app.live.quietAutomaticReply) put("quiet_failure", true) }.toString()))
         Log.i(PHONE_LIVE_TAG,"media open queued path=direct")
         heartbeat=app.mainScope.launch{while(!closed){delay(1000);if(!current()){fail("Watch Live account or media scope ended",LiveFailureStage.WATCH_SCOPE,observed=false);break};privateChanged()
-            if(app.live.clockNow()-lastWatch>=5000){fail("Watch stopped answering; direct Live stopped without Phone audio fallback",LiveFailureStage.WATCH_HEARTBEAT);break};command("ping");app.liveWatch.repeatState()}}
-        deadline=app.mainScope.launch{delay(LiveLifetime.CONNECT_MS);if(!ready.isCompleted)fail("Watch direct Live did not connect; check the Watch's internet route (Bluetooth via Phone, Wi-Fi or LTE). No Phone audio relay",LiveFailureStage.WATCH_SETUP,error=java.util.concurrent.TimeoutException())}
-        withTimeout(LiveLifetime.CONNECT_MS){ready.await()}
+            if(app.live.clockNow()-lastWatch>=5000){fail(if(app.live.state.value.started)"Watch stopped answering; direct Live stopped without Phone audio fallback" else setupTimeoutText(DiagStage.LIVE_RELAY),
+                LiveFailureStage.WATCH_HEARTBEAT,error=java.util.concurrent.TimeoutException(),bound=LiveBound.HEARTBEAT);break};command("ping");app.liveWatch.repeatState()}}
+        deadline=app.mainScope.launch{delay(LiveLifetime.CONNECT_MS);if(!ready.isCompleted)
+            fail(setupTimeoutText(setup.stage), LiveFailureStage.WATCH_SETUP, setup.stage,
+                java.util.concurrent.TimeoutException(), bound=LiveBound.DIRECT_CONNECT)}
+        liveWait(LiveBound.DIRECT_CONNECT,LiveLifetime.CONNECT_MS){ready.await()}
     }
     private val privatePolicy=object {
         val enabledAtOpen=app.headset.enabled
@@ -169,7 +177,8 @@ internal class WatchDirectLiveTransport(
                 if(!WatchDirectLive.offer(p.body)){fail("Watch media version unavailable; update the paired apps, no Phone audio fallback",LiveFailureStage.WATCH_SETUP);return}
                 val startup=prepareStartup?:return fail("Watch media arrived outside admission",LiveFailureStage.WATCH_SETUP)
                 prepareStartup=null
-                val trace=DiagTrace(DiagStage.LIVE_MEDIA) // the session request marks its own step
+                val trace=setup
+                trace.stage=DiagStage.LIVE_MEDIA
                 session=app.mainScope.launch(trace){
                     try{
                         if(!current())return@launch
@@ -190,9 +199,9 @@ internal class WatchDirectLiveTransport(
                         check(command("answer",answer.sdp))
                         Log.i(PHONE_LIVE_TAG,"media answer queued path=direct")
                     }catch(refused:LiveStartupRefused){fail(refused.message.orEmpty(),LiveFailureStage.WATCH_SETUP,DiagStage.LIVE_CATALOG,refused.cause)}
-                    catch(timeout:TimeoutCancellationException){fail("Live setup timed out; nothing is retried automatically",LiveFailureStage.WATCH_SETUP,trace.stage,timeout)}
+                    catch(timeout:TimeoutCancellationException){fail(setupTimeoutText(trace.stage),LiveFailureStage.WATCH_SETUP,trace.stage,timeout,bound=trace.expired)}
                     catch(c:CancellationException){throw c}
-                    catch(error:Exception){fail("Phone Live creation failed or uncertain"+((error as? HermesHttpException)?.status?.let{" (HTTP $it)"}?:"")+"; nothing is retried",LiveFailureStage.WATCH_SETUP,trace.stage,error)}
+                    catch(error:Exception){fail(setupFailureText(trace.stage,DiagClassify.of(error)),LiveFailureStage.WATCH_SETUP,trace.stage,error)}
                 }
             }
             "connected"->{setupProgress=SetupProgress.CONNECTED;Log.i(PHONE_LIVE_TAG,"media connected path=direct");deadline?.cancel();ready.complete(Unit)}
@@ -205,14 +214,18 @@ internal class WatchDirectLiveTransport(
             "listen_only"->app.live.watchListenOnly(media)
             "input_route"->app.live.inputPending(p.body.take(200))
             "suspend"->app.live.end("Watch Live idle; replies from its conversations can still resume Live",kind="idle")
-            "end","refused"->fail(p.body.take(300).ifBlank{"Watch Live stopped"},if(p.op=="refused")LiveFailureStage.WATCH_REFUSED else LiveFailureStage.WATCH_END,observed=p.op=="refused")
+            "end","refused"->fail(p.body.take(300).ifBlank{"Watch Live stopped"},if(p.op=="refused")LiveFailureStage.WATCH_REFUSED else LiveFailureStage.WATCH_END,observed=p.op=="refused",watch=p.refusal)
         }
     }
     /** As the relay: a setup failure (before the Watch connected) is observed once, type-only, before `ready` can resume connect inline. */
-    private fun fail(message:String,substage:LiveFailureStage,stage:DiagStage=DiagStage.LIVE_RELAY,error:Throwable?=null,observed:Boolean=true){
+    private fun fail(message:String,substage:LiveFailureStage,stage:DiagStage=DiagStage.LIVE_RELAY,error:Throwable?=null,observed:Boolean=true,
+                     bound:LiveBound=LiveBound.NONE,watch:WatchLiveWire.Refusal?=null){
         if(closed||!accepting)return
         Log.w(PHONE_LIVE_DIAGNOSTICS_TAG,"direct_failure=${substage.name} direct_setup_progress=${setupProgress.name}")
-        if(observed&&!ready.isCompleted&&app.live.active&&app.live.callIdentity()==media)app.liveSetupFailed(com.rumi.hermesvoice.core.VoiceOrigin.WATCH,stage,error)
+        if(observed&&current()){
+            if(!ready.isCompleted || (!app.live.state.value.started && (watch!=null || bound==LiveBound.HEARTBEAT)))
+                app.liveSetupFailed(com.rumi.hermesvoice.core.VoiceOrigin.WATCH,watch?.stage?:stage,error,bound=bound,watch=watch)
+        }
         ready.completeExceptionally(LiveSetupFailure(message,error,substage))
         if(app.live.active&&app.live.callIdentity()==media)app.live.endFailure(message, substage)
     }

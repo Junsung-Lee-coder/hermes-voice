@@ -72,10 +72,10 @@ class PhoneReplyPreviewSurfaceTest {
         val decision = alerts()
         assertEquals(ReplyAlertResult.SHOWN_HERE, decision.dispatch(reply("turn-1#final", work, "First **answer**.\n\nDetails follow.")))
         assertEquals(ReplyAlertResult.SHOWN_HERE, decision.dispatch(reply("turn-2#final", home, "비공개 두 번째 답변입니다.")))
-        val byTag = shown().associateBy { it.tag }
-        assertEquals(setOf("turn-1#final", "turn-2#final"), byTag.keys)
-        val one = byTag.getValue("turn-1#final").notification
-        val two = byTag.getValue("turn-2#final").notification
+        val byIdentity = shown().associateBy { it.replyIdentity }
+        assertEquals(setOf("turn-1#final", "turn-2#final"), byIdentity.keys)
+        val one = byIdentity.getValue("turn-1#final").notification
+        val two = byIdentity.getValue("turn-2#final").notification
         assertEquals("First answer. Details follow.", text(one))
         assertEquals("First answer.\n\nDetails follow.", big(one))
         assertEquals("비공개 두 번째 답변입니다.", text(two))
@@ -97,7 +97,7 @@ class PhoneReplyPreviewSurfaceTest {
         assertEquals(ReplyAlertResult.DUPLICATE, decision.dispatch(reply("turn-1#final", work, "Once.")))
         assertEquals(ReplyAlertResult.SUPPRESSED_HEARD, decision.dispatch(reply("turn-2#final", work, "Heard.", heard = true)))
         assertEquals(ReplyAlertResult.SUPPRESSED_CANCELLED, decision.dispatch(reply("turn-3#final", work, "Stopped.", cancelled = true)))
-        assertEquals(listOf("turn-1#final"), shown().map { it.tag })
+        assertEquals(listOf("turn-1#final"), shown().map { it.replyIdentity })
         assertEquals("Once.", text(shown().single().notification))
     }
 

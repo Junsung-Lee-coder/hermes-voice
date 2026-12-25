@@ -1,11 +1,14 @@
 package com.rumi.hermesvoice.phone
 
 import android.Manifest
+import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.content.Intent
 import android.os.Looper
+import com.rumi.hermesvoice.core.notify.PostedReplyAlert.Companion.sessionTag
 import com.rumi.hermesvoice.core.notify.ReplyAlert
+import com.rumi.hermesvoice.core.notify.ReplyPreview
 import com.rumi.hermesvoice.core.notify.ReplyAlertContent
 import java.time.Duration
 import org.junit.Assert.assertEquals
@@ -46,13 +49,38 @@ class PhoneReplyAlertSurfaceTest {
 
     private fun shown() = manager.activeNotifications.filter { it.notification.channelId == ReplyAlertContent.CHANNEL_ID }
 
-    @Test fun S01_distinctIdentitiesOfOneConversationAreTwoAlerts_andTheSameIdentityIsOne() {
+    @Test fun S01_latestAnswerReplacesOnlyItsConversationAndCanBeRevokedByIdentity() {
         val notifier = ReplyAlertNotifier(app)
-        assertTrue(notifier.show(ReplyAlert("turn-1#final", work)))
-        assertTrue(notifier.show(ReplyAlert("turn-2#final", work)))
-        assertTrue(notifier.show(ReplyAlert("turn-1#final", work)))
-        assertEquals(setOf("turn-1#final", "turn-2#final"), shown().map { it.tag }.toSet())
-        assertEquals(2, shown().size)
+        val first = ReplyAlert("turn-1#final", work)
+        val next = ReplyAlert("turn-2#final", work)
+        val other = ReplyAlert("turn-3#final", home)
+        assertTrue(notifier.show(first, ReplyPreview.of("older")))
+        val previous = shown().single()
+        assertTrue(notifier.show(next, ReplyPreview.of("newer")))
+        val latest = shown().single()
+        assertEquals(sessionTag(work), latest.tag)
+        assertEquals(7, latest.id)
+        assertEquals(previous.key, latest.key)
+        assertEquals(next.identity, latest.replyIdentity)
+        val n = latest.notification
+        assertEquals(work, n.extras.getString(ReplyAlertContent.EXTRA_SESSION_ID))
+        assertEquals(ReplyAlertContent.TITLE, n.extras.getString(Notification.EXTRA_TITLE))
+        assertEquals("newer", n.extras.getCharSequence(Notification.EXTRA_TEXT).toString())
+        assertEquals("newer", n.extras.getCharSequence(Notification.EXTRA_BIG_TEXT).toString())
+        assertNotEquals(previous.notification.contentIntent, n.contentIntent)
+        assertEquals(next.identity.hashCode(), shadowOf(n.contentIntent).requestCode)
+        assertEquals(next.identity, shadowOf(n.contentIntent).savedIntent.data?.getQueryParameter("r"))
+        assertEquals(0, n.flags and (Notification.FLAG_ONLY_ALERT_ONCE or Notification.FLAG_LOCAL_ONLY))
+        assertTrue(notifier.show(other))
+        assertEquals(setOf(sessionTag(work), sessionTag(home)), shown().map { it.tag }.toSet())
+
+        val fresh = ReplyAlertNotifier(app)
+        assertEquals(0, fresh.cancel(first))
+        assertEquals(setOf(next.identity, other.identity), shown().map { it.replyIdentity }.toSet())
+        assertEquals(1, fresh.cancel(next))
+        assertEquals(other.identity, shown().single().replyIdentity)
+        assertEquals(1, fresh.dismissConversation(home))
+        assertTrue(shown().isEmpty())
     }
 
     @Test fun S02_theTapIntentIsExplicitAndBindsTheConversationAndAnswer() {

@@ -1,12 +1,22 @@
 package com.rumi.hermesvoice.core
 
+import com.rumi.hermesvoice.core.net.ArchivedFilter
 import com.rumi.hermesvoice.core.net.GatewayConversationPort
 import com.rumi.hermesvoice.core.net.GatewayEvent
 import com.rumi.hermesvoice.core.net.GatewayRpc
 import com.rumi.hermesvoice.core.net.GatewaySubscription
+import com.rumi.hermesvoice.core.net.HistoryPage
+import com.rumi.hermesvoice.core.net.StoredSession
+import com.rumi.hermesvoice.core.net.StoredSessionPage
 import com.rumi.hermesvoice.core.voice.RecipientEvent
+import com.rumi.hermesvoice.core.sessions.AppSessionRepository
 import com.rumi.hermesvoice.core.sessions.AppSources
-import com.rumi.hermesvoice.core.sessions.RouterRuntime
+import com.rumi.hermesvoice.core.sessions.HermesSessionsApi
+import com.rumi.hermesvoice.core.sessions.OwnedRole
+import com.rumi.hermesvoice.core.sessions.OwnedSession
+import com.rumi.hermesvoice.core.sessions.OwnedSessionRegistry
+import com.rumi.hermesvoice.core.sessions.RouterKind
+import com.rumi.hermesvoice.core.voice.RoutingContract
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.runBlocking
 import org.json.JSONObject
@@ -18,26 +28,22 @@ class CanonicalGatewayTest {
         val calls = mutableListOf<Pair<String, JSONObject>>()
         val events = Channel<GatewayEvent>(Channel.UNLIMITED)
         var refuseRename = false
-        var pinned = false
         private var id = "router"
         private fun snapshot() = JSONObject().put("session_id", id).put("stored_session_id", id)
             .put("revision", 12).put("execution_generation", 0).put("last_sequence", 6).put("replay_epoch", "epoch")
             .put("info", JSONObject().put("lazy", true)
-                .put("model", if (pinned) RouterRuntime.LUNA_LOW.model else "default")
-                .put("provider", RouterRuntime.LUNA_LOW.provider).put("reasoning_effort", if (pinned) "low" else "medium"))
+                .put("model", "users-model").put("provider", "users-provider").put("reasoning_effort", "high"))
 
         override suspend fun call(method: String, params: JSONObject, timeoutMs: Long): JSONObject {
             calls += method to params
             return when (method) {
                 "session.create" -> {
                     id = if (params.getBoolean("hidden")) "router" else "conversation"
-                    pinned = params.has("reasoning")
                     snapshot()
                 }
                 "session.resume" -> snapshot()
                 "session.mutate" -> {
                     if (params.getString("operation") == "rename" && refuseRename) throw HermesRpcException(4001, "rename refused")
-                    if (params.getString("operation") == "model") pinned = true
                     JSONObject().put("revision", 13)
                 }
                 "prompt.submit" -> {
@@ -79,18 +85,17 @@ class CanonicalGatewayTest {
     @Test fun exactCreateAndRenameParamsWithFreshIdsAndBestEffortTitle() = runBlocking {
         val rpc = Gateway()
         val port = GatewayConversationPort("lab") { rpc }
-        val router = port.create(AppSources.ROUTER, "Same title", "old seed", true, RouterRuntime.LUNA_LOW)
+        val router = port.create(AppSources.ROUTER, "Same title", "old seed", true)
         rpc.refuseRename = true
         val conversation = port.create(AppSources.CONVERSATION, "Same title", "old seed", false)
-        assertEquals("low", router.reasoningEffort)
+        assertEquals("router", router.storedSessionId)
         assertEquals("conversation", conversation.storedSessionId)
         val (createRouter, renameRouter, createChat, renameChat) = rpc.calls.map { it.second }
         assertEquals(listOf("session.create", "session.mutate", "session.create", "session.mutate"), rpc.calls.map { it.first })
-        assertEquals(setOf("source", "hidden", "request_id", "profile", "model", "provider", "reasoning", "toolsets"), createRouter.keySet())
+        assertEquals(setOf("source", "hidden", "request_id", "profile", "toolsets"), createRouter.keySet())
         assertEquals("gui", createRouter.getString("source"))
         assertEquals(0, createRouter.getJSONArray("toolsets").length())
         assertTrue(createRouter.getBoolean("hidden"))
-        assertEquals("low", createRouter.getString("reasoning"))
         assertEquals(setOf("source", "hidden", "request_id", "profile"), createChat.keySet())
         assertEquals("gui", createChat.getString("source"))
         assertFalse(createChat.getBoolean("hidden"))
@@ -106,16 +111,25 @@ class CanonicalGatewayTest {
         assertEquals(4, ids.toSet().size)
     }
 
-    @Test fun canonicalSwitchUsesFencedMutationAndReadsBackFrozenPolicy() = runBlocking {
+    @Test fun aCanonicalRouterIsSubmittedToOnTheRuntimeItHas() = runBlocking {
         val rpc = Gateway()
         val port = GatewayConversationPort(null) { rpc }
-        assertTrue(port.ensureRuntime("router", RouterRuntime.LUNA_LOW).switched)
-        assertEquals(listOf("session.resume", "session.mutate", "session.resume"), rpc.calls.map { it.first })
-        val params = rpc.calls[1].second
-        assertEquals(12, params.getInt("expected_revision"))
-        assertEquals(0, params.getInt("expected_generation"))
-        assertEquals("model", params.getString("operation"))
-        assertEquals("low", params.getJSONObject("payload").getString("reasoning"))
+        val registry = OwnedSessionRegistry(InMemoryKeyValueStore()).apply {
+            put(OwnedSession("router", OwnedRole.ROUTER, "Router", "", "", archived = false, createdAtMs = 1,
+                contract = RoutingContract.VERSION, locallyCreated = true, routerKind = RouterKind.GUI))
+        }
+        assertEquals("router", AppSessionRepository(NoSessionsApi, port, registry).ensureRoutingSession().storedSessionId)
+        assertTrue("choosing the router asks the gateway nothing: ${rpc.calls}", rpc.calls.isEmpty())
+        port.submit("router", "question").release()
+        assertEquals(listOf("session.resume", "prompt.submit"), rpc.calls.map { it.first }.filter { it != "session.events.since" })
+        assertEquals(emptyList<String>(), rpc.calls.flatMap { it.second.keySet() }.filter { it in RUNTIME_KEYS })
+    }
+
+    private object NoSessionsApi : HermesSessionsApi {
+        override suspend fun listSessions(source: String?, archived: ArchivedFilter, limit: Int, offset: Int, excludeSources: List<String>): StoredSessionPage = error("unused")
+        override suspend fun getSession(sessionId: String): StoredSession? = error("unused")
+        override suspend fun getMessages(sessionId: String, limit: Int, offset: Int): HistoryPage = error("unused")
+        override suspend fun setArchived(sessionId: String, archived: Boolean) = error("unused")
     }
 
     @Test fun canonicalQueuedReceiptBindsTheExactReplyBeforeTheCollectorStarts() = runBlocking {

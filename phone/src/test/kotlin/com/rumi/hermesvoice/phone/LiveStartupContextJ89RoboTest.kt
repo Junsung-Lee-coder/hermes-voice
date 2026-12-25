@@ -9,6 +9,8 @@ import com.google.android.gms.wearable.MessageEvent
 import com.google.android.gms.wearable.Wearable
 import com.rumi.hermesvoice.core.FakeHermesDashboard
 import com.rumi.hermesvoice.core.VoiceOrigin
+import com.rumi.hermesvoice.core.diag.DiagCode
+import com.rumi.hermesvoice.core.diag.LiveBound
 import com.rumi.hermesvoice.core.live.LiveStartupBudget
 import com.rumi.hermesvoice.core.live.LiveStartupContext
 import com.rumi.hermesvoice.core.live.LiveTextMessage
@@ -677,7 +679,13 @@ class LiveStartupContextJ89RoboTest : PhoneRoboBase() {
     }
 
     @Test fun watchVerificationTimeoutDoesNotStartMedia() {
-        assertInterruptedWatchVerification("timeout") { idle(20_001) }
+        val rows = capturePhoneTrace { assertInterruptedWatchVerification("timeout") { idle(20_001) } }
+        val failure = app.diagnostics.log.snapshot().single { it.code == DiagCode.LIVE_SETUP_FAILED }
+        assertEquals("live_catalog", failure.stage?.wire)
+        assertEquals("timeout", failure.fail?.wire)
+        assertEquals("timeout", failure.cause?.wire)
+        assertEquals(LiveBound.WATCH_SELECTION.id, failure.n)
+        assertEquals("watch_selection", rows.single { it.getString("ev") == "live_setup_failed" }.getString("bound"))
     }
 
     @Test fun watchSelectionRevisionCancelsPendingVerification() {
@@ -913,6 +921,7 @@ class LiveStartupContextJ89RoboTest : PhoneRoboBase() {
 
     @Test fun watchEndCancelsPendingVerification() {
         assertInterruptedWatchVerification("cancelled") { app.live.end() }
+        assertTrue(app.diagnostics.log.snapshot().none { it.code == DiagCode.LIVE_SETUP_FAILED })
     }
 
     private fun assertInterruptedWatchVerification(reason: String, interrupt: () -> Unit) {

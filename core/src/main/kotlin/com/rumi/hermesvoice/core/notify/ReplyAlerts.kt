@@ -37,7 +37,12 @@ class FinalReply(
     val sourceGeneration: Long? = null,
     /** Exact original Watch notification custody; never inferred from a media/player route. */
     val watchNode: String? = null,
-)
+    /** The answer's own message id when the gateway named one: with it the alert finds its history row exactly. */
+    val messageUid: String = "",
+) {
+    /** The same answer, now known to be history row [row]. */
+    fun atRow(row: Long) = FinalReply(identity, storedSessionId, target, heard, cancelled, source, sink, text, quiet, noticeTitle, row, namespace, sourceGeneration, watchNode, messageUid)
+}
 
 /** What an alert carries to ANOTHER device (the Watch): identity and the conversation to open, nothing of the answer. */
 data class ReplyAlert(val identity: String, val storedSessionId: String) {
@@ -75,6 +80,15 @@ fun interface ReplyAlertPort {
      * has nothing to remove.
      */
     fun dismissConversation(storedSessionId: String): Int = 0
+
+    /** As above; [localOnly] keeps this alert on this device because the paired one shows its own for the same answer. */
+    fun show(alert: ReplyAlert, preview: ReplyPreview?, quiet: Boolean, localOnly: Boolean): Boolean = show(alert, preview, quiet)
+
+    /** Whether the platform still shows exactly [alert] (also one posted before a process restart). The default cannot tell. */
+    fun isShowing(alert: ReplyAlert): Boolean = false
+
+    /** Takes back exactly [alert], never one that has replaced it, returning how many it removed. The default has nothing to remove. */
+    fun cancel(alert: ReplyAlert): Int = 0
 }
 
 /** Hands a reply (or an honest notice) to the surface; [done] is told, once, whether it is now taken care of (shown, suppressed or already handled). It is never called when the attempt was cancelled or failed. */
@@ -171,6 +185,11 @@ class ReplyAlerts(
     @Volatile var currentNamespace: (() -> String?)? = null
     @Volatile var currentGeneration: (() -> Long)? = null
     @Volatile var canonicalFinal: (suspend (FinalReply) -> Boolean)? = null
+    /** The order of this device's one slot per conversation, shared with the alerts of the finals known by their row, and the newest row known. */
+    @Volatile var order: ReplyAlertOrder? = null
+    @Volatile var knownRow: ((String) -> Long)? = null
+    /** The received history row of a conversation that carries a message id (null: none yet). */
+    @Volatile var rowOf: ((String, String) -> Long?)? = null
 
     /** [storedSessionId] was just opened (really in front of the user): its stacked alerts on this device are removed. Identities stay claimed. */
     fun onConversationOpened(storedSessionId: String) {
@@ -225,9 +244,24 @@ class ReplyAlerts(
         }
     }
 
-    suspend fun dispatch(reply: FinalReply): ReplyAlertResult {
-        if (reply.namespace != null && currentNamespace != null && currentNamespace?.invoke() != reply.namespace) return ReplyAlertResult.NOT_SHOWN_HERE
-        if (reply.sourceGeneration != null && currentGeneration != null && currentGeneration?.invoke() != reply.sourceGeneration) return ReplyAlertResult.NOT_SHOWN_HERE
+    /** The account and sign-in [reply] was received under are still the current ones. */
+    private fun authorized(reply: FinalReply): Boolean {
+        val namespace = currentNamespace
+        val generation = currentGeneration
+        return (reply.namespace == null || namespace == null || namespace() == reply.namespace) &&
+            (reply.sourceGeneration == null || generation == null || generation() == reply.sourceGeneration)
+    }
+
+    /** An answer that comes without its row, though that row was received before it, is that row: its one alert is the row's. */
+    private fun located(reply: FinalReply): FinalReply {
+        if (canonicalFinal == null || reply.canonicalRowId != null || reply.noticeTitle != null || reply.cancelled || (!everyFinal && reply.heard) ||
+            reply.messageUid.isBlank() || reply.namespace == null || ledger.isHandled(reply.identity)) return reply
+        return runCatching { rowOf?.invoke(reply.storedSessionId, reply.messageUid) }.getOrNull()?.let(reply::atRow) ?: reply
+    }
+
+    suspend fun dispatch(incoming: FinalReply): ReplyAlertResult {
+        if (!authorized(incoming)) return ReplyAlertResult.NOT_SHOWN_HERE
+        val reply = located(incoming)
         val canonical = canonicalFinal
         if (reply.cancelled) {
             if (reply.canonicalRowId != null && canonical != null && !canonical(reply)) return ReplyAlertResult.NOT_SHOWN_HERE
@@ -248,7 +282,11 @@ class ReplyAlerts(
         var spent = false
         try {
             val sink = reply.sink
+            val order = order
+            val known = if (order == null) -1L else runCatching { knownRow?.invoke(alert.storedSessionId) }.getOrNull() ?: -1L
+            val answer = reply.text.takeIf { reply.noticeTitle == null }
             if (!reply.quiet && reply.target == VoiceOrigin.WATCH && sink != null && runCatching { sink.deliverReplyAlert(alert) }.getOrDefault(false)) {
+                order?.handedOver(alert, known, reply.messageUid, answer)
                 spent = true
                 return ReplyAlertResult.SENT_TO_WATCH
             }
@@ -256,14 +294,29 @@ class ReplyAlerts(
                 runCatching { presence?.onArrival?.invoke(alert.storedSessionId) }
                 // Suppressed only if the screen really shows this answer now and the conversation is still in front of the user.
                 val shown=displayed(reply)
-                if (!everyFinal && shown && presence.isVisible(alert.storedSessionId)) {
+                if (!everyFinal && shown && presence.isVisible(alert.storedSessionId) && authorized(reply)) {
                     spent = true
                     return ReplyAlertResult.SUPPRESSED_VISIBLE
                 }
             }
+            // The Watch attempt and the refresh above can outlast the sign-in. Nothing of an ended one is shown.
+            if (!authorized(reply)) return ReplyAlertResult.NOT_SHOWN_HERE
             val title = reply.noticeTitle
             val preview = runCatching { if (title != null) ReplyPreview.notice(title, reply.text) else ReplyPreview.of(reply.text) }.getOrNull()
-            if (!runCatching { here.show(alert, preview, reply.quiet) }.getOrDefault(false)) return ReplyAlertResult.NOT_SHOWN_HERE
+            // Still on screen: it was shown before a restart that lost only its record.
+            val post = { runCatching { here.isShowing(alert) || here.show(alert, preview, reply.quiet) }.getOrDefault(false) }
+            when (order?.direct(alert, known, reply.messageUid, answer, post) ?: if (post()) ReplyAlertOrder.Post.SHOWN else ReplyAlertOrder.Post.REFUSED) {
+                ReplyAlertOrder.Post.REFUSED -> return ReplyAlertResult.NOT_SHOWN_HERE
+                // It was refused earlier and a newer alert of its conversation has been shown since: it never comes back over that one.
+                ReplyAlertOrder.Post.PASSED -> { spent = true; return ReplyAlertResult.DUPLICATE }
+                ReplyAlertOrder.Post.SHOWN -> Unit
+            }
+            // Sign-out changes the authority before it clears the alerts: one that landed after that clearing is taken back here.
+            if (!authorized(reply)) {
+                runCatching { here.cancel(alert) }
+                order?.clear()
+                return ReplyAlertResult.NOT_SHOWN_HERE
+            }
             spent = true
             // It became visible while the alert was being shown: the alert goes only if the screen really shows this very answer.
             if (!everyFinal && presence?.isVisible(alert.storedSessionId) == true && displayed(reply)) onConversationOpened(alert.storedSessionId)

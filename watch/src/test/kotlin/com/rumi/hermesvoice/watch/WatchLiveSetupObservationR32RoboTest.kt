@@ -46,7 +46,11 @@ class WatchLiveSetupObservationR32RoboTest {
     private var now = 1000L; private var phoneSeq = 0L; private var mediaSeq = 0L
     private var routeValid = true
     private class Peer : WatchLiveMedia {
-        override suspend fun connect(signal: suspend (String) -> String, event: (String) -> Unit) { check(signal("watch-offer") == "phone-relay-ready") }
+        lateinit var report: (String) -> Unit
+        override suspend fun connect(signal: suspend (String) -> String, event: (String) -> Unit) {
+            report = event
+            check(signal("watch-offer") == "phone-relay-ready")
+        }
         override fun send(json: String) = false
         override fun mute(muted: Boolean) {}; override fun output(enabled: Boolean) {}; override fun silence() {}; override fun close() {}
     }
@@ -80,11 +84,13 @@ class WatchLiveSetupObservationR32RoboTest {
         .put("epoch", "phone-boot").put("seq", ++phoneSeq).put("probe", probe).put("media", "phone-call").put("phone_audio", false).put("watch_audio", true)
         .put("active", active).put("muted", false).apply { if (endReason != null) put("end_reason", endReason) }.put("status", "Phone Live").toString().toByteArray())
     /** The real Watch hold, then the Phone's own status and its media open for this control (PhoneLiveWatchControl/WatchLiveTransport shapes). */
-    private fun holdAndOpen(): String {
+    private fun holdAndOpen(quietReply: Boolean = false): String {
         assertTrue("the real Watch hold reaches Watch Live", app.voice.onTalkPressed()); idle()
         val start = v1("start").single(); val id = start.getString("id")
         status(id, active = true, probe = start.getString("probe"))
-        phone(id, "open", JSONObject().put("relay", true).put("stream", "obs-stream").put("muted", false).put("private", false).put("output", "").put("input_hold", "").toString())
+        val options = JSONObject().put("relay", true).put("stream", "obs-stream").put("muted", false).put("private", false).put("output", "").put("input_hold", "")
+        if (quietReply) options.put("automatic", true).put("listen_only", true).put("automatic_reason", "reply").put("quiet_failure", true)
+        phone(id, "open", options.toString())
         idle(); return id
     }
     /** The real default Channel media's Channel and streams: [input] is what the Phone relay's downlink delivers. */
@@ -111,6 +117,19 @@ class WatchLiveSetupObservationR32RoboTest {
         val e = single()
         assertEquals(1, e.n); assertEquals(DiagStage.LIVE_INPUT, e.stage); assertEquals(DiagFail.AUTH, e.fail); assertEquals(DiagCause.AUTH, e.cause); assertEquals(0L, e.ms)
         assertFalse("never the exception text", app.diag.snapshot().joinToString().contains("private words"))
+    }
+
+    @Test fun automaticReplyRefusalIsQuietAndStillReachesThePhoneAndBothDiagnosticRecords() {
+        app.live.admission = { throw SecurityException("synthetic background refusal") }
+        val rows = captureWatchTrace { holdAndOpen(quietReply = true) }
+        assertTrue(app.live.state.value.status.isBlank())
+        assertFalse(app.live.state.value.active || app.live.state.value.pending)
+        val refusal = media("refused").single()
+        assertEquals("Android refused Watch Live playback", refusal.body)
+        assertEquals(DiagFail.AUTH, refusal.refusal?.result?.fail)
+        assertEquals(DiagFail.AUTH, single().fail)
+        assertEquals("auth", rows.single { it.getString("ev") == "live_setup_failed" }.getString("fail"))
+        assertEquals("failure", rows.single { it.getString("ev") == "live_ended" }.getString("kind"))
     }
 
     @Test fun O02_aStartForegroundTheSystemDoesNotAllowInTheRealServiceIsObservedAsRejectedAtTheServiceStep() {
@@ -182,11 +201,49 @@ class WatchLiveSetupObservationR32RoboTest {
         assertTrue("a refusal after the call started is not a setup failure", setupFailures().isEmpty())
     }
 
+    @Test fun onlyTheCurrentDirectPeerCanRecordItsPreStartFailureOnce() {
+        val peers = mutableListOf<Peer>()
+        app.live.admission = { app.live.admitted(it) }
+        app.live.mediaFactory = { Peer().also { peers += it } }
+        val rows = captureWatchTrace {
+            app.live.toggle(); idle()
+            val start = v1("start").single()
+            val id = start.getString("id")
+            status(id, active = true, probe = start.getString("probe"))
+            for (index in 1..2) {
+                app.live.onStatus("phone-obs", WatchLiveWire.packet(id, "peer-$index", "phone-boot", 1,
+                    "open", """{"direct":true}"""))
+                assertTrue(await { media("offer").size == index })
+            }
+            val loss = """{"type":"error"}"""
+            peers.first().report(loss); idle()
+            assertTrue(setupFailures().isEmpty())
+            repeat(2) { peers.last().report(loss) }
+            idle()
+        }
+        val e = single()
+        assertEquals(62, e.n)
+        assertEquals(DiagStage.LIVE_MEDIA, e.stage)
+        assertEquals(DiagFail.DISCONNECTED, e.fail)
+        assertEquals(DiagCause.DISCONNECT, e.cause)
+        val row = rows.single { it.getString("ev") == "live_setup_failed" }
+        assertEquals(62, row.getInt("step"))
+        assertEquals("none", row.getString("bound"))
+    }
+
     @Test fun O08_aChannelOpenThatTimesOutIsObservedOnceAtTheChannelStepAndTerminatesItsOwnMedia() {
         app.live.admission = { app.live.admitted(it) }
         var opens = 0; every { channels.openChannel(any(), any()) } answers { opens++; TaskCompletionSource<ChannelClient.Channel>().task }
-        holdAndOpen(); assertTrue(await { opens == 1 })
-        now += 1200; shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(5_100)); repeat(4) { idle() }
+        val rows = captureWatchTrace {
+            holdAndOpen(); assertTrue(await { opens == 1 })
+            now += 1200; shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(5_100)); repeat(4) { idle() }
+        }
+        val failure = rows.single { it.getString("ev") == "live_setup_failed" }
+        assertEquals("channel_open", failure.getString("bound"))
+        assertEquals(21, failure.getInt("step"))
+        assertEquals(1200L, failure.getLong("ms"))
+        assertEquals(LiveBound.CHANNEL_OPEN, media("refused").single().refusal?.bound)
+        assertTrue(app.live.state.value.status.startsWith("Watch Live setup timed out while setting up the Watch relay"))
         val e = single()
         assertEquals(21, e.n); assertEquals(DiagStage.LIVE_RELAY, e.stage); assertEquals(DiagFail.TIMEOUT, e.fail); assertEquals(DiagCause.TIMEOUT, e.cause); assertEquals(1200L, e.ms)
         assertEquals("R144: the current internal timeout reports its one precise refusal", 1, media("refused").size)

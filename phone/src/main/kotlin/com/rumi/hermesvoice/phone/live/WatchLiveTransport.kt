@@ -1,9 +1,11 @@
 package com.rumi.hermesvoice.phone.live
 
+import com.rumi.hermesvoice.core.diag.LiveBound
+import com.rumi.hermesvoice.core.diag.liveWait
+import com.rumi.hermesvoice.core.diag.DiagClassify
 import android.util.Log
 import com.google.android.gms.wearable.ChannelClient
 import com.google.android.gms.wearable.Wearable
-import com.rumi.hermesvoice.core.HermesHttpException
 import com.rumi.hermesvoice.core.diag.DiagStage
 import com.rumi.hermesvoice.core.diag.DiagTrace
 import com.rumi.hermesvoice.core.headset.AudioEndpoint
@@ -37,6 +39,7 @@ internal class WatchLiveTransport(
     /** Output only: the Watch keeps its microphone off and no Phone headset capture is selected. */
     private val listenOnly=app.live.listenOnly
     private val automatic=app.live.automaticCall
+    private var setup = DiagTrace(DiagStage.LIVE_RELAY)
     private var micDropped=false
     private val streamToken=java.util.UUID.randomUUID().toString()
     private val address=WatchRelayAudio.Address(id,media,epoch,streamToken)
@@ -63,11 +66,11 @@ internal class WatchLiveTransport(
     private suspend fun selectInput():ExternalLiveInput {
         val request=inputHold?:return input
         try{
-            withTimeout(3000){held.await()};check(current())
+            liveWait(LiveBound.INPUT_HOLD,3000){held.await()};check(current())
             waitingInputAdmission=true
             inputFgsLease=request
             app.live.requestWatchInputAdmission(request)
-            check(withTimeout(3000){inputAdmission.await()}&&current()){ "Phone microphone foreground access refused" }
+            check(liveWait(LiveBound.INPUT_ADMISSION,3000){inputAdmission.await()}&&current()){ "Phone microphone foreground access refused" }
             waitingInputAdmission=false
             check(androidx.core.content.ContextCompat.checkSelfPermission(app,android.Manifest.permission.RECORD_AUDIO)==android.content.pm.PackageManager.PERMISSION_GRANTED){"Phone microphone permission unavailable"}
             val bound=privateBinding?:error("Headset input unavailable")
@@ -77,7 +80,7 @@ internal class WatchLiveTransport(
             phoneMic=app.phoneMic.takeManual()?:error("Phone microphone busy")
             val stopped=CompletableDeferred<Boolean>()
             phoneClaim=app.audio.claimMicrophone(com.rumi.hermesvoice.core.VoiceOrigin.PHONE).also{it.whenSpeakerStopped(app.mainScope){ok->stopped.complete(ok)}}
-            check(withTimeout(3000){stopped.await()}&&current())
+            check(liveWait(LiveBound.INPUT_STOP,3000){stopped.await()}&&current())
             val source=LiveCaptureInput(app,target,{current()&&privateSelected()},{app.mainScope.launch{if(current()&&phoneInputSelected){
                 val active=capture?.active()==true
                 if(active)app.live.inputPending("Headset microphone · OS capture route verified")
@@ -89,6 +92,8 @@ internal class WatchLiveTransport(
         }catch(c:CancellationException){
             check(releasePhoneInput()){ "Headset recorder release unconfirmed; restart the app before another microphone" }
             if(c !is TimeoutCancellationException)throw c
+            setup.live?.event("live_step", "stage" to DiagStage.LIVE_INPUT.wire, "bound" to setup.expired.wire, "fail" to "timeout")
+            setup.expired = LiveBound.NONE
             waitingInputAdmission=false;check(current());check(command("input_watch",request));inputHold=null
             app.live.inputPending("Headset input not confirmed in time; original Watch microphone")
             return input
@@ -200,6 +205,9 @@ internal class WatchLiveTransport(
                     check(!phoneInputSelected){"Unexpected Watch PCM while the Phone headset owns input; no simultaneous sources"}
                     check(current()&&input.offer(frame)){"Watch input generation, sequence or bounded buffer refused"}
                 }}
+            }catch(timeout:TimeoutCancellationException){
+                setup.live?.event("live_step","stage" to DiagStage.LIVE_RELAY.wire,"bound" to LiveBound.CHANNEL_STREAMS.wire,"fail" to "timeout")
+                throw timeout
             }catch(cancelled:CancellationException){throw cancelled}
             catch(error:Exception){withContext(Dispatchers.Main){fail("Watch input channel unavailable, malformed or congested; no Phone microphone fallback",LiveFailureStage.WATCH_INPUT,error=error)}}
             finally{Wearable.getChannelClient(app).close(c)}
@@ -228,6 +236,7 @@ internal class WatchLiveTransport(
     override suspend fun connect(history: JSONArray, event: (String) -> Unit) = connect(history, null, event)
 
     override suspend fun connect(history: JSONArray, startupContext: LiveStartupContext?, event: (String) -> Unit) {
+        setup = currentCoroutineContext()[DiagTrace] ?: setup
         check(current()); this.history = history; this.startupContext = startupContext; events = event
         beginPrivate();opened=true
         if(privateOwned&&!listenOnly){
@@ -236,11 +245,14 @@ internal class WatchLiveTransport(
             else if(LiveCaptureInput.headset(app)==null)app.live.inputPending("Headset input unavailable to Android; original Watch microphone")
             else {inputHold=java.util.UUID.randomUUID().toString();app.live.inputPending("Headset input pending verification; waiting for Watch microphone hold")}
         }
-        check(command("open",JSONObject().put("relay",true).put("stream",streamToken).put("muted",inputMuted).put("private",privateOwned).put("output",outputToken.orEmpty()).put("input_hold",inputHold.orEmpty()).put("automatic",automatic).put("listen_only",listenOnly).toString()))
+        check(command("open",JSONObject().put("relay",true).put("stream",streamToken).put("muted",inputMuted).put("private",privateOwned).put("output",outputToken.orEmpty()).put("input_hold",inputHold.orEmpty()).put("automatic",automatic).put("listen_only",listenOnly).put("trigger",app.live.trigger).put("automatic_reason",app.live.automaticReason)
+            .apply { if (app.live.quietAutomaticReply) put("quiet_failure", true) }.toString()))
         Log.i(PHONE_LIVE_TAG,"media open queued path=relay")
         heartbeat=app.mainScope.launch{while(!closed){delay(1000);if(!current()){fail("Watch Live account or media scope ended",LiveFailureStage.WATCH_SCOPE,observed=false);break};privateChanged();command("ping")}}
-        deadline=app.mainScope.launch{delay(LiveLifetime.CONNECT_MS);if(!ready.isCompleted)fail("Watch microphone/Phone relay did not admit Live; check paired access and foreground permission",LiveFailureStage.WATCH_SETUP,error=java.util.concurrent.TimeoutException())}
-        withTimeout(LiveLifetime.CONNECT_MS){ready.await()}
+        deadline=app.mainScope.launch{delay(LiveLifetime.CONNECT_MS);if(!ready.isCompleted)
+            fail(setupTimeoutText(setup.stage), LiveFailureStage.WATCH_SETUP, setup.stage,
+                java.util.concurrent.TimeoutException(), bound=LiveBound.RELAY_CONNECT)}
+        liveWait(LiveBound.RELAY_CONNECT,LiveLifetime.CONNECT_MS){ready.await()}
     }
     fun receive(source:String,p:WatchLiveWire.Packet){
         if(closed||source!=node||p.id!=id||p.media!=media||p.epoch!=epoch||p.seq<=inputSequence)return
@@ -255,10 +267,11 @@ internal class WatchLiveTransport(
                 val context=history?:return fail("Watch media arrived outside admission",LiveFailureStage.WATCH_SETUP)
                 val startup = startupContext
                 startupContext = null
-                val trace=DiagTrace(DiagStage.LIVE_RELAY) // setup step of the Phone-owned provider work; the session request marks its own
+                val trace=setup
+                trace.stage=DiagStage.LIVE_RELAY
                 providerJob=app.mainScope.launch(trace){
                     try{
-                        withTimeout(30_000){channelReady.await()};if(!current())return@launch
+                        liveWait(LiveBound.AUDIO_CHANNEL,30_000){channelReady.await()};if(!current())return@launch
                         Log.i(PHONE_LIVE_TAG,"media relay channel ready")
                         trace.stage=DiagStage.LIVE_INPUT
                         val selected=selectInput();check(current())
@@ -276,9 +289,13 @@ internal class WatchLiveTransport(
                         if(!current()){t.close();return@launch}
                         check(command("answer","phone-relay-ready"))
                         Log.i(PHONE_LIVE_TAG,"media answer queued path=relay")
-                    }catch(timeout:TimeoutCancellationException){fail("Live setup timed out; nothing is retried automatically",LiveFailureStage.WATCH_SETUP,trace.stage,timeout)} // a setup step's own timeout, not Stop
+                    }catch(timeout:TimeoutCancellationException){
+                        val path=trace.peerFailed
+                        fail(if(path)networkPathText(trace.stage) else setupTimeoutText(trace.stage),LiveFailureStage.WATCH_SETUP,
+                            trace.stage,if(path)java.net.SocketException() else timeout,bound=trace.expired)
+                    }
                     catch(c:CancellationException){throw c}
-                    catch(error:Exception){fail("Phone Live creation failed or uncertain"+((error as? HermesHttpException)?.status?.let{" (HTTP $it)"}?:"")+"; nothing is retried",LiveFailureStage.WATCH_SETUP,trace.stage,error)}
+                    catch(error:Exception){fail(setupFailureText(trace.stage,DiagClassify.of(error)),LiveFailureStage.WATCH_SETUP,trace.stage,error)}
                 }
             }
             "connected"->{Log.i(PHONE_LIVE_TAG,"media connected path=relay");deadline?.cancel();ready.complete(Unit)}
@@ -293,14 +310,18 @@ internal class WatchLiveTransport(
             "focus"->if(p.body=="paused"||p.body=="resumed")app.live.watchFocusPaused(media,p.body=="paused")
             "listen_only"->app.live.watchListenOnly(media)
             "suspend"->app.live.end("Watch Live idle; replies from its conversations can still resume Live",kind="idle")
-            "end","refused"->fail(p.body.take(300).ifBlank{"Watch Live stopped"},if(p.op=="refused")LiveFailureStage.WATCH_REFUSED else LiveFailureStage.WATCH_END,observed=p.op=="refused")
+            "end","refused"->fail(p.body.take(300).ifBlank{"Watch Live stopped"},if(p.op=="refused")LiveFailureStage.WATCH_REFUSED else LiveFailureStage.WATCH_END,observed=p.op=="refused",watch=p.refusal)
         }
     }
     /** A setup failure (before Watch confirms) is observed once, type-only, before `ready` can resume the waiting connect inline,
      * so whichever side ends Live keeps it; the exception carries this specific reason instead of a generic one. Order is unchanged. */
-    private fun fail(message:String,substage:LiveFailureStage,stage:DiagStage=DiagStage.LIVE_RELAY,error:Throwable?=null,observed:Boolean=true){
+    private fun fail(message:String,substage:LiveFailureStage,stage:DiagStage=DiagStage.LIVE_RELAY,error:Throwable?=null,observed:Boolean=true,
+                     bound:LiveBound=LiveBound.NONE,watch:WatchLiveWire.Refusal?=null){
         if(closed||!accepting)return
-        if(observed&&!ready.isCompleted&&app.live.active&&app.live.callIdentity()==media)app.liveSetupFailed(com.rumi.hermesvoice.core.VoiceOrigin.WATCH,stage,error)
+        if(observed&&current()){
+            if(!ready.isCompleted || (!app.live.state.value.started && watch!=null))
+                app.liveSetupFailed(com.rumi.hermesvoice.core.VoiceOrigin.WATCH,watch?.stage?:stage,error,bound=bound,watch=watch)
+        }
         ready.completeExceptionally(LiveSetupFailure(message,error,substage))
         if(app.live.active&&app.live.callIdentity()==media)app.live.endFailure(message, substage)
     }

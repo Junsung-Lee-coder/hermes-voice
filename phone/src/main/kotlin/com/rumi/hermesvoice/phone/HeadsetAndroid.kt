@@ -26,11 +26,15 @@ import android.os.SystemClock
 import android.util.Log
 import androidx.core.content.ContextCompat
 import com.google.android.gms.wearable.Wearable
+import com.rumi.hermesvoice.core.diag.FieldTrace
 import com.rumi.hermesvoice.core.headset.AudioEndpoint
+import com.rumi.hermesvoice.core.headset.BluetoothHeadset
+import com.rumi.hermesvoice.core.headset.BluetoothHeadset.DeviceClass
+import com.rumi.hermesvoice.core.headset.BluetoothHeadset.WatchBasis
+import com.rumi.hermesvoice.core.headset.HeadsetClassifier
 import com.rumi.hermesvoice.core.headset.CommsLink
 import com.rumi.hermesvoice.core.headset.HeadsetDevices
 import com.rumi.hermesvoice.core.headset.LinkResult
-import com.rumi.hermesvoice.core.headset.WristWatchEndpoint
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.Executors
@@ -47,10 +51,12 @@ class AndroidHeadsetDevices(context: Context) : HeadsetDevices {
     @Volatile private var nodeNames = emptySet<String>()
     private var nodeRefreshAt: Long? = null
     private var nodeRefreshPending = false
-    private data class CachedClass(val wristWatch: Boolean, val readAt: Long)
+    private data class CachedClass(val value: DeviceClass, val readAt: Long)
     private val classes = ConcurrentHashMap<String, CachedClass>()
     private val exclusionLock = Any()
     private var lastExcluded = emptySet<AudioEndpoint>()
+    private var lastEligibility = emptyMap<Int, Boolean>()
+    private var lastCounts = emptyMap<Pair<String, Boolean>, Int>()
 
     init { refreshNodes(force = true) }
 
@@ -61,15 +67,37 @@ class AndroidHeadsetDevices(context: Context) : HeadsetDevices {
     override fun headsetExclusions(endpoints: List<AudioEndpoint>): Set<AudioEndpoint> {
         refreshNodes()
         val names = nodeNames
-        val excluded = endpoints.mapNotNull { endpoint ->
-            WristWatchEndpoint.basis(endpoint, names, ::hasWatchClass)?.let { endpoint to it }
+        val decisions = endpoints.mapNotNull { endpoint ->
+            BluetoothHeadset.classify(endpoint, names, ::deviceClass)?.let { endpoint to it }
         }.toMap()
-        val identities = excluded.keys.map { it.copy(name = "") }.toSet()
+        val peers = decisions.filterValues { it.watch != null }
+        val identities = peers.keys.map { it.copy(name = "") }.toSet()
         synchronized(exclusionLock) {
+            // A fresh lookup can resolve an earlier UNKNOWN without any audio-device
+            // event. Re-evaluate subscribers off this stack, using the latest devices.
+            val eligibility = decisions.entries.associate { (endpoint, decision) -> endpoint.id to !decision.excluded }
+            if (eligibility.any { (id, eligible) -> lastEligibility[id]?.let { it != eligible } == true }) {
+                main.post { watchers.forEach { it() } }
+            }
+            lastEligibility = eligibility
+            FieldTrace.current?.let { trace ->
+                // Count eligible and excluded endpoints by class, only when the classification changes.
+                val counts = endpoints.mapNotNull { endpoint ->
+                    val decision = decisions[endpoint]
+                    val kind = decision?.deviceClass?.name ?: HeadsetClassifier.outputFamily(endpoint.type)?.name ?: return@mapNotNull null
+                    kind.lowercase() to (decision?.excluded != true)
+                }.groupingBy { it }.eachCount()
+                if (counts != lastCounts) {
+                    lastCounts = counts
+                    counts.forEach { (key, count) ->
+                        trace.event("headset_classified", "class" to key.first, "headset" to key.second, "count" to count)
+                    }
+                }
+            }
             if (lastExcluded != identities) {
                 lastExcluded = identities
-                val byClass = excluded.values.any { it != WristWatchEndpoint.Basis.NODE }
-                val byNode = excluded.values.any { it != WristWatchEndpoint.Basis.CLASS }
+                val byClass = peers.values.any { it.watch != WatchBasis.NODE }
+                val byNode = peers.values.any { it.watch != WatchBasis.CLASS }
                 val basis = when {
                     byClass && byNode -> "both"
                     byClass -> "class"
@@ -79,28 +107,34 @@ class AndroidHeadsetDevices(context: Context) : HeadsetDevices {
                 Log.i(ROUTE_TAG, "headset_peer_excluded count=${identities.size} basis=$basis")
             }
         }
-        return excluded.keys
+        return decisions.filterValues { it.excluded }.keys
     }
 
-    /** Only API 31+ with BLUETOOTH_CONNECT can use class evidence. API 29–30 use Wear node names. */
+    /** Android 10/11 use the install-time Bluetooth permission. Android 12+ requires Nearby devices. */
     @SuppressLint("MissingPermission") // Checked on each decision, including after a permission change.
-    private fun hasWatchClass(address: String): Boolean {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return false
+    private fun deviceClass(address: String): DeviceClass {
+        val permission = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) Manifest.permission.BLUETOOTH_CONNECT
+            else Manifest.permission.BLUETOOTH
         val permitted = runCatching {
-            ContextCompat.checkSelfPermission(app, Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED
+            ContextCompat.checkSelfPermission(app, permission) == PackageManager.PERMISSION_GRANTED
         }.getOrDefault(false)
         if (!permitted) {
             classes.clear()
-            return false
+            return DeviceClass.UNKNOWN
         }
         val now = SystemClock.elapsedRealtime()
-        classes[address]?.takeIf { now - it.readAt < CACHE_MS }?.let { return it.wristWatch }
+        classes[address]?.takeIf { now - it.readAt < CACHE_MS }?.let { return it.value }
         val deviceClass = runCatching {
             app.getSystemService(BluetoothManager::class.java)?.adapter?.getRemoteDevice(address)?.bluetoothClass?.deviceClass
-        }.getOrNull() ?: return false
-        val wristWatch = deviceClass == BluetoothClass.Device.WEARABLE_WRIST_WATCH
-        classes[address] = CachedClass(wristWatch, now)
-        return wristWatch
+        }.getOrNull() ?: return DeviceClass.UNKNOWN
+        val value = when (deviceClass) {
+            BluetoothClass.Device.WEARABLE_WRIST_WATCH -> DeviceClass.WRIST_WATCH
+            BluetoothClass.Device.AUDIO_VIDEO_CAR_AUDIO -> DeviceClass.CAR_AUDIO
+            BluetoothClass.Device.AUDIO_VIDEO_HANDSFREE -> DeviceClass.HANDSFREE
+            else -> DeviceClass.OTHER
+        }
+        classes[address] = CachedClass(value, now)
+        return value
     }
 
     private fun refreshNodes(force: Boolean = false) {

@@ -62,14 +62,13 @@ class PhoneMinimalUiRoboTest : PhoneNavRoboBase() {
 
     private fun phoneLive(on: Boolean) = app.settings.saveWatchSettings(WatchSettings(phoneLiveEnabled = on, watchLiveEnabled = true))
     private fun shown(text: String) = rule.onAllNodesWithText(text, substring = true).fetchSemanticsNodes().isNotEmpty()
-    /** Everything the owner said does not belong on the screen: status prose, Live panel parts and their controls. (A pending request's
-     *  own Stop and a reply's Play again stay: they are a Stop and a retry, shown only while there is one; none arises here.) */
+    /** The screen has one Talk and no Live panel, replay controls or status prose. */
     private fun assertNothingButTheMinimalScreen() {
-        for (text in listOf("Reading the dashboard", "Live ended", "Hermes work continues", "Phone Live:", "Phone live", "Preparing Live",
+        for (text in listOf("Play again", "reply was not played", "Reading the dashboard", "Live ended", "Hermes work continues", "Phone Live:", "Phone live", "Preparing Live",
                 "Choose conversation context", "Use Alpha context", "Mute microphone", "Unmute microphone", "Do not submit", "Optional: send on Phone",
                 "Send to ", "You · ", "Live · ", "Live is asking", "Matching the conversation", "Listening for the wake phrase", "Routing off"))
             assertFalse("'$text' is not on the screen", shown(text))
-        for (tag in listOf("live_status", "live_mute", "live_bound_title", "live_confirm_request", "live_input_notice", "live_output_notice",
+        for (tag in listOf("unplayed_replies", "unplayed_background_action", "live_status", "live_mute", "live_bound_title", "live_confirm_request", "live_input_notice", "live_output_notice",
                 "routing_target", "hands_free"))
             assertFalse("no $tag", exists(tag))
         assertEquals("one Talk control", 1, count("talk"))

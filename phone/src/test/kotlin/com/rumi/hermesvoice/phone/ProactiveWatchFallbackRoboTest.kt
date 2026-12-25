@@ -120,9 +120,15 @@ class ProactiveWatchFallbackRoboTest : PhoneRoboBase() {
         assertFalse(app.live.owesTo(VoiceOrigin.PHONE, null))
         assertTrue(await { controlStates.any { it.optString("id") == control &&
             !it.optBoolean("active") && it.optBoolean("owes") && it.optString("end_reason").isEmpty() } })
+        // No other node or stale control can end the pending admission.
+        fun lost(id: String) = JSONObject().put("v", 1).put("id", id).put("op", "lost").toString().toByteArray()
+        app.liveWatch.receive("other-watch", lost(control))
+        app.liveWatch.receive(node, lost("stale-control"))
+        settle()
+        assertTrue(app.live.active && app.live.automaticCall)
+        assertTrue(alerts.isEmpty())
         // The Watch's real control-loss message refuses the automatic reopen.
-        app.liveWatch.receive(node, JSONObject().put("v", 1).put("id", control).put("op", "lost")
-            .toString().toByteArray())
+        app.liveWatch.receive(node, lost(control))
         assertTrue(await(15_000) { alerts.isNotEmpty() && !app.live.active })
     }
 

@@ -148,7 +148,7 @@ class WatchAlertDismissRoboTest {
     private fun alerts(): List<StatusBarNotification> = manager.activeNotifications.filter {
         it.notification.channelId == "reply_arrival" || it.notification.channelId == "reply_arrival_quiet"
     }
-    private fun tags() = alerts().map { it.tag }.toSet()
+    private fun identities() = alerts().map { it.replyIdentity }.toSet()
 
     private fun deliverReply(identity: String, session: String) {
         val service = Robolectric.setupService(WatchListenerService::class.java)
@@ -163,7 +163,7 @@ class WatchAlertDismissRoboTest {
     private fun reply(session: String): String {
         val identity = "turn-${++n}#later1"
         deliverReply(identity, session)
-        assertTrue("alert $identity shown", await { identity in tags() })
+        assertTrue("alert $identity shown", await { identity in identities() })
         return identity
     }
 
@@ -190,7 +190,7 @@ class WatchAlertDismissRoboTest {
     }
 
     private fun assertDestination(identity: String, session: String) {
-        val notification = alerts().single { it.tag == identity }.notification
+        val notification = alerts().single { it.replyIdentity == identity }.notification
         assertEquals(session, notification.extras.getString("hv_reply_session"))
         assertEquals(session, shadowOf(notification.contentIntent).savedIntent.getStringExtra("hv_reply_session"))
     }
@@ -209,10 +209,10 @@ class WatchAlertDismissRoboTest {
         assertEquals(ReaderSurface.SESSIONS, app.reader.value.surface)
         app.onReaderResponse(phone, heldOpeningResponse(request))
         settle()
-        assertTrue("an exact response off the CHAT surface cannot dismiss", identity in tags())
+        assertTrue("an exact response off the CHAT surface cannot dismiss", identity in identities())
         answerReads = true
         app.toggleReaderSurface()
-        assertTrue("a current successful opening can dismiss", await { identity !in tags() })
+        assertTrue("a current successful opening can dismiss", await { identity !in identities() })
     }
 
     @Test fun W13_backgroundDuringOpeningReadKeepsAlertUntilNewForegroundRead() {
@@ -225,10 +225,10 @@ class WatchAlertDismissRoboTest {
         idle(50)
         app.onReaderResponse(phone, heldOpeningResponse(request))
         settle()
-        assertTrue("successful history is not a foreground read after pause", identity in tags())
+        assertTrue("successful history is not a foreground read after pause", identity in identities())
         answerReads = true
         controller!!.restart().start().resume().visible()
-        assertTrue(await { identity !in tags() })
+        assertTrue(await { identity !in identities() })
     }
 
     @Test fun W14_sameSelectedWarmTapRetriesReadWithoutLifecycleRoundTrip() {
@@ -237,12 +237,12 @@ class WatchAlertDismissRoboTest {
         readerError = ReaderError.UNAVAILABLE
         controller!!.newIntent(tap(work, identity))
         settle()
-        assertTrue("refused read retains the only alert", identity in tags())
+        assertTrue("refused read retains the only alert", identity in identities())
         readerError = null
         val before = historyRequests().size
         controller!!.newIntent(tap(work, identity))
         assertTrue(await { historyRequests().size > before })
-        assertTrue("same selected warm tap dismisses only after successful read", await { identity !in tags() })
+        assertTrue("same selected warm tap dismisses only after successful read", await { identity !in identities() })
         assertEquals(ReaderSurface.CHAT, app.reader.value.surface)
     }
 
@@ -258,24 +258,25 @@ class WatchAlertDismissRoboTest {
         val current = historyRequests().last()
         app.onReaderResponse(phone, heldOpeningResponse(old))
         settle()
-        assertTrue("an older opening cannot dismiss the newer opening", identity in tags())
+        assertTrue("an older opening cannot dismiss the newer opening", identity in identities())
         app.onReaderResponse("wrong-node", heldOpeningResponse(current))
         app.onReaderResponse(phone, ReaderResponse(current.reqId, ReaderKind.HISTORY, true, sessionId = work,
             messages = readerRows, offset = 99, nextOffset = 101).encode())
         settle()
-        assertTrue("wrong node/page cannot dismiss", identity in tags())
+        assertTrue("wrong node/page cannot dismiss", identity in identities())
         app.onReaderResponse(phone, heldOpeningResponse(current))
-        assertTrue(await { identity !in tags() })
+        assertTrue(await { identity !in identities() })
     }
 
-    @Test fun W01_aTappedAlertOpensItsConversationAndRemovesEveryStackedAlertOfThatConversationOnly() {
+    @Test fun W01_aTappedAlertOpensItsConversationAndRemovesOnlyItsLatestAlert() {
         val w1 = reply(work)
         val w2 = reply(work)
+        assertEquals(setOf(w2), identities())
         val h1 = reply(home)
         launch(tap(work))
         assertTrue(await { app.reader.value.selectedSessionId == work })
-        assertTrue("both of work's alerts are gone: ${tags()}", await { w1 !in tags() && w2 !in tags() })
-        assertEquals("home's alert is untouched", setOf(h1), tags())
+        assertTrue("work's replacement alert is gone: ${identities()}", await { w1 !in identities() && w2 !in identities() })
+        assertEquals("home's alert is untouched", setOf(h1), identities())
     }
 
     @Test fun W02_aManualSelectionWhileTheAppIsOnScreenDismissesButOneInTheBackgroundDoesNot() {
@@ -286,12 +287,12 @@ class WatchAlertDismissRoboTest {
         idle(100)
         app.selectSession(work)
         settle()
-        assertEquals("selected while the screen was off: nothing counts", setOf(h1, w1), tags())
+        assertEquals("selected while the screen was off: nothing counts", setOf(h1, w1), identities())
         controller!!.restart().start().resume().visible()
-        assertTrue("on screen with work selected: its alerts go", await { w1 !in tags() })
-        assertEquals(setOf(h1), tags())
+        assertTrue("on screen with work selected: its alerts go", await { w1 !in identities() })
+        assertEquals(setOf(h1), identities())
         app.selectSession(home)
-        assertTrue(await { tags().isEmpty() })
+        assertTrue(await { identities().isEmpty() })
     }
 
     // Policy migration of historical W04: visibility / an old assistant row cannot prove this final identity.
@@ -311,14 +312,14 @@ class WatchAlertDismissRoboTest {
         })
         assertEquals(work, app.reader.value.selectedSessionId)
         assertEquals(ReaderSurface.CHAT, app.reader.value.surface)
-        assertEquals("no supported final-to-row binding: keep the conservative alert", setOf("turn-visible#later1"), tags())
+        assertEquals("no supported final-to-row binding: keep the conservative alert", setOf("turn-visible#later1"), identities())
         assertDestination("turn-visible#later1", work)
         val after = historyRequests().size
         val other = reply(home)
         assertEquals("another conversation cannot refresh or switch this reader", after, historyRequests().size)
         assertEquals(work, app.reader.value.selectedSessionId)
         assertEquals(readerRows, app.reader.value.selectedHistory?.messages)
-        assertEquals("both exact destinations keep their own alerts", setOf("turn-visible#later1", other), tags())
+        assertEquals("both exact destinations keep their own alerts", setOf("turn-visible#later1", other), identities())
         assertDestination(other, home)
     }
 
@@ -330,12 +331,12 @@ class WatchAlertDismissRoboTest {
         assertTrue("even unchanged history must be requested again", await { historyRequests().size > before })
         assertEquals(old, app.reader.value.selectedHistory?.messages)
         assertEquals(LoadStatus.READY, app.reader.value.selectedHistory?.status)
-        assertEquals(setOf("turn-stale#later1"), tags())
+        assertEquals(setOf("turn-stale#later1"), identities())
         assertDestination("turn-stale#later1", work)
         val after = historyRequests().size
         deliverReply("turn-stale#later1", work)
         assertEquals(after, historyRequests().size)
-        assertEquals(setOf("turn-stale#later1"), tags())
+        assertEquals(setOf("turn-stale#later1"), identities())
     }
 
     @Test fun W09_aFailedArrivalReadPreservesOldHistoryAndAnUndeliveredIdentityRemainsRetryable() {
@@ -348,16 +349,16 @@ class WatchAlertDismissRoboTest {
         assertTrue("failed read is still a real Phone request", await { historyRequests().size > before })
         assertTrue("failure is not relabelled successful display", await { app.reader.value.selectedHistory?.error == ReaderError.UNAVAILABLE })
         assertEquals(old, app.reader.value.selectedHistory?.messages)
-        assertTrue(tags().isEmpty())
+        assertTrue(identities().isEmpty())
         assertTrue("neither a failed read nor a denied alert spends the identity",
             !app.localStore.getString("reply_alert_ledger_v1").orEmpty().contains("turn-read-failed#later1"))
         shadowOf(app).grantPermissions(Manifest.permission.POST_NOTIFICATIONS)
         deliverReply("turn-read-failed#later1", work)
-        assertEquals(setOf("turn-read-failed#later1"), tags())
+        assertEquals(setOf("turn-read-failed#later1"), identities())
         assertDestination("turn-read-failed#later1", work)
         assertEquals(ReaderError.UNAVAILABLE, app.reader.value.selectedHistory?.error)
         deliverReply("turn-read-failed#later1", work)
-        assertEquals(setOf("turn-read-failed#later1"), tags())
+        assertEquals(setOf("turn-read-failed#later1"), identities())
     }
 
     @Test fun W10_aDelayedArrivalPageCannotSwitchBackAfterUserNavigationOrUpdateTheWrongConversation() {
@@ -373,13 +374,13 @@ class WatchAlertDismissRoboTest {
             messages = listOf(ReaderMessageRow(99, "assistant", "late old destination", false)), nextOffset = 1).encode())
         assertEquals(home, app.reader.value.selectedSessionId)
         assertTrue(app.reader.value.selectedHistory?.messages?.none { it.rowId == 99L } != false)
-        assertEquals(setOf("turn-delayed#later1"), tags())
+        assertEquals(setOf("turn-delayed#later1"), identities())
         assertDestination("turn-delayed#later1", work)
         answerReads = true
         settle()
         assertEquals(home, app.reader.value.selectedSessionId)
         assertEquals(readerRows, app.reader.value.selectedHistory?.messages)
-        assertEquals(setOf("turn-delayed#later1"), tags())
+        assertEquals(setOf("turn-delayed#later1"), identities())
     }
 
     @Test fun W11_aTimedOutArrivalReadKeepsTheAlertAndDoesNotPretendTheOldPageWasRefreshed() {
@@ -392,21 +393,21 @@ class WatchAlertDismissRoboTest {
         // Drive the production dispatch timeout through its main-looper coroutine; do not inject a reducer timeout.
         assertTrue("timeout remains visible as timeout", await(20_000) { app.reader.value.selectedHistory?.error == ReaderError.TIMEOUT })
         assertEquals(old, app.reader.value.selectedHistory?.messages)
-        assertEquals(setOf("turn-timeout#later1"), tags())
+        assertEquals(setOf("turn-timeout#later1"), identities())
         assertDestination("turn-timeout#later1", work)
     }
 
     @Test fun W05_aViewedIdentityIsNeverPostedAgainAndANewDistinctReplyAfterLeavingIsShown() {
         val w1 = reply(work)
         launch(tap(work))
-        assertTrue(await { w1 !in tags() })
+        assertTrue(await { w1 !in identities() })
         deliverReply(w1, work)
         settle()
-        assertTrue("replaying a dismissed identity posts nothing: ${tags()}", tags().isEmpty())
+        assertTrue("replaying a dismissed identity posts nothing: ${identities()}", identities().isEmpty())
         controller!!.pause().stop()
         idle(100)
         val w2 = reply(work)
-        assertEquals(setOf(w2), tags())
+        assertEquals(setOf(w2), identities())
     }
 
     @Test fun W06_anotherNotificationAndFreshNotifierState_theStackIsFoundFromThePlatformAlone() {
@@ -414,8 +415,8 @@ class WatchAlertDismissRoboTest {
         val w1 = reply(work)
         val h1 = reply(home)
         assertEquals(1, WatchReplyAlertNotifier(app).dismissConversation(work))
-        assertTrue(w1 !in tags())
-        assertTrue(h1 in tags())
+        assertTrue(w1 !in identities())
+        assertTrue(h1 in identities())
         assertTrue("an unrelated notification is untouched", manager.activeNotifications.any { it.id == 41 })
         assertEquals(0, WatchReplyAlertNotifier(app).dismissConversation(work))
     }
@@ -428,8 +429,8 @@ class WatchAlertDismissRoboTest {
         assertEquals(ReaderSurface.SESSIONS, app.reader.value.surface)
         val w1 = reply(work)
         settle()
-        assertEquals("the list is on screen, not the conversation", setOf(w1), tags())
+        assertEquals("the list is on screen, not the conversation", setOf(w1), identities())
         app.toggleReaderSurface()
-        assertTrue(await { w1 !in tags() })
+        assertTrue(await { w1 !in identities() })
     }
 }

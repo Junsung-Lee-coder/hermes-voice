@@ -6,6 +6,7 @@ import com.rumi.hermesvoice.core.SessionNotOwnedException
 import com.rumi.hermesvoice.core.VoiceOrigin
 import com.rumi.hermesvoice.core.net.HistoryMessage
 import com.rumi.hermesvoice.core.notify.ReplyAlert
+import com.rumi.hermesvoice.core.notify.ReplyAlertOrder
 import com.rumi.hermesvoice.core.notify.ReplyPreview
 import com.rumi.hermesvoice.core.sessions.AppConversation
 import com.rumi.hermesvoice.core.sessions.ConversationListing
@@ -125,7 +126,7 @@ class FinalRecovery(private val app:PhoneApp) {
             if(reply.cancelled) {
                 val row=app.received.scoped(ns) { canonicalRow(reply.storedSessionId,address) }
                 val saved=app.received.scoped(ns) { suppress(reply.storedSessionId,address) }==true
-                row?.let { app.getSystemService(android.app.NotificationManager::class.java).cancel(it.getString("identity"),ReplyAlertNotifier.NOTIFICATION_ID) }
+                row?.let { notifier.cancel(ReplyAlert(it.getString("identity"),reply.storedSessionId)) }
                 val uid=row?.optString("uid").orEmpty()
                 val cancel=JSONObject().put("identity",com.rumi.hermesvoice.core.sessions.ReceivedConversations.identity(ns,reply.storedSessionId,address,uid))
                     .put("session_id",reply.storedSessionId).put("row_id",address).put("uid",uid).put("final",true).put("cancelled",true)
@@ -188,9 +189,8 @@ class FinalRecovery(private val app:PhoneApp) {
             ?:HistoryMessage(row.optLong("row_id",-1),"assistant",text,row.optDouble("timestamp",0.0).takeIf { it.isFinite() }?:0.0,text.length>=3000,row.optString("uid"),"stop")
         if(body.rowId>=0 && body.text.isNotBlank()) app.recentBodies.rememberRow(id,body)
     }
-    /** Live could not say what it owes about delegated work: the same channels as a reply it could not say, not a reply. */
-    fun liveNoticeSaved(tag:String,text:String) { if(!notifier.showLiveNotice(tag,text,app.settings.useHeadset)) post(RecoveryNoticeKind.NOTIFICATIONS,"A Live update could not be spoken or alerted. Allow notifications and check the conversation.") }
-    fun liveNoticeSettled(tag:String?) { notifier.cancelLiveNotice(tag) }
+    fun requestNotice(tag:String,text:String) { notifier.showRequestNotice(tag,text,app.settings.useHeadset) }
+    fun clearRequestNotices() { notifier.cancelLiveNotices() }
     /**
      * The application-owned recovery loop. While the app is on screen a run is asked for every [TICK_MS]. C136 (audit129 A07, owner126/127):
      * in the background (relay, wake or Live resident only) runs that found nothing new space themselves out, doubling up to [MAX_IDLE_TICKS]
@@ -262,7 +262,7 @@ class FinalRecovery(private val app:PhoneApp) {
         requestedRecovery?.cancel()
         checkedMeta.clear();focused.clear();idleRuns=0;owed.clear();bottoms.clear()
         synchronized(revocation) { revoked.clear();removalVersions.clear() }
-        cancelledRows.clear()
+        cancelledRows.clear();unrecorded.clear();app.alertOrder.clear()
         app.received.knownIds().forEach { notifier.dismissConversation(it) }
         app.received.invalidate()
         // C138 (review137 F5): a lost or changed sign-in keeps no viewed attachment bytes.
@@ -281,6 +281,7 @@ class FinalRecovery(private val app:PhoneApp) {
         checkedMeta.keys.removeIf { k -> ids.any { k.endsWith("|$it") } }
         owed.keys.removeIf { k -> ids.any { k.endsWith("|$it") } };bottoms.keys.removeIf { k -> ids.any { k.endsWith("|$it") } }
         ids.forEach { app.recentBodies.evict(it);notifier.dismissConversation(it) }
+        unrecorded.keys.removeIf { k -> ids.any { k.endsWith("|$it") } };app.alertOrder.forget(ids)
         // C138 (review137 F5): a removed or revoked conversation's viewed attachment bytes leave memory.
         app.viewedAttachments.forget(ids)
         app.appScope.launch(Dispatchers.IO) {
@@ -465,9 +466,36 @@ class FinalRecovery(private val app:PhoneApp) {
             }
         }
     }
+    /** Alerts this process showed whose record the store refused, as the row number by "generation|ns|id" (under [mutex]): the record is
+     *  written again before anything else of that conversation, and neither that row nor an older one is shown meanwhile. */
+    private val unrecorded=ConcurrentHashMap<String,Long>()
+    private fun recordPosted(ns:String,id:String,row:Long,identity:String):Boolean {
+        val key="$generation|$ns|$id"
+        val saved=runCatching { app.received.scoped(ns) { acknowledge(identity,false,phonePost=true) } }.getOrNull()==true
+        if(saved) unrecorded.remove(key) else unrecorded[key]=row
+        return saved
+    }
     private suspend fun drain(ns:String,current:()->Boolean) {
         var denied=false
-        for(snapshot in app.received.pending()) {
+        mutex.withLock {
+            if(!current()) return
+            val pending=app.received.pending().filter { pendingVisible(ns,it) }.groupBy { it.getString("session_id") }
+            // A shown row that is no longer owed (read out of the record, cancelled, removed) holds nothing back.
+            unrecorded.entries.removeIf { (key,row) -> pending[key.substringAfterLast('|')]?.none { it.getLong("row_id")==row }!=false }
+            // The answer a direct alert already announced here is recorded with its own row, not announced again.
+            for((id,rows) in pending) {
+                val own=app.alertOrder.ownRow(id,rows.map { it.order() })?:continue
+                val row=rows.firstOrNull { it.getLong("row_id")==own }?:continue
+                keepAlerted(id,row,row.getString("identity"))
+                if(recordPosted(ns,id,own,row.getString("identity"))) app.alertOrder.settled(id) else denied=true
+            }
+            // The same for the answer the Watch was told of directly: its row says so to the Watch ([wire]).
+            app.received.pending(true).filter { it.optString("node").isNotBlank() }.groupBy { it.getString("session_id") }
+                .forEach { (id,rows) -> app.alertOrder.ownRow(id,rows.map { it.order() },watch=true) }
+        }
+        // Try the newest canonical row first. A denied post never advances the
+        // session, and a successful newer post covers even an older, later retry.
+        for(snapshot in app.received.pending().sortedByDescending { it.getLong("row_id") }) {
             // Each row is decided and posted in short custody steps; its Watch send waits between them.
             var watch:Pair<String,JSONObject>?=null
             val first=mutex.withLock {
@@ -491,13 +519,26 @@ class FinalRecovery(private val app:PhoneApp) {
                 if(row==null) { denied=true;return@withLock }
                 val id=row.getString("session_id")
                 if(row.optBoolean("phone") || !pendingVisible(ns,row)) return@withLock
+                val number=row.getLong("row_id")
                 val alert=ReplyAlert(row.getString("identity"),id)
                 keepAlerted(id,row,alert.identity)
-                if(notifier.show(alert,ReplyPreview.of(row.optString("text")),row.optBoolean("quiet",true))) {
-                    if(current() && "$ns|$id|${row.optLong("row_id",-1)}" !in cancelledRows) {
-                        if(app.received.scoped(ns) { acknowledge(alert.identity,false) }!=true) denied=true
-                    } else app.getSystemService(android.app.NotificationManager::class.java).cancel(alert.identity,ReplyAlertNotifier.NOTIFICATION_ID)
-                } else denied=true
+                val shown=unrecorded["$generation|$ns|$id"]
+                if(shown!=null && number<shown) { denied=true;return@withLock }
+                val covered = app.received.scoped(ns) { phoneAlertCovered(id,number) } ?: return
+                val localOnly=watchAlertsItself(row) // read before the order's own monitor, never inside it
+                val post = when {
+                    covered -> ReplyAlertOrder.Post.PASSED
+                    // Also still on screen from before a restart that lost only the record.
+                    shown==number || notifier.isShowing(alert) -> ReplyAlertOrder.Post.SHOWN
+                    else -> app.alertOrder.row(id,number) {
+                        notifier.show(alert,ReplyPreview.of(row.optString("text")),row.optBoolean("quiet",true),localOnly)
+                    }
+                }
+                if(post==ReplyAlertOrder.Post.REFUSED) denied=true
+                else if(current() && "$ns|$id|$number" !in cancelledRows) {
+                    if(post==ReplyAlertOrder.Post.SHOWN) { if(!recordPosted(ns,id,number,alert.identity)) denied=true }
+                    else if(app.received.scoped(ns) { acknowledge(alert.identity,false) }!=true) denied=true
+                } else if(post==ReplyAlertOrder.Post.SHOWN) notifier.cancel(alert)
             }
         }
         // Retry Watch separately even after the fallback Phone post succeeded.
@@ -509,9 +550,12 @@ class FinalRecovery(private val app:PhoneApp) {
                 val rows=mutex.withLock {
                     batch.mapNotNull { effectiveRow(ns,it).also { row -> if(row==null)denied=true } }
                         .filter { row -> !SilentControl.isWholeResponse(row.optString("text")).also { silent -> if(silent) settleControl(ns,row) } }
-                        .filter { watchPending(ns,it,node) }
+                        .filter { watchPending(ns,it,node) }.map(::wire)
                 }
-                if(rows.isNotEmpty() && current()) send(node,JSONObject().put("v",1).put("scope",ns).put("finals",JSONArray().apply { rows.forEach { put(wire(it)) }}))
+                for(packet in packets(rows)) {
+                    if(!current()) return
+                    send(node,JSONObject().put("v",1).put("scope",ns).put("finals",packet))
+                }
             }
         }
         when {
@@ -519,6 +563,23 @@ class FinalRecovery(private val app:PhoneApp) {
             app.received.pending(true).isNotEmpty() -> post(RecoveryNoticeKind.WATCH_DELIVERY,"Watch reply alerts pending. Reconnect the Watch and allow its notifications.")
             else -> post(null,null)
         }
+    }
+    private fun JSONObject.order()=ReplyAlertOrder.Row(getLong("row_id"),optString("uid"),optString("text"))
+    /** This row's own Watch shows its own alert, so the Phone's is not bridged to it as a second one. A Watch that never confirmed an alert,
+     *  or refused one since, keeps the bridged one. */
+    private fun watchAlertsItself(row:JSONObject):Boolean {
+        val node=row.optString("node")
+        return row.optBoolean("watch") && node.isNotBlank() && (row.optBoolean("live_watch") || !row.optBoolean("private_origin")) && app.received.watchShowsAlerts(node)
+    }
+    /** The Watch refuses a packet over 60,000 bytes, and rows with long message ids reach that well before 100 of them do. */
+    private fun packets(rows:List<JSONObject>):List<JSONArray> {
+        val out=ArrayList<JSONArray>();var size=0
+        for(row in rows) {
+            val bytes=row.toString().toByteArray().size+1
+            if(out.isEmpty() || size+bytes>PACKET_BYTES) { out+=JSONArray();size=0 }
+            out.last().put(row);size+=bytes
+        }
+        return out
     }
     /** A control saved by an earlier build owes no alert on either device and is not unread activity. */
     private fun settleControl(ns:String,row:JSONObject):Boolean {
@@ -535,7 +596,10 @@ class FinalRecovery(private val app:PhoneApp) {
         row.getString("session_id") !in revoked && "$ns|${row.getString("session_id")}|${row.optLong("row_id",-1)}" !in cancelledRows
     private fun watchPending(ns:String,row:JSONObject,node:String):Boolean = pendingVisible(ns,row) && row.optBoolean("watch") && !row.optBoolean("watch_done") &&
         (row.optBoolean("live_watch") || !row.optBoolean("private_origin")) && node.isNotBlank() && row.optString("node")==node
-    private fun wire(row:JSONObject)=JSONObject(row.toString()).apply { remove("text");remove("phone");remove("read");remove("watch_done") }
+    private fun wire(row:JSONObject)=JSONObject(row.toString()).apply {
+        remove("text");remove("phone");remove("read");remove("watch_done")
+        app.alertOrder.announcedAs(getString("session_id"),getLong("row_id"))?.let { put("direct",it) }
+    }
     private suspend fun send(node:String,json:JSONObject,path:String=FINALS) {
         try { withTimeout(5_000) { Wearable.getMessageClient(app).sendMessage(node,path,json.toString().toByteArray()).await() } }
         catch(cancelled:CancellationException) { if(cancelled !is TimeoutCancellationException) throw cancelled }
@@ -547,7 +611,10 @@ class FinalRecovery(private val app:PhoneApp) {
         val enriched=app.received.scoped(ns) {
             val rows=response.sessions.map { it.copy(lastActive=receivedAt(it.id),unread=unread(it.id)) }
                 .sortedWith(compareByDescending<com.rumi.hermesvoice.core.watchlink.ReaderSessionRow> { it.lastActive }.thenByDescending { it.id })
-            response.copy(bodyScope=ns,sessions=rows,finals=pending(true).mapNotNull { effectiveRow(this,it) }.filter { watchPending(ns,it,node) }.take(100).map(::wire))
+            response.copy(bodyScope=ns,sessions=rows,finals=pending(true).mapNotNull { effectiveRow(this,it) }.filter { watchPending(ns,it,node) }.take(100).map(::wire).let { rows ->
+                // What does not fit beside this answer follows by itself in the next recovery run.
+                if(rows.isEmpty()) rows else { var left=READER_BYTES-response.encode().size;rows.takeWhile { row -> left-=row.toString().toByteArray().size+1;left>=0 } }
+            })
         }?:return ReaderResponse(response.reqId,response.kind,ok=false,error=com.rumi.hermesvoice.core.watchlink.ReaderError.UNAVAILABLE,
             sessionId=response.sessionId,scope=app.sessionListScope())
         watchNode=node
@@ -563,9 +630,24 @@ class FinalRecovery(private val app:PhoneApp) {
             val ids=json.optJSONArray("posted")?:JSONArray()
             val postedAck=JSONArray();val readAck=JSONArray()
             for(i in 0 until minOf(ids.length(),100)) if(app.received.scoped(ns) { watchReceiptAllowed(ids.optString(i),node) && acknowledge(ids.optString(i),true) }==true) postedAck.put(ids.optString(i))
+            // A newer local Watch post covers this row. Settle only its Watch
+            // obligation, without inventing a post or a read of this identity.
+            val covered=json.optJSONArray("covered")?:JSONArray()
+            val coveredAck=JSONArray()
+            for(i in 0 until minOf(covered.length(),100)) {
+                val key=covered.optString(i)
+                if(app.received.scoped(ns) { watchReceiptAllowed(key,node) && acknowledge(key,true) }==true) coveredAck.put(key)
+            }
             val read=json.optJSONArray("read")?:JSONArray()
             for(i in 0 until minOf(read.length(),100)) if(app.received.scoped(ns) { (node==watchNode || watchReceiptAllowed(read.optString(i),node)) && acknowledge(read.optString(i),false,true) }==true) readAck.put(read.optString(i))
-            if(app.bodyScope()==ns && (postedAck.length()>0 || readAck.length()>0)) send(node,JSONObject().put("v",1).put("scope",ns).put("posted",postedAck).put("read",readAck),RECEIPT_ACK)
+            // Its own alerts work (or it refused one): that alone decides whether the Phone's alert is also bridged to it.
+            val shows=if(postedAck.length()>0) true else if(json.optBoolean("refused")) false else null
+            if(shows!=null) app.received.scoped(ns) { noteWatchAlerts(node,shows) }
+            if(app.bodyScope()==ns && (postedAck.length()>0 || coveredAck.length()>0 || readAck.length()>0)) {
+                val ack=JSONObject().put("v",1).put("scope",ns).put("posted",postedAck).put("read",readAck)
+                if(coveredAck.length()>0) ack.put("covered",coveredAck)
+                send(node,ack,RECEIPT_ACK)
+            }
             revision.value++
         }
     }
@@ -599,6 +681,10 @@ class FinalRecovery(private val app:PhoneApp) {
         /** C136 (A07): unchanged conversations read anyway per run (bounded freshness for news the listing does not show). */
         const val PROBES_PER_RUN=2
         private const val UNKNOWN_META="?"
+        /** One packet of finals, below the 60,000 bytes the Watch accepts with its envelope. */
+        private const val PACKET_BYTES=56_000
+        /** A reader answer with the finals it carries, below the Data Layer's own message limit. */
+        private const val READER_BYTES=90_000
         const val FINALS="/hv/v1/finals/intake"
         const val RECEIPT="/hv/v1/finals/receipt"
         const val RECEIPT_ACK="/hv/v1/finals/receipt_ack"

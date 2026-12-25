@@ -10,13 +10,10 @@ import com.rumi.hermesvoice.core.net.HermesDashboardClient
 import com.rumi.hermesvoice.core.net.HermesGatewayConnector
 import com.rumi.hermesvoice.core.net.HermesSpeechGateway
 import com.rumi.hermesvoice.core.net.OutgoingAttachment
-import com.rumi.hermesvoice.core.net.RuntimeSetupLimits
 import com.rumi.hermesvoice.core.net.SubmittedTurn
 import com.rumi.hermesvoice.core.sessions.AppSessionRepository
 import com.rumi.hermesvoice.core.sessions.HermesSessionsApi
 import com.rumi.hermesvoice.core.sessions.OwnedSessionRegistry
-import com.rumi.hermesvoice.core.sessions.RouterRuntime
-import com.rumi.hermesvoice.core.net.SessionRuntimeSpec
 import com.rumi.hermesvoice.core.settings.AppSettings
 import com.rumi.hermesvoice.core.voice.AudioOwnership
 import com.rumi.hermesvoice.core.voice.RecipientEvent
@@ -249,7 +246,7 @@ class ChatService(
                     fun report(heard: Boolean, cancelled: Boolean) {
                         handOff(com.rumi.hermesvoice.core.notify.FinalReply(identity, storedSessionId,
                             origin, heard = heard, cancelled = cancelled, source = com.rumi.hermesvoice.core.notify.FinalReplySource.TEXT, text = received.text, quiet = quiet,
-                            canonicalRowId = received.finalRowId, namespace = sendNamespace, watchNode=watchNode)) {
+                            canonicalRowId = received.finalRowId, namespace = sendNamespace, watchNode=watchNode, messageUid = received.messageUid)) {
                             accepted?.settle(sendId)
                         }
                     }
@@ -333,8 +330,6 @@ class HermesVoiceCore(
     ownership: AudioOwnership = AudioOwnership(),
     /** A later reply holds a device's speaker (true), or no longer (false). */
     laterSpeaker: (VoiceOrigin, Boolean) -> Unit = { _, _ -> },
-    /** The hidden routing session's own model ([RouterRuntime]); null keeps it on the profile's default. */
-    routerRuntime: SessionRuntimeSpec? = RouterRuntime.LUNA_LOW,
     /** The Phone's typed diagnostic events (user-shared only; see [com.rumi.hermesvoice.core.diag.DiagExporter]). Null: none recorded. */
     diag: com.rumi.hermesvoice.core.diag.DiagLog? = null,
     /** The arrival alert for an unspoken final answer (see [com.rumi.hermesvoice.core.notify.ReplyAlerts]); null: none. */
@@ -377,11 +372,11 @@ class HermesVoiceCore(
     }.getOrNull().orEmpty()
 
     private val envelope: (com.rumi.hermesvoice.core.notify.FinalReply) -> com.rumi.hermesvoice.core.notify.FinalReply = { r ->
-        if(replyGeneration==null) r else com.rumi.hermesvoice.core.notify.FinalReply(r.identity,r.storedSessionId,r.target,r.heard,r.cancelled,r.source,r.sink,r.text,r.quiet,r.noticeTitle,r.canonicalRowId,r.namespace,replyGeneration,r.watchNode)
+        if(replyGeneration==null) r else com.rumi.hermesvoice.core.notify.FinalReply(r.identity,r.storedSessionId,r.target,r.heard,r.cancelled,r.source,r.sink,r.text,r.quiet,r.noticeTitle,r.canonicalRowId,r.namespace,replyGeneration,r.watchNode,r.messageUid)
     }
     private val finalReply: (com.rumi.hermesvoice.core.notify.FinalReply) -> Unit = { reply -> replyAlerts?.onFinalReply(envelope(reply)) }
     private val delivery: com.rumi.hermesvoice.core.notify.ReplyDelivery? = replyAlerts?.let { alerts -> { reply, done -> alerts.deliverAsync(envelope(reply), done) } }
-    val sessions = AppSessionRepository(sessionsApi, conversations, registry, routerRuntime = routerRuntime,
+    val sessions = AppSessionRepository(sessionsApi, conversations, registry,
         diagnostic = { line -> voiceListener.onDiagnostic("", "router", line) }).also { it.onConversationCreated = onConversationCreated;it.onConversationVerified = onConversationVerified;it.onConversationRekeyed = onConversationRekeyed }
     val chat: ChatService
     /** Arbitrates the wake phrase when both devices listen: one spoken wake episode, one admitted device. */
@@ -527,8 +522,6 @@ class HermesVoiceCore(
             laterEnabled: () -> Boolean = { false },
             ownership: AudioOwnership = AudioOwnership(),
             laterSpeaker: (VoiceOrigin, Boolean) -> Unit = { _, _ -> },
-            /** The routing session's model setup limits (production: 180 s in all, a switch only with 5 s left, 2 s of it for the readback; tests may shorten them). */
-            runtimeSetupLimits: RuntimeSetupLimits = RuntimeSetupLimits(),
             diag: com.rumi.hermesvoice.core.diag.DiagLog? = null,
             replyAlerts: com.rumi.hermesvoice.core.notify.ReplyAlerts? = null,
             headset: com.rumi.hermesvoice.core.headset.HeadsetPolicy? = null,
@@ -558,7 +551,7 @@ class HermesVoiceCore(
             val dashboard = HermesDashboardClient(endpoint, http, tokens, selector, liveProfileEnabled, livePostHistoryCounts)
             if (recoveryClock != null) dashboard.profileCacheClock = recoveryClock
             val connector = HermesGatewayConnector(dashboard, http, onGatewayReplaced)
-            val core = HermesVoiceCore(dashboard, dashboard, GatewayConversationPort(selector.trim().ifEmpty { null }, runtimeSetupLimits) { connector.connection() }, registry, settings,
+            val core = HermesVoiceCore(dashboard, dashboard, GatewayConversationPort(selector.trim().ifEmpty { null }) { connector.connection() }, registry, settings,
                 voiceListener, wakeClock, laterScope, laterWindowMs, laterWork, wakeListening, laterDeferMaxMs, laterEnabled, ownership, laterSpeaker, diag = diag, replyAlerts = replyAlerts, headset = headset, phoneSink = phoneSink,
                 sttPolicy = sttPolicy, recoveryClock = recoveryClock, audioPolicy = audioPolicy, unplayedStore = unplayedStore,
                 watchFailures = watchFailures, acceptedTurns = AcceptedTurnStore(registry.store, clock), replyNamespace = replyNamespace, onConversationCreated = onConversationCreated,

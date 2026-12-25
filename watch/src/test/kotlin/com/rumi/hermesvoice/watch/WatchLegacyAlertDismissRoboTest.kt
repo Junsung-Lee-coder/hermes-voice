@@ -20,7 +20,9 @@ import com.google.android.gms.wearable.MessageClient
 import com.google.android.gms.wearable.MessageEvent
 import com.google.android.gms.wearable.Node
 import com.google.android.gms.wearable.Wearable
+import com.rumi.hermesvoice.core.notify.PostedReplyAlert.Companion.sessionTag
 import com.rumi.hermesvoice.core.notify.ReplyAlert
+import com.rumi.hermesvoice.core.notify.ReplyAlertContent
 import com.rumi.hermesvoice.core.watchlink.ReaderMessageRow
 import com.rumi.hermesvoice.core.watchlink.ReaderRequest
 import com.rumi.hermesvoice.core.watchlink.ReaderResponse
@@ -165,7 +167,7 @@ class WatchLegacyAlertDismissRoboTest {
     private fun reply(session: String): String {
         val identity = "turn-${++n}#later1"
         deliverReply(identity, session)
-        assertTrue("alert $identity shown", await { identity in tags() })
+        assertTrue("alert $identity shown", await { alerts().any { it.replyIdentity == identity } })
         return identity
     }
 
@@ -231,7 +233,10 @@ class WatchLegacyAlertDismissRoboTest {
     @Test fun X03_aTappedLegacyAlertOnTheRealPathDismissesItsStack_aReplayStaysClaimed_andALaterDistinctReplyAlertsAgain() {
         val w1 = reply(work)
         val h1 = reply(home)
-        // The Watch's real ledger now holds both identities; replace the posted alerts with the previous build's form under the same tags.
+        // Keep both real ledger claims while simulating the previous build's tags and payloads.
+        val notifier = WatchReplyAlertNotifier(app)
+        assertEquals(1, notifier.dismissConversation(work))
+        assertEquals(1, notifier.dismissConversation(home))
         legacy(work, identity = w1)
         legacy(home, identity = h1)
         assertTrue(!manager.activeNotifications.single { it.tag == w1 }.notification.extras.containsKey("hv_reply_session"))
@@ -245,7 +250,8 @@ class WatchLegacyAlertDismissRoboTest {
         controller!!.pause().stop()
         idle(100)
         val later = reply(work)
-        assertEquals(setOf(h1, later), tags())
+        assertEquals(setOf(h1, sessionTag(work)), tags())
+        assertEquals(later, alerts().single { it.tag == sessionTag(work) }.replyIdentity)
     }
 
     @Test fun X04_newAlertsAreStillMatchedByTheirExtra_andConflictingOrMalformedExtrasAreNeverOverriddenByTheContentIntent() {
@@ -257,7 +263,7 @@ class WatchLegacyAlertDismissRoboTest {
         custom("blank#reply", intent = legacyContentIntent(work, "blank#reply"), extras = Bundle().apply { putString("hv_reply_session", "") })
         custom("nullvalue#reply", intent = legacyContentIntent(work, "nullvalue#reply"), extras = Bundle().apply { putString("hv_reply_session", null) })
         assertEquals(1, notifier.dismissConversation(work))
-        assertEquals(setOf("fresh-2#reply", "conflict#reply", "integer#reply", "blank#reply", "nullvalue#reply"), tags())
+        assertEquals(setOf(sessionTag(home), "conflict#reply", "integer#reply", "blank#reply", "nullvalue#reply"), tags())
         assertEquals(2, notifier.dismissConversation(home))
         assertEquals(setOf("integer#reply", "blank#reply", "nullvalue#reply"), tags())
     }
@@ -319,5 +325,32 @@ class WatchLegacyAlertDismissRoboTest {
         assertEquals(1, WatchReplyAlertNotifier(app).dismissConversation(work))
         assertEquals(unrelated + (b to 7), others())
         assertEquals(ledgerBefore, app.localStore.getString("reply_alert_ledger_v1"))
+    }
+
+    @Test fun X09_onlyAnAcceptedReplacementFoldsBothLegacyFormsIntoItsSession() {
+        val notifier = WatchReplyAlertNotifier(app)
+        val old = legacy(work, quiet = true)
+        val other = legacy(home)
+        val extras = Bundle().apply { putString(ReplyAlertContent.EXTRA_SESSION_ID, work) }
+        custom("with-extra#reply", intent = null, extras = extras)
+        custom("recording", channel = "recording", intent = null, extras = extras)
+        custom("live", id = 49, intent = null, extras = extras)
+        custom("row#proactive", id = 7, intent = null, extras = extras)
+        val before = manager.activeNotifications.map { it.tag to it.id }.toSet()
+        val next = ReplyAlert("new#reply", work)
+        shadowOf(app).denyPermissions(Manifest.permission.POST_NOTIFICATIONS)
+        assertTrue(!notifier.show(next))
+        assertEquals(before, manager.activeNotifications.map { it.tag to it.id }.toSet())
+
+        shadowOf(app).grantPermissions(Manifest.permission.POST_NOTIFICATIONS)
+        assertTrue(notifier.show(next))
+        val kept = before - setOf(old to 7, "with-extra#reply" to 7)
+        assertEquals(kept + (sessionTag(work) to 7), manager.activeNotifications.map { it.tag to it.id }.toSet())
+        assertEquals(next.identity, manager.activeNotifications.single { it.tag == sessionTag(work) }.replyIdentity)
+        assertEquals(0, notifier.cancel(ReplyAlert(old, work)))
+        assertEquals(1, notifier.dismissConversation(work))
+        assertEquals(kept, manager.activeNotifications.map { it.tag to it.id }.toSet())
+        assertEquals(1, notifier.cancel(ReplyAlert(other, home)))
+        assertEquals(kept - (other to 7), manager.activeNotifications.map { it.tag to it.id }.toSet())
     }
 }

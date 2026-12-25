@@ -111,7 +111,7 @@ class Policy600PhoneRoboTest:PhoneRoboBase() {
             devices.connect(Gear.wiredHeadset);check(app.headset.output()!=null);first!!.setResult(1)
             assertTrue(await{done.get()&&job.isCompleted})
             val row=cold().canonicalRow(id,rows.single())!!
-            val posted=app.getSystemService(NotificationManager::class.java).activeNotifications.single{it.tag==row.getString("identity")}.notification
+            val posted=app.getSystemService(NotificationManager::class.java).activeNotifications.single{it.replyIdentity==row.getString("identity")}.notification
             assertEquals("post after a suspended Watch send needs fresh privacy",com.rumi.hermesvoice.core.notify.ReplyAlertContent.QUIET_CHANNEL_ID,posted.channelId)
             assertCustody(row);assertTrue(row.getBoolean("phone"));assertTrue(fake.prompts.isEmpty())
         }finally{first!!.trySetResult(1);assertTrue(await{job.isCompleted})}

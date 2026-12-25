@@ -102,6 +102,26 @@ class R10WatchResidentBoundaryRoboTest {
         assertFalse("the microphone type waits for the screen",intent!!.getBooleanExtra("microphone",true))
         assertEquals(0,peers.size);assertFalse(app.voice.capturing)
     }
+    @Test fun phoneReplicatedOffThenOnClearsAnOrdinaryEndOnlyAfterSuccessfulResidentStart() {
+        val first = resident(false)
+        live.end() // no control remains when the Phone's OFF arrives
+        val ended = "Watch Live ended; Hermes work continues"
+        assertEquals(ended, live.state.value.status)
+        receive(WatchSettings(watchLiveEnabled=false, revision=++revision).toJson())
+        assertFalse(app.settings.value.watchLiveEnabled)
+        assertTrue(shadowOf(first).isStoppedBySelf)
+        assertEquals(ended, live.state.value.status)
+        drain(); intents.clear()
+        receive(WatchSettings(watchLiveEnabled=true, revision=++revision).toJson())
+        assertTrue(app.settings.value.watchLiveEnabled)
+        assertEquals(ended, live.state.value.status)
+        val intent = checkNotNull(residentIntent())
+        val restarted = Robolectric.buildService(WatchLiveVoiceService::class.java, intent).create().startCommand(0, 1).get()
+        assertTrue(restarted.resident)
+        assertEquals("Watch Live", live.state.value.status)
+        assertFalse(live.state.value.active || live.state.value.pending)
+        assertTrue(peers.isEmpty())
+    }
     @Test fun R01_aHiddenRefusalIsSaidAndTheNextVisitTriesAgain(){
         settings(on=false)
         mockkStatic(ContextCompat::class)
@@ -111,7 +131,11 @@ class R10WatchResidentBoundaryRoboTest {
         assertNull(WatchLiveVoiceService.running)
         unmockkStatic(ContextCompat::class);drain();intents.clear()
         app.onForeground(true);idle()
-        assertNotNull("the next visit tries again",residentIntent())
+        val intent = residentIntent()
+        assertNotNull("the next visit tries again",intent)
+        val retry = Robolectric.buildService(WatchLiveVoiceService::class.java, intent!!).create().startCommand(0, 1).get()
+        assertTrue(retry.resident)
+        assertTrue(live.state.value.status,live.state.value.status.contains("notification service"))
     }
 
     // R10-02: a service an ordinary media admitted takes up the enabled resident role.

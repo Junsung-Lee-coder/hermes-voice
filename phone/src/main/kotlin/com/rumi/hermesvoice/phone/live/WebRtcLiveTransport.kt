@@ -1,5 +1,8 @@
 package com.rumi.hermesvoice.phone.live
 
+import com.rumi.hermesvoice.core.diag.DiagTrace
+import com.rumi.hermesvoice.core.diag.LiveBound
+import com.rumi.hermesvoice.core.diag.liveWait
 import com.rumi.hermesvoice.core.live.LiveDialect
 import com.rumi.hermesvoice.core.live.LiveLifetime
 import android.content.Context
@@ -9,7 +12,6 @@ import com.rumi.hermesvoice.core.diag.DiagStage
 import com.rumi.hermesvoice.core.diag.diagMark
 import com.rumi.hermesvoice.core.net.HermesDashboardClient
 import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.withTimeout
 import com.rumi.hermesvoice.core.live.LiveStartupContext
 import org.json.JSONArray
 import org.webrtc.*
@@ -114,7 +116,9 @@ class WebRtcLiveTransport(private val context: Context, private val dashboard: H
 
     override suspend fun connect(history: JSONArray, event: (String) -> Unit) = connect(history, null, event)
 
-    override suspend fun connect(history: JSONArray, startupContext: LiveStartupContext?, event: (String) -> Unit) = withTimeout(LiveLifetime.CONNECT_MS) {
+    override suspend fun connect(history: JSONArray, startupContext: LiveStartupContext?, event: (String) -> Unit) = liveWait(LiveBound.CONNECT, LiveLifetime.CONNECT_MS) {
+        val setup = coroutineContext[DiagTrace]
+        val observation = setup?.live
         diagMark(DiagStage.LIVE_MEDIA) // setup stage for a type-only failure observation; the session request marks its own
         check(!closed.get()); deliver = event
         PeerConnectionFactory.initialize(PeerConnectionFactory.InitializationOptions.builder(context.applicationContext)
@@ -151,7 +155,14 @@ class WebRtcLiveTransport(private val context: Context, private val dashboard: H
         val config = PeerConnection.RTCConfiguration(emptyList()).apply { sdpSemantics = PeerConnection.SdpSemantics.UNIFIED_PLAN }
         peer = factory!!.createPeerConnection(config, object : PeerConnection.Observer {
             override fun onSignalingChange(s: PeerConnection.SignalingState) = Unit
+            override fun onConnectionChange(state: PeerConnection.PeerConnectionState) {
+                // Only classify an existing exit. A transient peer state must not end or restart this call.
+                if (state != PeerConnection.PeerConnectionState.CLOSED)
+                    setup?.peerFailed = state == PeerConnection.PeerConnectionState.FAILED || state == PeerConnection.PeerConnectionState.DISCONNECTED
+                observation?.event("live_peer", "state" to state.name.lowercase())
+            }
             override fun onIceConnectionChange(s: PeerConnection.IceConnectionState) {
+                observation?.event("live_ice", "state" to s.name.lowercase())
                 if (s == PeerConnection.IceConnectionState.FAILED || s == PeerConnection.IceConnectionState.DISCONNECTED) emit("{\"type\":\"error\"}")
             }
             override fun onIceConnectionReceivingChange(receiving: Boolean) = Unit
@@ -177,7 +188,10 @@ class WebRtcLiveTransport(private val context: Context, private val dashboard: H
         data = peer!!.createDataChannel("oai-events", DataChannel.Init()).also { channel ->
             channel.registerObserver(object : DataChannel.Observer {
                 override fun onBufferedAmountChange(previousAmount: Long) = Unit
-                override fun onStateChange() = Unit
+                override fun onStateChange() {
+                    if (observation != null && !closed.get() && channel.state() == DataChannel.State.OPEN)
+                        observation.milestone("data_open")
+                }
                 override fun onMessage(buffer: DataChannel.Buffer) {
                     if (buffer.binary || buffer.data.remaining() > 65536) return
                     val bytes = ByteArray(buffer.data.remaining()); buffer.data.get(bytes)
@@ -191,7 +205,7 @@ class WebRtcLiveTransport(private val context: Context, private val dashboard: H
             override fun onCreateFailure(error: String) { offer.completeExceptionally(IllegalStateException("WebRTC offer failed")) }
         }, MediaConstraints())
         setDescription(local = true, offer.await())
-        withTimeout(LiveLifetime.ICE_MS) { ice.await() }
+        liveWait(LiveBound.ICE_GATHER, LiveLifetime.ICE_MS) { ice.await() }
         check(!closed.get())
         val local = peer!!.localDescription.description
         val answer = dashboard.createLiveSession(local, history, startupCurrent = startupCurrent,
@@ -200,6 +214,8 @@ class WebRtcLiveTransport(private val context: Context, private val dashboard: H
         diagMark(DiagStage.LIVE_ANSWER)
         check(!closed.get())
         setDescription(local = false, SessionDescription(SessionDescription.Type.ANSWER, answer.sdp))
+        observation?.milestone("answer_applied")
+        Unit
         // WebRTC starts at negotiation. No WebSocket-only session.start is sent.
     }
     private suspend fun setDescription(local: Boolean, sdp: SessionDescription) {

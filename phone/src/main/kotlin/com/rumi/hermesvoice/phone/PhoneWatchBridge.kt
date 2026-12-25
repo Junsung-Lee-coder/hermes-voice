@@ -1,5 +1,6 @@
 package com.rumi.hermesvoice.phone
 
+import com.rumi.hermesvoice.core.diag.FieldTrace
 import com.rumi.hermesvoice.core.diag.DiagCause
 import com.rumi.hermesvoice.core.diag.DiagClassify
 import com.rumi.hermesvoice.core.diag.DiagCode
@@ -49,6 +50,14 @@ class DataLayerWatchTransport(context: Context, override val nodeId: String) : W
     private val messages = Wearable.getMessageClient(context.applicationContext)
     private val channels = Wearable.getChannelClient(context.applicationContext)
 
+    private fun channelStep(path: String, name: String, start: Long) {
+        val trace = FieldTrace.current ?: return
+        if (!path.startsWith(WatchLinkPaths.PLAY_PREFIX)) return
+        val parts = path.removePrefix(WatchLinkPaths.PLAY_PREFIX).split('/')
+        val clip = parts.getOrNull(1)?.toIntOrNull() ?: return
+        trace.clip(name, parts.first(), clip, "ms" to (android.os.SystemClock.elapsedRealtime() - start))
+    }
+
     override suspend fun sendMessage(path: String, bytes: ByteArray) {
         messages.sendMessage(nodeId, path, bytes).await()
     }
@@ -56,7 +65,9 @@ class DataLayerWatchTransport(context: Context, override val nodeId: String) : W
     override suspend fun sendChannel(path: String, bytes: ByteArray) = sendChannelAuthorized(path, bytes) { true }
 
     override suspend fun sendChannelAuthorized(path: String, bytes: ByteArray, authorize: () -> Boolean) {
+        val start = android.os.SystemClock.elapsedRealtime()
         val channel = channels.openChannel(nodeId, path).await()
+        channelStep(path, "channel_opened", start)
         try {
             val output = channels.getOutputStream(channel).await()
             withContext(Dispatchers.IO) {
@@ -64,6 +75,7 @@ class DataLayerWatchTransport(context: Context, override val nodeId: String) : W
                     if (!authorize()) throw com.rumi.hermesvoice.core.HermesPlaybackException("audio offer revoked")
                     it.write(bytes)
                     it.flush()
+                    channelStep(path, "bytes_written", start)
                 }
             }
         } catch (error: Exception) {
@@ -77,6 +89,7 @@ class DataLayerWatchTransport(context: Context, override val nodeId: String) : W
             // The platform stream may block in write, flush or close. Its worker must
             // not be a child that the cancelled caller has to join. Cancellation closes
             // the exact resources independently, including a channel that opens late.
+            val start = android.os.SystemClock.elapsedRealtime()
             val worker = kotlinx.coroutines.CoroutineScope(Dispatchers.IO)
             val cancelled = java.util.concurrent.atomic.AtomicBoolean(false)
             val channelRef = java.util.concurrent.atomic.AtomicReference<ChannelClient.Channel?>()
@@ -97,6 +110,7 @@ class DataLayerWatchTransport(context: Context, override val nodeId: String) : W
                 try {
                     val channel = channels.openChannel(nodeId, path).await()
                     channelRef.set(channel)
+                    channelStep(path, "channel_opened", start)
                     if (cancelled.get()) { closeResources(); return@launch }
                     val output = channels.getOutputStream(channel).await()
                     streamRef.set(output)
@@ -109,6 +123,7 @@ class DataLayerWatchTransport(context: Context, override val nodeId: String) : W
                     }
                     output.write(bytes)
                     output.flush()
+                    channelStep(path, "bytes_written", start)
                     output.close()
                     streamRef.compareAndSet(output, null)
                     channelRef.compareAndSet(channel, null)
@@ -395,6 +410,7 @@ object WatchSettingsSync {
             dataMap.putString("json", settings.toJson())
             dataMap.putLong("updated_at", System.currentTimeMillis())
         }.asPutDataRequest().setUrgent()
+        FieldTrace.current?.event("private_publish", "value" to settings.privateAudio, "revision" to settings.revision)
         Wearable.getDataClient(context).putDataItem(request).await()
     }
 }

@@ -8,6 +8,60 @@ import org.junit.Test
 import org.junit.Assert.*
 
 class LiveWatchCustodyRepairTest {
+    @Test fun newerPhonePostCoversOlderRetriesAcrossRestartWithoutSpendingWatchOrReadReceipts() {
+        val store = InMemoryKeyValueStore()
+        fun load(ns: String = "scope") = ReceivedConversations(store) { ns }
+        val r = load()
+        fun final(row: Long) = HistoryMessage(row, "assistant", "reply $row", 100.0, messageUid = "uid$row", finishReason = "stop")
+        assertTrue(r.ingest("session", listOf(final(1), final(3)), false, true, "watch"))
+        val newer = r.canonicalRow("session", 3)!!.getString("identity")
+        assertFalse(load().phoneAlertCovered("session", 1))
+        assertTrue(r.acknowledge(newer, watch = true))
+        assertFalse(load().phoneAlertCovered("session", 1))
+        assertTrue(r.acknowledge(newer, watch = false, phonePost = true))
+        val cold = load()
+        assertTrue(cold.phoneAlertCovered("session", 1))
+        assertTrue(cold.phoneAlertCovered("session", 2))
+        assertFalse(cold.phoneAlertCovered("session", 4))
+        assertFalse(cold.phoneAlertCovered("other", 1))
+        assertFalse(load("other").phoneAlertCovered("session", 1))
+        val older = cold.pending().single().getString("identity")
+        assertTrue(cold.acknowledge(older, watch = false))
+        assertEquals(older, load().pending(watch = true).single().getString("identity"))
+        assertTrue(load().unread("session"))
+        assertFalse(load().canonicalRow("session", 1)!!.getBoolean("read"))
+    }
+
+    @Test fun legacyPresentationSurvivesCancellationOfItsOnlyEvidence() {
+        val store = InMemoryKeyValueStore()
+        fun load() = ReceivedConversations(store) { "scope" }
+        val r = load()
+        val row = HistoryMessage(8, "assistant", "reply", 100.0, finishReason = "stop")
+        assertTrue(r.ingest("session", listOf(row), false, false))
+        assertTrue(r.acknowledge(r.pending().single().getString("identity"), watch = false, phonePost = true))
+        val key = ReceivedConversations.KEY
+        val legacy = org.json.JSONObject(store.getString(key)!!)
+        legacy.getJSONObject("sessions").getJSONObject("session").remove("phone_through")
+        store.putString(key, legacy.toString())
+        assertTrue(load().suppress("session", 8))
+        assertTrue(load().phoneAlertCovered("session", 7))
+        assertFalse(load().phoneAlertCovered("session", 9))
+    }
+
+    @Test fun baselineCancellationAndFailedCommitDoNotAdvancePresentation() {
+        val store = InMemoryKeyValueStore()
+        val r = ReceivedConversations(store) { "scope" }
+        val row = HistoryMessage(5, "assistant", "reply", 100.0, finishReason = "stop")
+        assertTrue(r.ingest("session", listOf(row), true, false))
+        assertTrue(r.ingest("session", listOf(row.copy(rowId = 6), row.copy(rowId = 7)), false, false))
+        assertTrue(r.suppress("session", 6))
+        val failing = object : KeyValueStore by store { override fun commitString(key: String, value: String) = false }
+        val copy = ReceivedConversations(failing) { "scope" }
+        assertFalse(copy.acknowledge(copy.pending().single().getString("identity"), false, phonePost = true))
+        assertFalse(copy.phoneAlertCovered("session", 1))
+        assertFalse(ReceivedConversations(store) { "scope" }.phoneAlertCovered("session", 1))
+    }
+
     @Test fun originalWatchNodeSurvivesJournalReconstructionWithoutAnyPlaybackRoute()=runBlocking {
         val store=InMemoryKeyValueStore()
         val journal=AcceptedTurnStore(store)

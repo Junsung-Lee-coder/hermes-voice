@@ -1,6 +1,7 @@
 package com.rumi.hermesvoice.phone
 
 import android.Manifest
+import com.rumi.hermesvoice.core.VoiceOrigin
 import com.rumi.hermesvoice.core.settings.WatchSettings
 import com.rumi.hermesvoice.phone.live.*
 import kotlinx.coroutines.launch
@@ -119,6 +120,67 @@ class LiveFollowHandoffR203RoboTest : PhoneRoboBase() {
         reconcile()
         assertTrue(await { media.size == 3 && media.last().spoken("acked-final") == 1 })
         assertTrue(fake.prompts.isEmpty()); assertEquals(0, fake.speakRequests.get())
+    }
+
+    @Test fun twoSilentAutomaticCallsParkTheReportUntilIndependentWorkCanOpenLive() =
+        lostReceipts(queued = false)
+
+    @Test fun aQueuedSiblingGetsTheNextCallBeforeTheSilentReport() = lostReceipts(queued = true)
+
+    private fun lostReceipts(queued: Boolean) {
+        val target = conversation("alpha")
+        acking = false
+        ready(target)
+        val scope = requireNotNull(app.liveBodyScope())
+        shadowOf(app).grantPermissions(Manifest.permission.POST_NOTIFICATIONS)
+        // An accepted delegation keeps the conversation returning across provider ends.
+        val key = LiveDebtKey(scope, target, VoiceOrigin.PHONE, null)
+        app.live.follow.workBegun(key, LiveWork("work", "alpha", app.live.callIdentity(), false), now, attached = true)
+        app.live.follow.workAccepted("work")
+        app.live.follow.workSettled("work")
+        val first = requireNotNull(app.outputHandoff.identity(scope, target, null, "no-receipt"))
+        val second = requireNotNull(app.outputHandoff.identity(scope, target, null, "independent"))
+        fun sibling() {
+            acking = true // Only new transports acknowledge.
+            fake.injectFinalRow(target, "independent-final", 1_800_000_001.0, "independent")
+            reconcile()
+        }
+        fake.injectFinalRow(target, "silent-final", 1_800_000_000.0, "no-receipt")
+        for (index in 0..2) {
+            assertTrue(await { media.size == index + 1 && media.last().spoken("silent-final") == 1 })
+            assertEquals(index != 0, app.live.automaticCall)
+            if (queued && index == 2) {
+                sibling()
+                assertTrue("both rows are owed before the third call ends", await { app.live.follow.rowsOwed(key).size == 2 })
+                assertEquals(0, media.last().spoken("independent-final"))
+            }
+            app.live.end(kind = "provider", confirmed = true)
+        }
+        if (!queued) {
+            reconcile(); app.live.onForeground(); settle()
+            assertFalse(app.live.active)
+            assertEquals(3, media.size)
+            sibling()
+        }
+        assertFalse(app.outputHandoff.told(first))
+        assertTrue(app.getSystemService(android.app.NotificationManager::class.java).activeNotifications.none {
+            it.id == ReplyAlertNotifier.LIVE_NOTICE_ID
+        })
+        assertTrue(await { media.size == 4 && media.last().spoken("independent-final") == 1 &&
+            app.live.state.value.output.contains("independent-final") })
+        now += 5_000; app.live.checkLifetime()
+        assertTrue("the lifetime check settles the independent final", app.outputHandoff.told(second))
+        assertTrue("a fresh scan revisits the capped final on the fourth call", await { app.outputHandoff.told(second) && media.last().spoken("silent-final") == 1 &&
+            app.live.state.value.output.contains("silent-final") })
+        now += 5_000; app.live.checkLifetime()
+        assertTrue(await { app.outputHandoff.told(first) })
+        assertTrue(media.last().context("independent-final") < media.last().context("silent-final"))
+        app.live.end(kind = "hangup", confirmed = true)
+        reconcile(); settle()
+        assertEquals(4, media.size)
+        assertEquals(4, media.sumOf { it.spoken("silent-final") })
+        assertEquals(1, media.sumOf { it.spoken("independent-final") })
+        assertTrue(fake.prompts.isEmpty())
     }
 
     @Test fun newArrivalBurstBeyondTwentyAndBeyondOnePageReachesLiveLosslesslyInOrderOnce() {

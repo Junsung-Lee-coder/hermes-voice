@@ -463,18 +463,25 @@ class LiveDeviceInputRoboTest {
         for(s in listOf("SENTINEL","sk-live","PHONE-OWNED",w.fake.accessToken,w.fake.refreshToken))assertFalse(s,text.contains(s))
         w.settle();assertEquals("still one observation after the cancelled request settles",1,liveSetupEvents().size);assertEquals("never retried",1,posts.size)
     }
-    @Test fun watchPreReadyIceErrorThroughTheRelayIsObservedOnceAsUnclassifiedStartSetup(){
+    @Test fun watchPreReadyIceErrorThroughTheRelayIsObservedOnceAsNetworkPathFailure(){
         val entered=java.util.concurrent.CountDownLatch(1);val release=java.util.concurrent.CountDownLatch(1);val posts=java.util.concurrent.ConcurrentLinkedQueue<String>()
         heldSession(entered,release,posts);w.app.settings.useHeadset=false
-        try{
-            open();assertTrue("the Phone-owned provider request is in flight",w.await{entered.count==0L});assertFalse(w.app.live.state.value.ready)
-            wf<org.webrtc.PeerConnection.Observer>("peerObserver").onIceConnectionChange(org.webrtc.PeerConnection.IceConnectionState.FAILED)
-            assertTrue(w.await{!w.app.live.active})
-        }finally{release.countDown()}
-        w.settle()
-        assertTrue(w.app.live.state.value.status,w.app.live.state.value.status.startsWith("Live reported an error; no automatic reconnect"))
+        val rows=capturePhoneTrace {
+            try{
+                open();assertTrue("the Phone-owned provider request is in flight",w.await{entered.count==0L});assertFalse(w.app.live.state.value.ready)
+                wf<org.webrtc.PeerConnection.Observer>("peerObserver").onIceConnectionChange(org.webrtc.PeerConnection.IceConnectionState.FAILED)
+                assertTrue(w.await{!w.app.live.active})
+            }finally{release.countDown()}
+            w.settle()
+        }
+        val status=w.app.live.state.value.status
+        assertTrue(status,status.startsWith("Live connection failed while requesting the Live session (network path)"))
         assertEquals("one Live setup observation",1,liveSetupEvents().size);val e=liveSetupEvents().single()
-        assertEquals("watch",e.origin?.wire);assertEquals("live_start",e.stage?.wire);assertEquals("unknown",e.cause?.wire);assertEquals("unknown",e.fail?.wire)
+        assertEquals("watch",e.origin?.wire);assertEquals("live_session",e.stage?.wire);assertEquals("disconnect_io",e.cause?.wire);assertEquals("disconnected",e.fail?.wire)
+        val failure=rows.single { it.getString("ev")=="live_setup_failed" }
+        assertEquals("disconnected",failure.getString("fail"))
+        assertEquals("none",failure.getString("bound"))
+        assertEquals("manual",rows.single { it.getString("ev")=="live_admitted" }.getString("trigger"))
         val text=persistedAndExported();for(s in listOf("PHONE-OWNED","phone-relay",w.fake.accessToken))assertFalse(s,text.contains(s))
         assertEquals("never retried",1,posts.size);assertEquals(VoiceOrigin.WATCH,w.app.live.state.value.origin)
     }
@@ -489,15 +496,19 @@ class LiveDeviceInputRoboTest {
     }
     @Test fun watchProviderIceGatherTimeoutKeepsItsMediaStageAndEndsOnceWithoutRetry(){
         val posts=java.util.concurrent.ConcurrentLinkedQueue<String>()
-        heldSession(java.util.concurrent.CountDownLatch(1),java.util.concurrent.CountDownLatch(0),posts);w.app.settings.useHeadset=false;iceNeverGathers();open()
-        assertTrue("provider media setup started",w.await{wf<Any?>("inputCallback")!=null})
-        w.idle(29_000)
-        assertTrue(w.app.live.active)
-        w.idle(1_000)
-        assertTrue("the provider ICE timeout ends Live before the relay deadline",w.await{!w.app.live.active})
-        assertEquals("one Live setup observation",1,liveSetupEvents().size);val e=liveSetupEvents().single()
-        assertEquals("watch",e.origin?.wire);assertEquals("live_media",e.stage?.wire);assertEquals("timeout",e.cause?.wire);assertEquals("timeout",e.fail?.wire)
-        assertTrue(w.app.live.state.value.status,w.app.live.state.value.status.contains("Live setup timed out"))
+        val rows=capturePhoneTrace {
+            heldSession(java.util.concurrent.CountDownLatch(1),java.util.concurrent.CountDownLatch(0),posts);w.app.settings.useHeadset=false;iceNeverGathers();open()
+            assertTrue("provider media setup started",w.await{wf<Any?>("inputCallback")!=null})
+            w.idle(29_000)
+            assertTrue(w.app.live.active)
+            w.idle(1_000)
+            assertTrue("the provider ICE timeout ends Live before the relay deadline",w.await{!w.app.live.active})
+            assertEquals("one Live setup observation",1,liveSetupEvents().size);val e=liveSetupEvents().single()
+            assertEquals("watch",e.origin?.wire);assertEquals("live_media",e.stage?.wire);assertEquals("timeout",e.cause?.wire);assertEquals("timeout",e.fail?.wire)
+            assertEquals(10002,e.n);assertNotNull(e.ms)
+            assertTrue(w.app.live.state.value.status,w.app.live.state.value.status.contains("Live setup timed out while preparing Live audio"))
+        }
+        assertEquals("ice_gather",rows.single { it.getString("ev")=="live_setup_failed" }.getString("bound"))
         w.settle();assertEquals(1,liveSetupEvents().size);assertTrue("the session request was never reached or retried",posts.isEmpty())
     }
     @Test fun stopDuringTheWatchProviderMediaSetupStaysCancellationAndIsNeverRecordedOrResurrected(){

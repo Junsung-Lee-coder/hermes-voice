@@ -22,6 +22,7 @@ import com.rumi.hermesvoice.core.net.SubmittedTurn
 import com.rumi.hermesvoice.core.net.TurnAcceptance
 import com.rumi.hermesvoice.core.sessions.AppSessionRepository
 import com.rumi.hermesvoice.core.sessions.HermesSessionsApi
+import com.rumi.hermesvoice.core.notify.ReplyAlertContent
 import com.rumi.hermesvoice.core.sessions.ReceivedConversations
 import com.rumi.hermesvoice.core.settings.WakeLocation
 import com.rumi.hermesvoice.core.settings.WakePhrasePatterns
@@ -404,11 +405,12 @@ class PhoneP2WLabTest {
             report.put("stage", "delivery")
             var bound = false
             var canonicalAlertObserved = false
-            val alertTag = ReceivedConversations.identity(isolated.scope, id, row.rowId, row.messageUid)
+            val alertIdentity = ReceivedConversations.identity(isolated.scope, id, row.rowId, row.messageUid)
             fun observeCanonicalAlert() {
                 val manager = app.getSystemService(NotificationManager::class.java)
                 canonicalAlertObserved = canonicalAlertObserved || manager?.activeNotifications?.any {
-                    it.tag == alertTag && it.id == ReplyAlertNotifier.NOTIFICATION_ID
+                    it.id == ReplyAlertNotifier.NOTIFICATION_ID &&
+                        it.notification.extras.getString(ReplyAlertContent.EXTRA_IDENTITY) == alertIdentity
                 } == true
             }
             await(210_000) {

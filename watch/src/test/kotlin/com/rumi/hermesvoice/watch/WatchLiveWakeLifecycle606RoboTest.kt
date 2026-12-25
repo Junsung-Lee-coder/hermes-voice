@@ -11,6 +11,7 @@ import android.os.SystemClock
 import com.google.android.gms.tasks.Tasks
 import com.google.android.gms.wearable.*
 import com.rumi.hermesvoice.core.VoiceOrigin
+import com.rumi.hermesvoice.core.diag.DiagCode
 import com.rumi.hermesvoice.core.live.WatchLiveWire
 import com.rumi.hermesvoice.core.settings.*
 import com.rumi.hermesvoice.core.wake.*
@@ -161,11 +162,19 @@ class WatchLiveWakeLifecycle606RoboTest {
         assertTrue(app.live.state.value.status.contains("background microphone ended"))
     }
     @Test fun missingPhoneReplySettlesWakeWithoutRepeatingStart(){
-        phrase()
-        idle(269_000)
-        assertTrue(app.live.state.value.pending)
-        idle(1_100)
-        assertFalse(app.live.state.value.pending)
+        val rows = captureWatchTrace {
+            phrase()
+            idle(269_000)
+            assertTrue(app.live.state.value.pending)
+            idle(1_100)
+            assertFalse(app.live.state.value.pending)
+        }
+        val failure = app.diag.snapshot().single { it.code == DiagCode.LIVE_SETUP_FAILED }
+        assertEquals(67, failure.n)
+        assertEquals("live_relay", failure.stage?.wire)
+        assertEquals("timeout", failure.fail?.wire)
+        assertEquals("timeout", failure.cause?.wire)
+        assertEquals("watch_open", rows.single { it.getString("ev") == "live_setup_failed" }.getString("bound"))
         assertTrue(app.live.state.value.status.contains("did not open Watch Live"))
         assertEquals(1,starts().size)
         assertTrue(waitFor{app.voice.wake.wake.listening})
@@ -176,6 +185,7 @@ class WatchLiveWakeLifecycle606RoboTest {
         media="near-deadline";seq=0;packet("open");idle();packet("answer","answer")
         assertTrue(waitFor{app.live.state.value.inputActive&&!app.live.state.value.pending})
         idle(1_200)
+        assertTrue(app.diag.snapshot().none { it.code == DiagCode.LIVE_SETUP_FAILED })
         assertTrue(app.live.state.value.inputActive)
         assertFalse(peers.single().closed)
     }

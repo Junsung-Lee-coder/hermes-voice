@@ -173,7 +173,9 @@ class PhoneReplyAlertRoboTest {
         assertTrue("the alert arrived", await { alerts().isNotEmpty() })
         settle()
         val shown = alerts().single()
-        assertTrue(shown.tag, shown.tag.startsWith("chat-") && shown.tag.endsWith("#reply"))
+        val identity = checkNotNull(shown.replyIdentity)
+        assertTrue(identity, identity.startsWith("chat-") && identity.endsWith("#reply"))
+        assertEquals(identity, tapIntent(shown.notification).data?.getQueryParameter("r"))
         val n = shown.notification
         assertEquals(Wire.TITLE, n.extras.getString(Notification.EXTRA_TITLE))
         assertEquals("the collapsed text is the delivered answer", "Done.", n.extras.getCharSequence(Notification.EXTRA_TEXT)?.toString())
@@ -195,16 +197,21 @@ class PhoneReplyAlertRoboTest {
         assertEquals(work, intent.getStringExtra(Wire.EXTRA_SESSION_ID))
     }
 
-    @Test fun P03_twoRepliesWithIdenticalTextAreTwoAlerts_andLoadingHistoryNeverAlerts() {
+    @Test fun P03_identicalTextStillUpdatesTheAnswerIdentity_andLoadingHistoryNeverAlerts() {
         val work = conversation("work", "Same text.")
         runBlocking { app.wiring().core.sessions.history(work) }
         settle()
         assertTrue("old history is not an arrival", alerts().isEmpty())
         chat(work, "hello")
+        assertTrue(await { alerts().size == 1 })
+        val first = alerts().single()
+        val identity = checkNotNull(first.replyIdentity)
         chat(work, "hello again")
-        assertTrue("two alerts", await { alerts().size >= 2 })
+        assertTrue("the second answer replaces the first", await {
+            alerts().singleOrNull()?.replyIdentity?.let { it != identity } == true
+        })
         settle()
-        assertEquals(2, alerts().map { it.tag }.toSet().size)
+        assertEquals(first.key, alerts().single().key)
     }
 
     @Test fun P04_aFailedTextSendNeverAlerts() {

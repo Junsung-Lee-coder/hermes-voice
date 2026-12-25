@@ -299,56 +299,29 @@ class LiveReturnR50RoboTest : PhoneRoboBase() {
         assertEquals(id, app.live.follow.noticeSession(failureNotice.seq))
         assertEquals("the reconciler's failure notice is silent", statusSettlements, logCount(spoken))
         foreign(id, next)
-        assertTrue("the newer row is owed before the retry is admitted", await { app.live.follow.rowsOwed(key).isNotEmpty() })
+        assertTrue("the newer row waits behind the first report", await { app.live.follow.rowsOwed(key).isNotEmpty() })
         val identity = requireNotNull(app.outputHandoff.identity(scope, id, app.live.follow.rowsOwed(key).single(), "foreign-$next"))
         assertEquals(0, media.last().told(next))
         assertFalse(app.outputHandoff.told(identity))
         hangUp()
         woken(3)
-        assertTrue(said(media.last(), notice))
-        // The saved notice can be offered after catalogue verification and before history binds.
-        val retry = media.last()
-        assertTrue("the retry binds the original conversation", await {
-            media.size == 3 && media.last() === retry && app.live.state.value.boundSessionId == id
-        })
-        settle()
-        assertEquals("the same silent notice remains owed on the retry", failureNotice.seq,
-            pendingNotices().single { it.text.contains(notice) }.seq)
-        assertEquals(statusSettlements, logCount(spoken))
-        assertEquals(1, logCount(silent))
-        assertEquals(0, media.last().told(next))
-        now += 5_500
-        app.live.checkLifetime(); settle()
-        assertEquals("the silent retry gets one speech stimulus", 1, media.last().sends.count {
-            val packet = JSONObject(it)
-            packet.optString("type") == "session.instructions.append" && packet.optString("content").contains(notice)
-        })
-        assertFalse(app.outputHandoff.told(identity))
-        assertEquals("the stimulus receipt does not settle the notice", statusSettlements, logCount(spoken))
-        assertEquals(failureNotice.seq, pendingNotices().single { it.text.contains(notice) }.seq)
-        now += 5_000
-        app.live.checkLifetime()
-
-        // The exhausted notice's fallback must release the retry watermark
-        // for the distinct row, which was never actually offered to media.
-        woken(4)
+        // The distinct row was queued behind the silent report and still has its first offer.
+        assertEquals(0, media.last().told(notice))
         assertTrue(said(media.last(), next))
         assertEquals(id, app.live.state.value.boundSessionId)
         assertTrue(await { app.outputHandoff.told(identity) && app.live.follow.rowsOwed(key).isEmpty() })
         recover(); settle()
         assertEquals("the reader-drop status is told once", 1, media.sumOf { it.told(readerStatus) })
         assertEquals("the acknowledged acceptance is not repeated", 1, media.sumOf { it.told("Hermes accepted") })
-        assertEquals("two silent append attempts, then no more", 2, media.sumOf { it.told(notice) })
+        assertEquals("no second offer of the silent notice", 1, media.sumOf { it.told(notice) })
         assertEquals("the next reply is told once", 1, media.sumOf { it.told(next) })
-        assertEquals(2, logCount("followup_notice device=PHONE kind=result delayed=true"))
-        assertEquals(2, logCount(silent))
+        assertEquals(1, logCount("followup_notice device=PHONE kind=result delayed=true"))
+        assertEquals(1, logCount(silent))
         assertEquals(1, logCount(fallback))
         assertFalse(pendingNotices().any { it.seq == failureNotice.seq })
         assertEquals("one additional spoken settlement, for the next row", 1, logCount(spoken) - statusSettlements)
         val posted = shadowOf(app.getSystemService(NotificationManager::class.java)).activeNotifications
-        assertTrue("the unspoken failure still has its own saved alert", posted.any {
-            it.tag?.contains("-unplayed-") == true && it.notification.extras.getCharSequence(Notification.EXTRA_TEXT).toString().contains(notice)
-        })
+        assertTrue("no failure alert", posted.none { it.id == ReplyAlertNotifier.LIVE_NOTICE_ID })
         assertEquals(1, fake.rawPrompts.size)
     }
 
