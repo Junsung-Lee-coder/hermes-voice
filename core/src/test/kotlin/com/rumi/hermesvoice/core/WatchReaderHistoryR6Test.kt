@@ -19,7 +19,8 @@ class WatchReaderHistoryR6Test {
 
     @Test fun newestConversationalRowsAreFoundBeyondToolOnlyRawPagesWithoutLoadOlder() = runBlocking {
         val id = h.core.sessions.createConversation("R6", "r6", "").storedSessionId
-        // Conversation creation stores one non-displayable system seed; raw cursors count it.
+        // One non-displayable system row, as in conversations earlier builds seeded; raw cursors count it.
+        h.fake.injectRow(id, "system", "seed")
         val seed = ask(id, "history-r6-seed-0001")
         assertTrue(seed.ok)
         assertTrue(seed.messages.isEmpty())

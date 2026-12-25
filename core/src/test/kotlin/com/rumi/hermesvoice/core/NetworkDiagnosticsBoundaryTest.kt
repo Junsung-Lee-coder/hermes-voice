@@ -13,6 +13,7 @@ import com.rumi.hermesvoice.core.net.OutgoingAttachment
 import com.rumi.hermesvoice.core.sessions.OwnedSessionRegistry
 import com.rumi.hermesvoice.core.settings.AppSettings
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import okhttp3.OkHttpClient
@@ -69,8 +70,15 @@ class NetworkDiagnosticsBoundaryTest {
     fun `a send whose reply connection drops after acceptance is not recorded as never sent`() = runBlocking {
         val id = conversation()
         fake.scripts[id] = { emptyList() }
+        // The app reconnects to an accepted turn, so the drop is final only when the server refuses the reconnections too.
+        val dropping = AtomicBoolean()
         fake.turnBehavior = {
-            Thread { Thread.sleep(150); http.dispatcher.cancelAll() }.start()
+            if (dropping.compareAndSet(false, true)) Thread {
+                val deadline = System.nanoTime() + 10_000_000_000L
+                while (log.snapshot().none { it.code == DiagCode.REQUEST_ACCEPTED } && System.nanoTime() < deadline) Thread.sleep(10)
+                fake.socketRefusal = 1011 to "refused by fixture"
+                http.dispatcher.cancelAll()
+            }.start()
             "start_first"
         }
         val result = core.chat.send(id, "will be accepted")
@@ -121,6 +129,9 @@ class NetworkDiagnosticsBoundaryTest {
         val deadline = System.nanoTime() + 10_000_000_000L
         while (log.snapshot().none { it.code == DiagCode.REQUEST_ACCEPTED } && System.nanoTime() < deadline) kotlinx.coroutines.delay(20)
         assertTrue("acceptance was observed before the stop", log.snapshot().any { it.code == DiagCode.REQUEST_ACCEPTED })
+        // Accepted is recorded before the turn's record is saved; the wait for the reply starts with its activity entry.
+        while (core.activity.snapshot().bubbles.none { it.sessionId == id } && System.nanoTime() < deadline) kotlinx.coroutines.delay(20)
+        assertTrue("the send was waiting for the reply before the stop", core.activity.snapshot().bubbles.any { it.sessionId == id })
         job.cancel()
         kotlinx.coroutines.withTimeout(10_000) { job.join() }
         assertTrue("the cancellation was not swallowed", job.isCancelled)

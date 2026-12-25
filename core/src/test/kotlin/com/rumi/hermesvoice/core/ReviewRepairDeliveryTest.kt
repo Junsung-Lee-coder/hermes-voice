@@ -306,6 +306,8 @@ class ReviewRepairDeliveryTest {
     private fun lostProcessWithHeldTurn(rig: Rig, work: String, first: CoreHarness, start: () -> Unit) {
         start()
         held(first, work)
+        // The server holds the turn before the app has read its acceptance and saved the record these tests recover from.
+        waitFor("the accepted turn's record") { AcceptedTurnStore(first.store).pending().isNotEmpty() }
         process.cancel()
         first.stop()
     }
