@@ -16,7 +16,7 @@
 
 Hermes Voice는 Wear OS 보조 앱이 함께 제공되는 실험적인 Android 앱입니다. 폰 앱은 호환되는 [Hermes](#대시보드가-제공해야-하는-것) 대시보드에 로그인하고, 앱에서 만든 대화와 이 앱에서 쓰도록 표식을 단 기존 Hermes 세션을 보여 줍니다. 워치 앱은 워치에서 직접 녹음하고, 대화를 읽고, 답변을 재생합니다. 워치의 요청은 짝지어진 폰이 전달하며, 워치는 Hermes에 직접 연결하지 않습니다.
 
-이 소스는 **버전 98**입니다(폰 `0.1.73-live-dev`, 워치 `0.1.66-live-dev`).
+이 소스는 **버전 99**입니다(폰 `0.1.74-live-dev`, 워치 `0.1.67-live-dev`).
 
 ## 주요 기능
 
@@ -168,7 +168,7 @@ adb exec-out run-as com.rumi.hermesvoice cat no_backup/field-trace/trace-0.jsonl
 
 | 항목 | 버전 |
 | --- | --- |
-| 앱 | `versionCode` 98, 폰 `0.1.73-live-dev`, 워치 `0.1.66-live-dev` |
+| 앱 | `versionCode` 99, 폰 `0.1.74-live-dev`, 워치 `0.1.67-live-dev` |
 | JDK | 17 |
 | Kotlin | 1.9.22 |
 | Android Gradle Plugin | 8.13.2 |

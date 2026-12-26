@@ -2,7 +2,7 @@
 
 [English](LIVE.md) · **한국어** · [README로 돌아가기](README.ko.md#live-모드)
 
-Live 모드는 Phone이나 Watch에서 GPT-Live와 실시간으로 나누는 음성 대화입니다. Live는 사용자와 대화하고, 실제 작업은 Hermes 대화에 맡깁니다. 대시보드가 Live 세션 엔드포인트인 `/api/audio/voice-live/session`을 제공해야 합니다.
+Live 모드는 Phone이나 Watch에서 GPT-Live와 실시간으로 나누는 음성 대화입니다. Live는 사용자와 대화하고, 실제 작업은 Hermes 대화에 맡깁니다. 대시보드가 Live 세션 엔드포인트인 `/api/audio/voice-live/session`을 제공해야 합니다. Hermes 호스트에 ChatGPT 로그인만 되어 있으면 되고, OpenAI API 키는 필요하지 않습니다.
 
 ## Live 켜기
 
@@ -121,7 +121,8 @@ Live는 통화를 재생하는 기기의 마이크를 사용합니다. Watch 스
 
 - Live 오디오는 WebRTC로 OpenAI에 전송됩니다. 일반 Watch 통화는 Watch에서, Phone 통화와 중계되는 Watch 통화는 Phone에서 보냅니다.
 - 연결 시간에 요금이 부과될 수 있으며, 침묵과 음소거 시간, 늦은 답변을 위해 다시 연 연결도 포함됩니다. 통화가 끝날 때 최종 사용량을 확인받지 못하면 확인되지 않았다고 표시합니다.
-- 제공자의 프로젝트 키는 Hermes 호스트에만 있습니다. Phone 앱이나 Watch에는 들어 있지 않습니다.
+- 통화를 여는 ChatGPT 로그인 정보나 API 키는 Hermes 호스트에만 있습니다. Phone 앱이나 Watch에는 들어 있지 않습니다.
+- 통화가 둘 중 무엇을 쓰는지는 호스트의 `voice.gpt_live.auth`에서 정합니다. Hermes가 통화를 API 키나 Nous 크레딧으로 옮겼다고 알리면, 통화가 시작될 때 앱이 표시합니다.
 - 프로필의 `SOUL.md`, `USER.md`, `MEMORY.md` 발췌는 `-Phv.liveProfileContext=true`로 디버그 빌드를 만든 경우가 아니면 보내지 않습니다.
 
 ## 한계
@@ -136,7 +137,7 @@ Live는 통화를 재생하는 기기의 마이크를 사용합니다. Watch 스
 <details>
 <summary>앱이 제공자와 통신하는 방식</summary>
 
-- **두 가지 방식.** 통화 생성 응답에 `session.model`이나 `auth_fallback`이 있으면 공개 API 방식(PUBLIC)을 사용합니다. 구독 경로가 세션 ID만 돌려주면 FRAMELESS를 사용합니다. PUBLIC 통화 중에 제공자가 이벤트 종류를 거절하면서 `session.context.append` 지원을 알리면, 그 통화를 FRAMELESS로 바꾸고 확인받지 못한 맥락을 다시 보냅니다.
+- **두 가지 방식.** 통화 생성 응답의 `protocol` 값으로 정합니다. ChatGPT 구독 통화에는 Hermes가 `frameless_bidi`를 보내고, 앱은 FRAMELESS를 사용합니다. 다른 값이면 공개 API 방식(PUBLIC)을 사용합니다. 이전 버전의 Hermes는 이 값을 보내지 않습니다. 그때는 `session.model`, `auth_fallback`, `release_id` 중 하나가 있으면 PUBLIC을, 세션 ID만 있으면 FRAMELESS를 사용합니다. PUBLIC 통화 중에 제공자가 이벤트 종류를 거절하면서 `session.context.append` 지원을 알리면, 그 통화를 FRAMELESS로 바꾸고 확인받지 못한 맥락을 다시 보냅니다.
 - **FRAMELESS 채널.** 지시와 진행 상황은 `commentary`로, 소리로 읽을 답변과 알림은 `speakable`로 보냅니다. 제공자가 위임한 요청의 답은 `delegation.context.append`를, 호출어 요청의 답과 통화 전체 맥락은 `session.context.append`를 사용합니다. 수신 확인은 이벤트 종류별로 보낸 순서대로 대응합니다. 확인이 오지 않아도 통화는 이어집니다.
 - **호출어 요청.** 위에서 설명한 한 번의 분류는 FRAMELESS에 적용됩니다. PUBLIC에서는 제공자의 위임 알림을 기다립니다.
 - **인사.** 인사 지시는 전체가 들어갈 때만 통화의 시작 입력에 넣습니다. FRAMELESS에서는 오디오가 준비됐고 아직 아무도 말하지 않았을 때 준비 문장도 한 번 보냅니다.

@@ -16,7 +16,7 @@
 
 Hermes Voice is an experimental Android app with a Wear OS companion. The Phone signs in to a compatible [Hermes](#what-the-dashboard-must-provide) dashboard and shows the conversations the app creates, plus existing Hermes sessions that were marked for it. The Watch records on the watch itself, reads those conversations and plays replies. It relies on the paired Phone to relay its requests and never connects to Hermes directly.
 
-This source is **version 98** (Phone `0.1.73-live-dev`, Watch `0.1.66-live-dev`).
+This source is **version 99** (Phone `0.1.74-live-dev`, Watch `0.1.67-live-dev`).
 
 ## Features
 
@@ -169,7 +169,7 @@ adb exec-out run-as com.rumi.hermesvoice cat no_backup/field-trace/trace-0.jsonl
 
 | Item | Version |
 | --- | --- |
-| App | `versionCode` 98; Phone `0.1.73-live-dev`, Watch `0.1.66-live-dev` |
+| App | `versionCode` 99; Phone `0.1.74-live-dev`, Watch `0.1.67-live-dev` |
 | JDK | 17 |
 | Kotlin | 1.9.22 |
 | Android Gradle Plugin | 8.13.2 |

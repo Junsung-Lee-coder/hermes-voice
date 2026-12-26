@@ -19,8 +19,8 @@ android {
         applicationId = "com.rumi.hermesvoice"
         minSdk = 30
         targetSdk = 35
-        versionCode = 98
-        versionName = "0.1.66-live-dev"
+        versionCode = 99
+        versionName = "0.1.67-live-dev"
         testInstrumentationRunner = "com.rumi.hermesvoice.lab.HvTestRunner"
     }
 

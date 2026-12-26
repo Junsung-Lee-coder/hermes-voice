@@ -2,7 +2,7 @@
 
 **English** · [한국어](LIVE.ko.md) · [Back to the README](README.md#live-mode)
 
-Live mode is a real-time spoken conversation with GPT-Live on the Phone or the Watch. Live talks with you; actual work is handed to your Hermes conversations. Your dashboard must provide the Live session endpoint, `/api/audio/voice-live/session`.
+Live mode is a real-time spoken conversation with GPT-Live on the Phone or the Watch. Live talks with you; actual work is handed to your Hermes conversations. Your dashboard must provide the Live session endpoint, `/api/audio/voice-live/session`. A ChatGPT sign-in on the Hermes host is enough for it; an OpenAI API key is not required.
 
 ## Turning Live on
 
@@ -121,7 +121,8 @@ With a conversation selected, Live also gets a limited excerpt of its recent vis
 
 - Live audio goes to OpenAI over WebRTC: from the Watch on an ordinary Watch call, from the Phone on Phone calls and relayed Watch calls.
 - Connection time can be billed, including silence, mute and connections that reopen for late replies. If the final usage is not confirmed at the end of a call, the app says it is unconfirmed.
-- The provider's project key stays on the Hermes host. It is not in the Phone app or on the Watch.
+- The ChatGPT sign-in or API key that opens the call stays on the Hermes host. It is not in the Phone app or on the Watch.
+- Which of them a call uses is set on the host, in `voice.gpt_live.auth`. If Hermes reports that it moved a call to an API key or to Nous credits, the app says so once the call starts.
 - Excerpts of the profile's `SOUL.md`, `USER.md` and `MEMORY.md` are not sent, unless you build a debug version with `-Phv.liveProfileContext=true`.
 
 ## Limits
@@ -136,7 +137,7 @@ With a conversation selected, Live also gets a limited excerpt of its recent vis
 <details>
 <summary>How the app talks to the provider</summary>
 
-- **Two dialects.** If the response that creates the call contains `session.model` or `auth_fallback`, the app uses the public API dialect (PUBLIC). If a subscription route returns only a session ID, it uses FRAMELESS. If the provider rejects an event type during a PUBLIC call and names `session.context.append` as supported, the app switches that call to FRAMELESS and sends unacknowledged context again.
+- **Two dialects.** The `protocol` field of the response that creates the call decides. Hermes sends `frameless_bidi` for a ChatGPT subscription call, and the app uses FRAMELESS; any other value means the public API dialect (PUBLIC). Older Hermes versions do not send the field: then `session.model`, `auth_fallback` or `release_id` means PUBLIC, and a response with only a session ID means FRAMELESS. If the provider rejects an event type during a PUBLIC call and names `session.context.append` as supported, the app switches that call to FRAMELESS and sends unacknowledged context again.
 - **FRAMELESS channels.** Instructions and progress go to `commentary`; answers and notices to be spoken go to `speakable`. Answers to a provider delegation use `delegation.context.append`. Answers to a wake request and call-wide context use `session.context.append`. Receipts are matched in sending order for each event type. A missing receipt does not end the call.
 - **Wake requests.** The single classification described above applies to FRAMELESS. In PUBLIC, the app waits for the provider's own delegation.
 - **Greeting.** The instruction to greet is part of the call's startup input, if it fits whole. In FRAMELESS the app also sends the ready sentence once, when the audio is ready and nobody has spoken.
