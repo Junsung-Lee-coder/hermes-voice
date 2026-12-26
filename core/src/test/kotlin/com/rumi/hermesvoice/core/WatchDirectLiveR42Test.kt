@@ -12,6 +12,11 @@ import org.junit.Test
 /** R42 (branch B): the Watch hands on exactly the provider event types the Phone's real parsers act on, and the Phone accepts only an SDP
  *  offer for the session request. Pure JVM over the shared parsers; says nothing about a device network. */
 class WatchDirectLiveR42Test {
+    @Test fun stockFramelessCallReachesThePhoneThroughTheOptedInWatchRelay() {
+        val relay = WatchDirectLive.EventRelay(0, normalizeTranscripts = true, framelessTurns = true, framelessControl = true)
+        StockFramelessFrames.checkCall { relay.forwardAll(it, 13_000).single() }
+    }
+
     private fun consumed(raw: String) = LiveDialogue("call", "scope", "wake words").receive(raw) != null || LiveWire.appended(raw) != null
     /** One valid event per type the Phone acts on. */
     private val samples = mapOf(

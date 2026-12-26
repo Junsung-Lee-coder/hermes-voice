@@ -300,6 +300,7 @@ class PhoneLiveWatchControl(private val app: PhoneApp) {
         val owns=ownerCall==app.live.callIdentity()
         // "listening": the Phone-confirmed moment Watch speech can reach the provider (an older Watch ignores the field).
         send(node,envelope(id,probe).put("active",s.active&&owns).put("muted",s.muted).put("end_reason",s.endReason).put("owes",app.live.owesTo(VoiceOrigin.WATCH,node)).put("listening",owns&&s.listening)
+            .apply { if (owns && s.active) s.billingNotice?.let { put("billing_notice", it) } }
             .put("status",if(!s.active||owns)(s.status+if(s.inputNotice.isNotBlank())" · "+s.inputNotice else "").take(300) else "Previous Watch-controlled Live ended"))
     }
     private fun send(node:String,json:JSONObject) {

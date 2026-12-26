@@ -35,7 +35,8 @@ import org.json.JSONObject
 import java.util.UUID
 
 /** [listening]: the Phone confirmed this Watch call's speech can reach the provider now (started, verified input, not muted). */
-data class WatchLiveState(val active:Boolean=false,val muted:Boolean=false,val status:String="Watch Live",val pending:Boolean=false,val listenOnly:Boolean=false,val inputActive:Boolean=false,val listening:Boolean=false,val focusPaused:Boolean=false)
+data class WatchLiveState(val active:Boolean=false,val muted:Boolean=false,val status:String="Watch Live",val pending:Boolean=false,val listenOnly:Boolean=false,val inputActive:Boolean=false,val listening:Boolean=false,val focusPaused:Boolean=false,
+                          val billingNotice: String? = null)
 
 /** Watch owns its real audio peripherals; Phone owns authentication, the session request, settings and Hermes work. Provider media/network is
  *  the Phone's paired relay, except where the Phone's open chose this Watch's own direct peer for ordinary Watch audio (B). */
@@ -343,7 +344,9 @@ class WatchLiveVoiceRuntime(private val app:WatchApp,private val phone:suspend()
         }
         // B: a Mute takes effect on the Watch's own capture when the Phone's state says so, not behind any queued provider commands.
         if(direct&&muted!=phoneMuted){phoneMuted=muted;media?.mute(muted)}
-        mutable.value=mutable.value.copy(active=active&&mediaId!=null,muted=muted,status=if(focusPaused)"Watch Live audio temporarily interrupted" else j.optString("status").take(300),pending=active&&awaitingMedia,listening=!focusPaused&&active&&mediaId!=null&&j.opt("listening")==true)
+        val billing = (j.opt("billing_notice") as? String)?.takeIf { active && mediaId != null && it.isNotBlank() }
+        mutable.value=mutable.value.copy(active=active&&mediaId!=null,muted=muted,billingNotice=billing?.take(300),
+            status=if(focusPaused)"Watch Live audio temporarily interrupted" else j.optString("status").take(300),pending=active&&awaitingMedia,listening=!focusPaused&&active&&mediaId!=null&&j.opt("listening")==true)
     }
     private fun onMedia(source:String,p:WatchLiveWire.Packet){
         if(source!=node || p.id!=id || !authorized || !app.settings.value.watchLiveEnabled){
@@ -718,7 +721,7 @@ class WatchLiveVoiceRuntime(private val app:WatchApp,private val phone:suspend()
             unsentClaim?.let{app.sendWakeClaim(com.rumi.hermesvoice.core.wake.WakeClaimMessage(com.rumi.hermesvoice.core.wake.WakeClaimMessage.Op.RELEASE,it))}
             settleWakeCapture()
         }
-        if(publish)mutable.value=mutable.value.copy(active=false,inputActive=false,pending=false,listening=false,listenOnly=false,focusPaused=false)
+        if(publish)mutable.value=mutable.value.copy(active=false,inputActive=false,pending=false,listening=false,listenOnly=false,focusPaused=false,billingNotice=null)
     }
     fun settingsChanged(){
         if(!app.settings.value.watchLiveEnabled){if(id!=null)end(liveOff=true)}

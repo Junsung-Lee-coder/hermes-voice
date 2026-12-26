@@ -113,7 +113,8 @@ class LiveDialogue(private val callId: String, private val scope: String, privat
     }
     private val seen = HashSet<String>()
     /** A notice with no transcript since the last handed work yet: kept, as it may precede complete transcription. */
-    private var waiting: Pair<String, Long>? = null
+    private data class WaitingNotice(val id: String, val offset: Long?)
+    private var waiting: WaitingNotice? = null
     /** Every notice's place on the timeline. */
     private val noticeOffsets = ArrayList<Long>()
     /** The pending notice has had its answer through [answered]. */
@@ -185,11 +186,8 @@ class LiveDialogue(private val callId: String, private val scope: String, privat
                 val id = delegation.optString("id").takeIf { it.isNotBlank() && it.length <= 200 } ?: return null
                 if ((dialect == LiveDialect.FRAMELESS && LiveWakeSeed.owns(id)) || id in seen || seen.size >= 128) return null
                 seen += id
-                // A later delegation supersedes a request the app could not bind yet (a clarification turn); a confirmed one is never replayed.
                 val offset = (j.opt("offset_ms") as? Number)?.toLong() ?: return null
-                noticeOffsets += offset
-                waiting?.let { replaced += it.first; waiting = null }
-                notice(id, offset) ?: run { waiting = id to offset; null }
+                bindOrWait(id, offset)
             }
             else -> null // append ACKs never imply read, heard, played or work success.
         }
@@ -200,20 +198,27 @@ class LiveDialogue(private val callId: String, private val scope: String, privat
         if (item.opt("type") != "delegation" || item.opt("target") != "client") return null
         val id = (item.opt("id") as? String)?.takeIf { it.isNotBlank() && it.length <= 200 } ?: return null
         if (LiveWakeSeed.owns(id) || id in seen || seen.size >= 128) return null
-        val content = item.optJSONArray("content") ?: return null
+        val content = item.optJSONArray("content") ?: JSONArray()
         val parts = (0 until content.length()).mapNotNull { index ->
             content.optJSONObject(index)?.takeIf { it.opt("type") == "input_text" }?.opt("text") as? String
         }
         val raw = parts.joinToString(" ")
         if (raw.length > MAX_ROUTING_CHARS || !Charsets.UTF_8.newEncoder().canEncode(raw)) return null
-        val text = TextSanitizer.clean(raw).takeIf { it.isNotBlank() } ?: return null
+        val text = TextSanitizer.clean(raw).takeIf { it.isNotBlank() }
         seen += id
-        if (repeatsWake(text)) return null
-        // Anchor to the captions already received; the frameless notice has no timeline offset.
-        val offset = segments.maxOfOrNull { it.end } ?: 0L
-        waiting?.let { replaced += it.first; waiting = null }
-        noticeOffsets += offset
-        return notice(id, offset, exit = true, requestText = text)
+        if (text != null && repeatsWake(text)) return null
+        return bindOrWait(id, offset = null, requestText = text)
+    }
+
+    // FRAMELESS has no fixed offset. If the notice beats its words, include the caption that releases it.
+    private fun captionEnd() = segments.maxOfOrNull { it.end } ?: 0L
+
+    private fun bindOrWait(id: String, offset: Long?, requestText: String? = null): LiveEvent.Confirmation? {
+        waiting?.let { replaced += it.id }
+        val through = offset ?: captionEnd()
+        noticeOffsets += through
+        return notice(id, through, exit = requestText != null, requestText = requestText)
+            ?: run { waiting = WaitingNotice(id, offset); null }
     }
 
     private fun receiveTranscript(caption: LiveTranscriptNormalizer.Fragment, type: String): LiveEvent.Transcript {
@@ -270,14 +275,15 @@ class LiveDialogue(private val callId: String, private val scope: String, privat
     @Synchronized fun releaseWaiting(): LiveEvent.Confirmation? {
         val (id, offset) = waiting ?: return null
         if (closed) return null
+        if (offset == null) return notice(id, captionEnd())
         return notice(id, offset) ?: if (segments.any { it.input && it.end > offset }) notice(id, offset, exit = true) else null
     }
     /** The notice still kept for its transcript. */
-    @Synchronized fun waitingNotice(): String? = waiting?.first?.takeUnless { closed }
+    @Synchronized fun waitingNotice(): String? = waiting?.id?.takeUnless { closed }
     /** Ends a kept notice's wait, once. This says nothing about the words: if none are eligible, the caller asks. */
     @Synchronized fun closeWaiting(): LiveEvent.Confirmation? {
         val (id, offset) = waiting ?: return null
-        return if (closed) null else notice(id, offset, exit = true)
+        return if (closed) null else notice(id, offset ?: captionEnd(), exit = true)
     }
     @Synchronized fun takeReplaced(): List<String> = replaced.toList().also { replaced.clear() }
     /** The call so far for the routing agent: each speaker's fragments joined as the provider gave them, newest kept within [MAX_ROUTING_CHARS]. Null when this is not the pending notice. */
@@ -409,9 +415,12 @@ class LiveDialogue(private val callId: String, private val scope: String, privat
 enum class LiveDialect { PUBLIC, FRAMELESS }
 
 object LiveWire {
-    fun dialect(response: JSONObject): LiveDialect =
-        if (response.has("auth_fallback") || response.optJSONObject("session")?.has("model") == true)
-            LiveDialect.PUBLIC else LiveDialect.FRAMELESS
+    fun dialect(response: JSONObject): LiveDialect = when (response.opt("protocol")) {
+        "frameless_bidi" -> LiveDialect.FRAMELESS
+        is String -> LiveDialect.PUBLIC
+        else -> if (response.has("auth_fallback") || response.optJSONObject("session")?.has("model") == true ||
+            (response.opt("release_id") as? String)?.isNotBlank() == true) LiveDialect.PUBLIC else LiveDialect.FRAMELESS
+    }
 
     fun indicatesFrameless(error: JSONObject?): Boolean =
         error != null && error.opt("param") == "type" &&

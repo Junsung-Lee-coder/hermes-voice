@@ -14,6 +14,8 @@ import com.google.android.gms.wearable.*
 import com.rumi.hermesvoice.core.diag.DiagCode
 import com.rumi.hermesvoice.core.live.WatchDirectLive
 import com.rumi.hermesvoice.core.live.LiveDialogue
+import com.rumi.hermesvoice.core.live.LiveDialect
+import com.rumi.hermesvoice.core.live.LiveEvent
 import com.rumi.hermesvoice.core.live.LiveWire
 import com.rumi.hermesvoice.core.live.WatchLiveWire
 import com.rumi.hermesvoice.core.settings.WatchSettings
@@ -159,6 +161,7 @@ class WatchDirectNetworkR42RoboTest {
     private fun openDirect(muted: Boolean = false, framelessControl: Boolean = false) {
         val options = JSONObject().put("direct", true).put("muted", muted).put("private", false)
         if (framelessControl) options.put(WatchDirectLive.FRAMELESS_CONTROL, true)
+            .put(WatchDirectLive.NORMALIZED_TRANSCRIPTS, true).put(WatchDirectLive.FRAMELESS_TURNS, true)
         phone("open", options.toString())
     }
     /** Talk, the Phone's direct open, and the Watch's own offer handed to the Phone. */
@@ -244,6 +247,43 @@ class WatchDirectNetworkR42RoboTest {
         provider(peer, error)
         assertTrue(await { ops("event").size > before })
         assertEquals(listOf(error), ops("event").drop(before).map { it.body })
+    }
+
+    @Test fun directPeerHandsCaptionsAndAnEmptyDelegationToPhoneAndMutesLocally() {
+        val peer = connected(framelessControl = true)
+        val before = ops("event").size
+        provider(peer, """{"end_ms":7600,"item":{"id":"item_EuYMr8GWQgqtYRXq1EvEK","text":" Hey","type":"input_transcript"},"start_ms":7400,"type":"input_transcript.added"}""")
+        provider(peer, framelessEvents.first())
+        assertTrue(await { ops("event").size >= before + 2 })
+        val dialogue = LiveDialogue("call", "scope").apply { dialect = LiveDialect.FRAMELESS }
+        val events = ops("event").drop(before).map { dialogue.receive(it.body) }
+        assertFalse((events.first() as LiveEvent.Transcript).displayOnly)
+        val request = (events.last() as LiveEvent.Confirmation).request
+        assertEquals("Hey", dialogue.selectedTurn(request.delegationId, emptyList())?.text)
+        phone("mute", "true")
+        phone("mute", "false")
+        val reply = LiveWire.append("commentary", request.delegationId, "Hello", dialogue.dialect).single()
+        phone("send", reply)
+        assertTrue(await { peer.toProvider.contains(reply) })
+        assertEquals(listOf(reply), peer.toProvider)
+        assertEquals("d", JSONObject(reply).getString("delegation_item_id"))
+    }
+
+    @Test fun billingNoticeBelongsOnlyToTheCurrentWatchMedia() {
+        val peer = connected()
+        val notice = "ChatGPT subscription voice unavailable. This call uses Nous credits (billed)."
+        fun status(seq: Long, owner: String) = live.onStatus("phone", JSONObject().put("v", 1).put("id", id)
+            .put("epoch", epoch).put("seq", seq).put("media", owner).put("active", true).put("muted", false)
+            .put("watch_audio", true).put("phone_audio", false).put("status", "Live")
+            .put("billing_notice", notice).toString().toByteArray())
+        status(1, "other")
+        assertNull(live.state.value.billingNotice)
+        status(2, media)
+        assertEquals(notice, live.state.value.billingNotice)
+        assertTrue(live.state.value.active)
+        assertTrue(peer.toProvider.isEmpty())
+        live.end()
+        assertNull(live.state.value.billingNotice)
     }
 
     @Test fun W01_anOrdinaryWatchCallRunsItsOwnPeerOverTheBluetoothDefaultNetworkAndHandsOnlyTheOfferToThePhone(){

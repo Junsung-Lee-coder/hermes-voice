@@ -11,6 +11,7 @@ import com.rumi.hermesvoice.core.live.LiveDialect
 import com.rumi.hermesvoice.core.live.WatchDirectLive
 import com.rumi.hermesvoice.core.live.WatchLiveWire
 import com.rumi.hermesvoice.core.net.HermesDashboardClient
+import com.rumi.hermesvoice.core.net.LiveAuthFallback
 import com.rumi.hermesvoice.phone.PhoneApp
 import com.rumi.hermesvoice.phone.SessionReplyInput
 import com.google.android.gms.tasks.Task
@@ -121,6 +122,8 @@ internal class WatchDirectLiveTransport(
     private companion object { const val PROVIDER_SLOTS=96 }
     @Volatile override var dialect = LiveDialect.PUBLIC
         private set
+    @Volatile override var authFallback: LiveAuthFallback? = null
+        private set
 
     override suspend fun connect(history: JSONArray, event: (String) -> Unit) = connect(history, null, event)
     override suspend fun connect(history: JSONArray, startupContext: LiveStartupContext?, event: (String) -> Unit) =
@@ -193,6 +196,7 @@ internal class WatchDirectLiveTransport(
                         val answer=dashboard.createLiveSession(p.body, history, startupCurrent = ::current,
                             phoneOrigin = false, startupContext = context) // ONCE with the Watch's own offer; never retried after uncertainty.
                         dialect = answer.dialect
+                        authFallback = answer.authFallback
                         trace.stage=DiagStage.LIVE_ANSWER
                         if(!current())return@launch
                         setupProgress=SetupProgress.ANSWER_ENQUEUE

@@ -29,6 +29,7 @@ import com.rumi.hermesvoice.core.diag.DiagTrace
 import com.rumi.hermesvoice.core.live.*
 import com.rumi.hermesvoice.core.net.HistoryMessage
 import com.rumi.hermesvoice.core.net.HistoryPage
+import com.rumi.hermesvoice.core.net.LiveAuthFallback
 import com.rumi.hermesvoice.core.HermesAuthRequiredException
 import com.rumi.hermesvoice.core.HermesHttpException
 import com.rumi.hermesvoice.core.sessions.AppConversation
@@ -72,6 +73,19 @@ internal fun setupFailureText(stage: DiagStage, failure: DiagClassified): String
         (if (stage == DiagStage.LIVE_SESSION) failure.status?.let { " (HTTP $it)" }.orEmpty() else "") +
         "; nothing is retried automatically"
 
+private fun LiveAuthFallback.billingNotice(): String {
+    val reason = when {
+        fromApiKey && quota -> "OpenAI API quota used up."
+        fromApiKey -> "OpenAI API key unavailable for voice."
+        quota -> "ChatGPT subscription voice allowance used up."
+        else -> "ChatGPT subscription voice unavailable."
+    }
+    return when (to) {
+        LiveAuthFallback.Destination.API_KEY -> "$reason This call uses the OpenAI API key (billed)."
+        LiveAuthFallback.Destination.NOUS -> "$reason This call uses Nous credits (billed)."
+    }
+}
+
 /** See LiveBound for n/ms. A forwarded Watch refusal retains its own typed step, independent of its display text. */
 internal fun PhoneApp.liveSetupFailed(origin: VoiceOrigin, stage: DiagStage, error: Throwable?, untyped: Boolean = false,
     n: Int? = null, ms: Long? = null, bound: LiveBound = LiveBound.NONE, watch: WatchLiveWire.Refusal? = null): DiagClassified {
@@ -114,6 +128,7 @@ data class PhoneLiveState(
     /** This call only plays: it owns no microphone and sends no capture. Set for an automatic late-reply playback without the user's opt-in or current microphone admission. */
     val listenOnly: Boolean = false,
     val chatCaptions: LiveChatCaptions? = null,
+    val billingNotice: String? = null,
 ) {
     /** Genuinely listening: started, with verified capture that is not muted. Before this, speech cannot reach the provider. */
     val listening: Boolean get() = active && started && inputActive && !muted
@@ -1632,7 +1647,9 @@ class PhoneLiveVoiceController(private val app: PhoneApp) {
                 if (attribution != null && attribution.phase == DiagStage.LIVE_ROUTE) attribution.phase = DiagStage.LIVE_START
                 transport?.output(true)
                 val first = !mutable.value.started
-                mutable.update { it.copy(started = true, status = if (it.catalogueUnavailable) CATALOGUE_UNAVAILABLE else it.inputNotice.ifBlank { if (listenOnly) LISTEN_ONLY_STATUS else if (origin == VoiceOrigin.WATCH) { if(transport is WatchDirectLiveTransport) "Watch microphone/speaker · Watch network (direct)" else if(app.headset.output()!=null) "Watch microphone · Phone private Live output" else "Watch microphone/speaker · Phone network relay" } else if (it.inputActive) "Live · listening and speaking" else "Live connected · waiting for native microphone" }) }
+                mutable.update { it.copy(started = true,
+                    billingNotice = if (first) transport?.authFallback?.billingNotice() else it.billingNotice,
+                    status = if (it.catalogueUnavailable) CATALOGUE_UNAVAILABLE else it.inputNotice.ifBlank { if (listenOnly) LISTEN_ONLY_STATUS else if (origin == VoiceOrigin.WATCH) { if(transport is WatchDirectLiveTransport) "Watch microphone/speaker · Watch network (direct)" else if(app.headset.output()!=null) "Watch microphone · Phone private Live output" else "Watch microphone/speaker · Phone network relay" } else if (it.inputActive) "Live · listening and speaking" else "Live connected · waiting for native microphone" }) }
                 if (first) {
                     observation?.event("live_started")
                     app.diagnostics.log.record(DiagCode.LIVE_STARTED, diagOrigin(), stage = DiagStage.LIVE_START, ms = monotonicMs() - talkAtMs)

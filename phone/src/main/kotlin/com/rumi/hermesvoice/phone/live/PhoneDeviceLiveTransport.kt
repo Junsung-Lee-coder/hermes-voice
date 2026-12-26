@@ -59,6 +59,7 @@ internal class PhoneDeviceLiveTransport(private val app:PhoneApp,private val das
         if(!player.write(frame)&&!interrupted&&callFocus?.paused()!=true)lose()
     }
     override val dialect get() = native?.dialect ?: com.rumi.hermesvoice.core.live.LiveDialect.PUBLIC
+    override val authFallback get() = native?.authFallback
 
     override suspend fun connect(history: JSONArray, event: (String) -> Unit) = connect(history, null, event)
 

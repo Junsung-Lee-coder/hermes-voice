@@ -7,6 +7,7 @@ import com.rumi.hermesvoice.core.SpokenAudio
 import com.rumi.hermesvoice.core.auth.HermesBearerSession
 import com.rumi.hermesvoice.core.auth.HermesDashboardEndpoint
 import com.rumi.hermesvoice.core.auth.HermesTokenStore
+import com.rumi.hermesvoice.core.live.LiveDialect
 import com.rumi.hermesvoice.core.live.LiveProfileSelection
 import com.rumi.hermesvoice.core.live.LiveReplayOverlap
 import com.rumi.hermesvoice.core.live.LivePriorVoice
@@ -14,6 +15,7 @@ import com.rumi.hermesvoice.core.live.LiveStartupBudget
 import com.rumi.hermesvoice.core.live.LiveStartupContext
 import com.rumi.hermesvoice.core.live.LiveTextMessage
 import com.rumi.hermesvoice.core.live.LiveStartupProfile
+import com.rumi.hermesvoice.core.live.LiveWire
 import com.rumi.hermesvoice.core.live.StartupContextReason
 import com.rumi.hermesvoice.core.sessions.HermesSessionsApi
 import java.io.File
@@ -228,8 +230,25 @@ data class HistoryPage(val sessionId: String, val messages: List<HistoryMessage>
     }
 }
 
-data class LiveSessionAnswer(val id: String, val sdp: String,
-                             val dialect: com.rumi.hermesvoice.core.live.LiveDialect)
+/** Only the facts needed for the billing notice. Hermes reports the last move, which can also be API key to Nous. */
+data class LiveAuthFallback(val to: Destination, val quota: Boolean, val fromApiKey: Boolean = false) {
+    enum class Destination { API_KEY, NOUS }
+
+    companion object {
+        internal fun parse(value: JSONObject?): LiveAuthFallback? {
+            if (value == null) return null
+            val to = when (value.opt("to")) {
+                "api_key" -> Destination.API_KEY
+                "nous" -> Destination.NOUS
+                else -> return null
+            }
+            return LiveAuthFallback(to, value.opt("reason") == "quota", value.opt("from") == "api_key")
+        }
+    }
+}
+
+data class LiveSessionAnswer(val id: String, val sdp: String, val dialect: LiveDialect,
+                             val authFallback: LiveAuthFallback? = null)
 
 data class LivePostHistoryCounts(
     val developer: Int, val user: Int, val assistant: Int, val adjacentDuplicates: Int,
@@ -875,7 +894,8 @@ class HermesDashboardClient(
         val answer = transport?.optString("sdp").orEmpty()
         if (!json.optBoolean("ok") || id.isBlank() || transport?.optString("type") != "webrtc" || answer.isBlank())
             throw HermesProtocolException("Live session response is incomplete; no automatic reconnect")
-        return LiveSessionAnswer(id, answer, com.rumi.hermesvoice.core.live.LiveWire.dialect(json)) // SDP bytes, including final CRLF, are not trimmed.
+        // Preserve the SDP bytes, including the final CRLF.
+        return LiveSessionAnswer(id, answer, LiveWire.dialect(json), LiveAuthFallback.parse(json.optJSONObject("auth_fallback")))
     }
 
     private fun oneShotLiveRequest(target: HttpUrl, body: JSONObject, token: String): Request {
@@ -1409,6 +1429,9 @@ class HermesDashboardClient(
     private fun failure(url: HttpUrl, response: Response, read: Boolean = false, bounded: Boolean = false): HermesHttpException {
         val path = url.encodedPath
         val retryAfter = retryAfterMillis(response)
+        // A refused Live session can include the vendor's raw explanation.
+        if (path.endsWith("/api/audio/voice-live/session"))
+            return HermesHttpException(response.code, "$path failed (${response.code})", retryAfterMs = retryAfter)
         val detail = runCatching {
             JSONObject(if (bounded) response.peekBody(ERROR_BODY_BYTES).string() else response.body?.string().orEmpty()).optString("detail")
         }.getOrNull()

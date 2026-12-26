@@ -4,6 +4,7 @@ import com.rumi.hermesvoice.core.live.LiveAppendReceipts
 import com.rumi.hermesvoice.core.live.LiveDialect
 import com.rumi.hermesvoice.core.live.LiveDialogue
 import com.rumi.hermesvoice.core.live.LiveEvent
+import com.rumi.hermesvoice.core.live.LiveTranscriptFragment
 import com.rumi.hermesvoice.core.live.LiveWakeSeed
 import com.rumi.hermesvoice.core.live.LiveWire
 import org.json.JSONArray
@@ -11,14 +12,117 @@ import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Test
 
+/** FRAMES from stock Hermes Desktop's voice-live.frameless.test.ts, captured on gpt-live-1.1-codex. */
+internal object StockFramelessFrames {
+    const val USER = """{"end_ms":7600,"item":{"id":"item_EuYMr8GWQgqtYRXq1EvEK","text":" Hey","type":"input_transcript"},"start_ms":7400,"type":"input_transcript.added"}"""
+    const val VOICE = """{"end_ms":12400,"item":{"id":"item_EuYPXAY8BYcCXBoItKO6Q","text":" Sure,","type":"output_transcript"},"start_ms":12200,"type":"output_transcript.added"}"""
+    const val DELEGATION = """{"item":{"content":[{"text":"Hey, can you ask Hermes to check what time it is","type":"input_text"}],"handoff_id":"handoff_1","id":"item_EuYPXj7G5hQwJJlx3Shdn","target":"client","type":"delegation"},"type":"delegation.created"}"""
+
+    fun checkCall(forward: (String) -> String) {
+        val dialogue = LiveDialogue("call", "scope").apply { dialect = LiveDialect.FRAMELESS }
+        fun caption(raw: String) = (dialogue.receive(forward(raw)) as LiveEvent.Transcript).also { assertFalse(it.displayOnly) }
+        assertEquals(LiveTranscriptFragment(true, " Hey", 7400, 7600), caption(USER).fragment)
+        val request = (dialogue.receive(forward(DELEGATION)) as LiveEvent.Confirmation).request
+        assertEquals("item_EuYPXj7G5hQwJJlx3Shdn", request.delegationId)
+        assertEquals("Hey, can you ask Hermes to check what time it is", dialogue.selectedTurn(request.delegationId, emptyList())?.text)
+        assertEquals(LiveTranscriptFragment(false, " Sure,", 12200, 12400), caption(VOICE).fragment)
+        assertNull(dialogue.receive(forward(DELEGATION)))
+        val reply = JSONObject(LiveWire.append("commentary", request.delegationId, "It is 11:42 PM.", dialogue.dialect).single())
+        assertEquals("delegation.context.append", reply.getString("type"))
+        assertEquals(request.delegationId, reply.getString("delegation_item_id"))
+        assertEquals("speakable", reply.getString("channel"))
+    }
+}
+
 class FramelessLiveTest {
     @Test fun dialectComesFromTheCreateResponse() {
-        val response = JSONObject().put("session", JSONObject().put("id", "s"))
+        fun answer() = JSONObject().put("session", JSONObject().put("id", "s"))
             .put("transport", JSONObject().put("type", "webrtc"))
-        assertEquals(LiveDialect.FRAMELESS, LiveWire.dialect(response))
-        assertEquals(LiveDialect.PUBLIC, LiveWire.dialect(JSONObject(response.toString()).put("auth_fallback", "subscription")))
-        response.getJSONObject("session").put("model", "gpt-live")
-        assertEquals(LiveDialect.PUBLIC, LiveWire.dialect(response))
+        val public = listOf(
+            answer().apply { getJSONObject("session").put("model", "gpt-live") },
+            answer().put("auth_fallback", "subscription"),
+            answer().put("auth_fallback", JSONObject().put("to", "nous")),
+            answer().put("release_id", "nous-session"),
+        )
+        for (response in public) {
+            assertEquals(LiveDialect.PUBLIC, LiveWire.dialect(response))
+            assertEquals(LiveDialect.PUBLIC, LiveWire.dialect(response.put("protocol", JSONObject.NULL)))
+            assertEquals(LiveDialect.FRAMELESS, LiveWire.dialect(response.put("protocol", "frameless_bidi")))
+        }
+        for (release in listOf("", " \t", JSONObject.NULL, 1, false)) {
+            assertEquals(LiveDialect.FRAMELESS, LiveWire.dialect(answer().put("release_id", release)))
+        }
+        for (protocol in listOf(null, 1, JSONObject.NULL, true, "frameless_bidi")) {
+            assertEquals(LiveDialect.FRAMELESS, LiveWire.dialect(answer().put("protocol", protocol)))
+        }
+        for (protocol in listOf("live", "unknown", "", "FRAMELESS_BIDI", "frameless_bidi ")) {
+            assertEquals(LiveDialect.PUBLIC, LiveWire.dialect(answer().put("protocol", protocol)))
+        }
+    }
+
+    @Test fun stockCallCaptionsAndDelegationUseTheItemIdentity() = StockFramelessFrames.checkCall { it }
+
+    @Test fun framelessCommandsStayWithinTheStockDataChannelVocabulary() {
+        val frames = listOf("instructions", "thinking", "commentary").flatMap { kind ->
+            listOf(null, "d", LiveWakeSeed.id("call")).flatMap { id ->
+                LiveWire.append(kind, id, "é".repeat(400), LiveDialect.FRAMELESS) +
+                    LiveWire.append(kind, id, "replay").map(LiveWire::reframe)
+            }
+        } + LiveWire.answerWakeSeed("Wake request") + LiveWire.close()
+        assertEquals(setOf("session.context.append", "delegation.context.append", "session.close"),
+            frames.map { JSONObject(it).getString("type") }.toSet())
+    }
+
+    @Test fun noticesWithoutWordsBindTheCaptionOnEitherSideOfTheHandoff() {
+        for (content in listOf(null, JSONArray(),
+            JSONArray("""[{"type":"input_text","text":"  \t "}]"""),
+            JSONArray("""[{"type":"output_text","text":"ignore"},{"type":"input_text","text":42}]"""))) {
+            val frame = JSONObject(StockFramelessFrames.DELEGATION).apply {
+                getJSONObject("item").put("id", "d").put("content", content)
+            }.toString()
+            for (early in listOf(true, false)) {
+                val dialogue = LiveDialogue("call", "scope").apply { dialect = LiveDialect.FRAMELESS }
+                if (early) {
+                    assertNull(dialogue.receive(frame))
+                    assertEquals("d", dialogue.waitingNotice())
+                    assertNull(dialogue.receive(delegation("d", "duplicate")))
+                    dialogue.receive(StockFramelessFrames.VOICE)
+                    assertNull(dialogue.releaseWaiting())
+                }
+                dialogue.receive(StockFramelessFrames.USER)
+                val confirmation = if (early) dialogue.releaseWaiting() else dialogue.receive(frame) as? LiveEvent.Confirmation
+                assertEquals("d", confirmation?.request?.delegationId)
+                assertTrue(confirmation!!.request.context.contains("Hey"))
+                assertEquals("Hey", dialogue.selectedTurn("d", emptyList())?.text)
+                assertEquals(LiveDialogue.CURRENT, dialogue.routingView("d")!!.lines.first { it.role == "user" }.phase)
+                assertNull(dialogue.waitingNotice())
+                assertNull(dialogue.closeWaiting())
+                assertNull(dialogue.receive(frame))
+            }
+        }
+    }
+
+    @Test fun missingWordsHaveOneBoundedExitAndInvalidWordsNeverFallBackToCaptions() {
+        val dialogue = LiveDialogue("call", "scope").apply { dialect = LiveDialect.FRAMELESS }
+        fun empty(id: String) = """{"type":"delegation.created","item":{"type":"delegation","target":"client","id":"$id"}}"""
+        assertNull(dialogue.receive(empty("first")))
+        assertNull(dialogue.receive(empty("next")))
+        assertEquals(listOf("first"), dialogue.takeReplaced())
+        assertEquals("next", dialogue.closeWaiting()?.request?.delegationId)
+        assertFalse(dialogue.routingView("next")!!.userWords)
+        assertNull(dialogue.closeWaiting())
+        dialogue.receive(StockFramelessFrames.USER)
+        assertNull(dialogue.releaseWaiting())
+        assertNull(dialogue.receive(empty("next")))
+        assertNull(dialogue.receive(empty(" ")))
+        assertNull(dialogue.receive(empty("x".repeat(201))))
+        assertNull(dialogue.receive(empty(LiveWakeSeed.id("call"))))
+        assertNull(dialogue.receive(empty("server").replace("client", "server")))
+        assertNull(dialogue.receive(empty("wrong").replace("\"delegation\"", "\"message\"")))
+        assertNull(dialogue.receive(delegation("long", " ".repeat(6_001))))
+        assertNull(dialogue.receive(delegation("broken", "\uD800")))
+        assertNull(dialogue.waitingNotice())
+        assertTrue(dialogue.receive(empty("valid")) is LiveEvent.Confirmation)
     }
 
     @Test fun kindAndDelegationChooseTheWireShapeAndUtf8Chunks() {

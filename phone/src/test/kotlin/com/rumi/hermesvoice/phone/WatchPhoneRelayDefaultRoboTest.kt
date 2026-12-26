@@ -42,6 +42,8 @@ class WatchPhoneRelayDefaultRoboTest:PhoneRoboBase(){
     private var peerObserver:PeerConnection.Observer?=null
     private var offer:WatchLiveWire.Packet?=null
     private var seq=0L
+    @Volatile private var fallback: JSONObject? = null
+    private val providerFrames = ConcurrentLinkedQueue<JSONObject>()
     @Before fun setup(){
         baseSetUp();shadowOf(app).denyPermissions(Manifest.permission.RECORD_AUDIO)
         app.settings.saveWatchSettings(WatchSettings(phoneLiveEnabled=false,watchLiveEnabled=true))
@@ -85,13 +87,25 @@ class WatchPhoneRelayDefaultRoboTest:PhoneRoboBase(){
         every{peer.localDescription}returns SessionDescription(SessionDescription.Type.OFFER,"v=0\r\nPHONE-OWNED\r\n")
         every{peer.setRemoteDescription(any(),any())}answers{firstArg<SdpObserver>().onSetSuccess();event("session.started")}
         val data=mockk<DataChannel>(relaxed=true);every{peer.createDataChannel(any(),any())}returns data
-        every{data.registerObserver(any())}answers{eventObserver=firstArg()};every{data.state()}returns DataChannel.State.OPEN;every{data.bufferedAmount()}returns 0;every{data.send(any())}returns true
+        every{data.registerObserver(any())}answers{eventObserver=firstArg()};every{data.state()}returns DataChannel.State.OPEN;every{data.bufferedAmount()}returns 0
+        every { data.send(any()) } answers {
+            val buffer = firstArg<DataChannel.Buffer>().data.duplicate()
+            val bytes = ByteArray(buffer.remaining())
+            buffer.get(bytes)
+            providerFrames += JSONObject(bytes.toString(Charsets.UTF_8))
+            true
+        }
         val track=mockk<org.webrtc.AudioTrack>(relaxed=true);every{track.addSink(any())}answers{remoteSink=firstArg()}
         val receiver=mockk<RtpReceiver>();every{receiver.track()}returns track
         every{peer.setRemoteDescription(any(),any())}answers{firstArg<SdpObserver>().onSetSuccess();peerObserver!!.onAddTrack(receiver,emptyArray());event("session.started")}
         val original=fake.server.dispatcher
         fake.server.dispatcher=object:okhttp3.mockwebserver.Dispatcher(){override fun dispatch(r:okhttp3.mockwebserver.RecordedRequest):okhttp3.mockwebserver.MockResponse {
-            if(r.path=="/api/audio/voice-live/session")return okhttp3.mockwebserver.MockResponse().setHeader("Content-Type","application/json").setBody("{\"ok\":true,\"session\":{\"id\":\"fixture\"},\"transport\":{\"type\":\"webrtc\",\"sdp\":\"v=0\\r\\nfixture\\r\\n\"}}")
+            if(r.path=="/api/audio/voice-live/session") {
+                val answer = JSONObject().put("ok", true).put("session", JSONObject().put("id", "fixture"))
+                    .put("transport", JSONObject().put("type", "webrtc").put("sdp", "v=0\r\nfixture\r\n"))
+                if (fallback == null) answer.put("protocol", "frameless_bidi") else answer.put("auth_fallback", fallback)
+                return okhttp3.mockwebserver.MockResponse().setHeader("Content-Type","application/json").setBody(answer.toString())
+            }
             return original.dispatch(r)
         }}
     }
@@ -109,6 +123,31 @@ class WatchPhoneRelayDefaultRoboTest:PhoneRoboBase(){
         every{c.path}returns "/hv/v3/live/audio/${p.id}/${p.media}/${p.epoch}/${stream?:JSONObject(p.body).optString("stream","missing")}";return c
     }
     private fun frame(direction:Int,sequence:Long,bytes:ByteArray)=DataOutputStream(watch).apply{writeInt(0x48565233);writeInt(direction);writeLong(sequence);writeInt(if(direction==1)16000 else 48000);writeInt(1);writeInt(bytes.size);write(bytes);flush()}
+    @Test fun relayUsesFramelessCommandsAndKeepsMuteOffTheProviderChannel() {
+        start()
+        assertTrue(await { factories.get() == 1 })
+        incoming("connected")
+        assertTrue(await { app.live.state.value.ready && providerFrames.isNotEmpty() })
+        app.live.setMuted(true)
+        app.live.setMuted(false)
+        settle()
+        assertNull(app.live.state.value.billingNotice)
+        assertTrue(providerFrames.all { it.getString("type") == "session.context.append" })
+    }
+
+    @Test fun relayExposesThePhonePeersBillingNoticeAfterStart() {
+        fallback = JSONObject().put("reason", "refused").put("from", "subscription").put("to", "api_key")
+            .put("status", 403).put("detail", "private vendor reason")
+        start()
+        assertTrue(await { factories.get() == 1 })
+        incoming("connected")
+        assertTrue(await { app.live.state.value.ready })
+        assertEquals("ChatGPT subscription voice unavailable. This call uses the OpenAI API key (billed).",
+            app.live.state.value.billingNotice)
+        assertEquals(1, factories.get())
+        assertTrue(providerFrames.none { it.toString().contains("private vendor reason") })
+    }
+
     @Test fun phoneOffPermissionDeniedStillOwnsProviderWithoutOpeningPhoneMicAndRealWatchBytesReachNativeInput(){
         start();assertTrue("Watch relay must construct the PHONE provider peer, not forward Watch SDP",await{factories.get()==1})
         assertEquals(0,microphoneStarts);assertFalse(recordEnabled);assertTrue(outputMuted);assertFalse(app.phoneMic.occupied)

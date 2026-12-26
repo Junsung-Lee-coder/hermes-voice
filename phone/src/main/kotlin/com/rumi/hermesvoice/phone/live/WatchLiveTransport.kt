@@ -232,6 +232,7 @@ internal class WatchLiveTransport(
         fail("Watch control queue full",LiveFailureStage.WATCH_CONTROL_QUEUE);return false
     }
     override val dialect get() = provider?.dialect ?: com.rumi.hermesvoice.core.live.LiveDialect.PUBLIC
+    override val authFallback get() = provider?.authFallback
 
     override suspend fun connect(history: JSONArray, event: (String) -> Unit) = connect(history, null, event)
 

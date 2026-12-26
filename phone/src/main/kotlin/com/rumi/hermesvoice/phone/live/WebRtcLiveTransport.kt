@@ -11,6 +11,7 @@ import android.media.MediaRecorder
 import com.rumi.hermesvoice.core.diag.DiagStage
 import com.rumi.hermesvoice.core.diag.diagMark
 import com.rumi.hermesvoice.core.net.HermesDashboardClient
+import com.rumi.hermesvoice.core.net.LiveAuthFallback
 import kotlinx.coroutines.CompletableDeferred
 import com.rumi.hermesvoice.core.live.LiveStartupContext
 import org.json.JSONArray
@@ -24,6 +25,7 @@ enum class LiveSendResult { SENT, NOT_SENT, UNKNOWN }
 
 interface LiveTransport : AutoCloseable {
     val dialect: LiveDialect get() = LiveDialect.PUBLIC
+    val authFallback: LiveAuthFallback? get() = null
     suspend fun connect(history: JSONArray, event: (String) -> Unit)
     suspend fun connect(history: JSONArray, startupContext: LiveStartupContext?, event: (String) -> Unit) = connect(history, event)
     fun send(json: String): Boolean
@@ -62,6 +64,8 @@ class WebRtcLiveTransport(private val context: Context, private val dashboard: H
     private val devicePlayout: Boolean = true,
 ) : LiveTransport {
     @Volatile override var dialect = LiveDialect.PUBLIC
+        private set
+    @Volatile override var authFallback: LiveAuthFallback? = null
         private set
     private val closed = AtomicBoolean(false)
     private var factory: PeerConnectionFactory? = null
@@ -211,6 +215,7 @@ class WebRtcLiveTransport(private val context: Context, private val dashboard: H
         val answer = dashboard.createLiveSession(local, history, startupCurrent = startupCurrent,
             phoneOrigin = phoneOrigin, startupContext = startupContext) // ONCE; never retry creation after uncertainty.
         dialect = answer.dialect
+        authFallback = answer.authFallback
         diagMark(DiagStage.LIVE_ANSWER)
         check(!closed.get())
         setDescription(local = false, SessionDescription(SessionDescription.Type.ANSWER, answer.sdp))

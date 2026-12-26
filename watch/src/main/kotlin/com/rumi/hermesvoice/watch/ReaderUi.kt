@@ -612,21 +612,29 @@ private fun Modifier.clearOfRoundEdge(): Modifier {
 
 /**
  * The status line over the bottom of either screen, only while there is a status to show. A request that ended "not sent", "not delivered"
- * or "acceptance uncertain" is said to its last word (what to do next stands at the end); any other status keeps to two lines.
+ * or "acceptance uncertain" and a change in Live billing are shown in full. Routine status keeps to two lines.
  */
 @Composable
 fun TalkStatusLine(talk: WatchTalkState, wakeListening: Boolean, failure: String? = null, live: WatchLiveState? = null) {
     val legacy = talkHint(talk, wakeListening, failure)
     val liveLine = live?.takeIf { it.active || it.pending || it.status != "Watch Live" }?.status.orEmpty()
+    // Give the billing change room to be read, then restore the ordinary call status.
+    val billing = live?.billingNotice
+    var shown by remember(billing) { mutableStateOf(false) }
     val line = when {
         talk.phase == WatchPhase.RECORDING || failure != null || talk.notice.isNotBlank() -> legacy
+        billing != null && !shown && live?.focusPaused == false -> billing
         live?.active == true || live?.pending == true -> liveLine
         legacy.isNotBlank() -> legacy
         else -> liveLine
     }
     if (line.isEmpty()) return
     val recording = talk.phase == WatchPhase.RECORDING
-    val whole = !recording && WatchTalkState.isRetainedFailure(line)
+    if (line == billing) LaunchedEffect(billing) {
+        kotlinx.coroutines.delay(12_000)
+        shown = true
+    }
+    val whole = !recording && (line == billing || WatchTalkState.isRetainedFailure(line))
     Text(line,
         // Whole notices stand over the list, not only over its end: nothing shows through or under them.
         Modifier.background(if (whole) MaterialTheme.colors.background else Color(0xCC000000), RoundedCornerShape(8.dp))

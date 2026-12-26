@@ -22,6 +22,25 @@ class WatchDirectStartupR50RoboTest {
     @Before fun setUp() = call.setUp()
     @After fun tearDown() = call.tearDown()
 
+    @Test fun directStartKeepsTheNamedProtocolEvenWithAModelAndForwardsOnlyTheBillingNotice() {
+        call.sessionAnswer = """{"ok":true,"protocol":"frameless_bidi","session":{"id":"fixture","model":"gpt-live"},
+            "transport":{"type":"webrtc","sdp":"v=0"},"auth_fallback":{"from":"subscription","to":"nous",
+            "reason":"refused","status":403,"detail":"private refusal"}}"""
+        call.open(recognized = null, wake = false)
+        call.verifyCatalogue()
+        call.offer()
+        assertNull(call.app.live.state.value.billingNotice)
+        assertTrue(call.billingNotices.isEmpty())
+        call.startListening()
+        assertTrue(call.await { call.billingNotices.isNotEmpty() && call.providerCommands().isNotEmpty() })
+        assertEquals(setOf("ChatGPT subscription voice unavailable. This call uses Nous credits (billed)."),
+            call.billingNotices.toSet())
+        assertTrue(call.providerCommands().all { it.getString("type") == "session.context.append" })
+        assertTrue(call.providerCommands().none { it.toString().contains("private refusal") })
+        assertEquals(1, call.sessionRequests().size)
+        assertTrue(call.ready())
+    }
+
     @Test fun catalogueCompletedAfterOpenIsInTheOneRequestAndIsNeverAppended() {
         call.open()
         assertTrue(call.requests().isEmpty())
@@ -218,6 +237,8 @@ internal class DirectStartupFixture : PhoneRoboBase() {
     private val release = java.util.concurrent.CountDownLatch(1)
     private val packets = java.util.concurrent.ConcurrentLinkedQueue<WatchLiveWire.Packet>()
     private val sessionBodies = java.util.concurrent.CopyOnWriteArrayList<JSONObject>()
+    @Volatile var sessionAnswer = """{"ok":true,"session":{"id":"fixture","model":"gpt-live"},"transport":{"type":"webrtc","sdp":"v=0"}}"""
+    val billingNotices = java.util.concurrent.ConcurrentLinkedQueue<String>()
     private lateinit var opened: WatchLiveWire.Packet
     private var seq = 0L
     private val node = "watch-startup-test"
@@ -241,7 +262,7 @@ internal class DirectStartupFixture : PhoneRoboBase() {
                 check(r.method == "POST")
                 sessionBodies += JSONObject(r.body.readUtf8())
                 return okhttp3.mockwebserver.MockResponse().setHeader("Content-Type", "application/json")
-                    .setBody("""{"ok":true,"session":{"id":"fixture","model":"gpt-live"},"transport":{"type":"webrtc","sdp":"v=0"}}""")
+                    .setBody(sessionAnswer)
             }
         }
         val watch = io.mockk.mockk<com.google.android.gms.wearable.Node>()
@@ -252,7 +273,12 @@ internal class DirectStartupFixture : PhoneRoboBase() {
         io.mockk.every { capabilities.getCapability(any(), any()) } returns com.google.android.gms.tasks.Tasks.forResult(info)
         val messages = io.mockk.mockk<com.google.android.gms.wearable.MessageClient>()
         io.mockk.every { messages.sendMessage(any(), any(), any()) } answers {
-            WatchLiveWire.parse(thirdArg<ByteArray>())?.let { packets += it }
+            val bytes = thirdArg<ByteArray>()
+            val packet = WatchLiveWire.parse(bytes)
+            if (packet != null) packets += packet
+            else if (secondArg<String>() == com.rumi.hermesvoice.phone.live.PhoneLiveWatchControl.STATE) {
+                (JSONObject(bytes.toString(Charsets.UTF_8)).opt("billing_notice") as? String)?.let { billingNotices += it }
+            }
             com.google.android.gms.tasks.Tasks.forResult(1)
         }
         io.mockk.every { com.google.android.gms.wearable.Wearable.getCapabilityClient(any<android.content.Context>()) } returns capabilities

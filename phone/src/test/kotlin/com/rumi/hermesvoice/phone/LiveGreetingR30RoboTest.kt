@@ -4,6 +4,7 @@ import android.Manifest
 import com.rumi.hermesvoice.core.FakeHermesDashboard
 import com.rumi.hermesvoice.core.live.LiveDialect
 import com.rumi.hermesvoice.core.live.LiveWakeSeed
+import com.rumi.hermesvoice.core.net.LiveAuthFallback
 import com.rumi.hermesvoice.core.VoiceOrigin
 import com.rumi.hermesvoice.core.settings.WatchSettings
 import com.rumi.hermesvoice.phone.live.*
@@ -28,9 +29,11 @@ class LiveGreetingR30RoboTest : PhoneRoboBase() {
     @Volatile private var connectGate: CompletableDeferred<Unit>? = null
     @Volatile private var verifiesInput = true
     private var dialect = LiveDialect.PUBLIC
+    private var fallback: LiveAuthFallback? = null
     private lateinit var alpha: String
     private inner class Media : LiveTransport {
         override val dialect = this@LiveGreetingR30RoboTest.dialect
+        override val authFallback = fallback
         @Volatile var event: ((String) -> Unit)? = null
         @Volatile var history: JSONArray? = null
         @Volatile var mic: ((Boolean) -> Unit)? = null
@@ -135,6 +138,51 @@ class LiveGreetingR30RoboTest : PhoneRoboBase() {
         assertTrue(app.live.start(origin, if (origin == VoiceOrigin.WATCH) "watch-node" else null))
         assertTrue(await(20_000) { media.size > previous && media.last().history != null })
         return media.last()
+    }
+
+    @Test fun phoneShowsOneBillingNoticeOnlyAfterStartAndClearsItAtHangup() {
+        fallback = LiveAuthFallback(LiveAuthFallback.Destination.API_KEY, quota = true)
+        val gate = CompletableDeferred<Unit>()
+        connectGate = gate
+        val m = talk()
+        assertNull(app.live.state.value.billingNotice)
+        gate.complete(Unit)
+        assertTrue(await { app.live.state.value.ready })
+        val expected = "ChatGPT subscription voice allowance used up. This call uses the OpenAI API key (billed)."
+        assertEquals(expected, app.live.state.value.billingNotice)
+        m.started()
+        m.mic?.invoke(true)
+        settle()
+        assertTrue(app.live.state.value.listening)
+        assertEquals(expected, app.live.state.value.billingNotice)
+        assertEquals(1, media.size)
+        assertTrue(m.sent.none { it.contains("billed") })
+        app.live.end()
+        assertNull(app.live.state.value.billingNotice)
+    }
+
+    @Test fun framelessHandoffBeforeCaptionUsesTheSelectedChatAndOnlyStockCommands() {
+        dialect = LiveDialect.FRAMELESS
+        app.selectedConversationId = alpha
+        fake.scripts[alpha] = { persistedReply("It is 11:42 PM.", 2) }
+        val m = talk()
+        assertTrue(await { app.live.state.value.ready })
+        assertNull(app.live.state.value.billingNotice)
+        val notice = """{"type":"delegation.created","item":{"type":"delegation","target":"client","id":"clock"}}"""
+        m.event?.invoke(notice)
+        settle()
+        assertTrue(fake.prompts.isEmpty())
+        m.event?.invoke("""{"type":"input_transcript.added","start_ms":7400,"end_ms":7600,"item":{"id":"words","type":"input_transcript","text":" Check the time"}}""")
+        assertTrue(await { delegationAppends(m).any { it.getString("delegation_item_id") == "clock" && text(it) == "It is 11:42 PM." } })
+        m.event?.invoke(notice)
+        app.live.setMuted(true)
+        app.live.setMuted(false)
+        settle()
+        assertEquals(1, fake.prompts.size)
+        app.live.end()
+        assertTrue(await { m.sent.any { JSONObject(it).getString("type") == "session.close" } })
+        val allowed = setOf("session.context.append", "delegation.context.append", "session.close")
+        assertTrue(m.sent.all { JSONObject(it).getString("type") in allowed })
     }
 
     @Test fun framelessExplicitTalkOffersTheReadySentenceOnceAndKeepsGoingAfterInvalidRequests() {

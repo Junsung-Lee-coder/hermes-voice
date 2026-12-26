@@ -692,6 +692,10 @@ internal fun TalkBar(
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
             state.failure?.let { ActionFailure(it) }
+            state.live.billingNotice?.let { notice ->
+                Text(notice, style = MaterialTheme.typography.labelMedium, textAlign = TextAlign.Center,
+                    modifier = Modifier.fillMaxWidth().padding(bottom = 6.dp).testTag("live_billing_notice"))
+            }
             val recovery = state.recoveryNotice
             when {
                 recovery != null -> ActionFailure(recovery.text, tag = if (recovery.kind == RecoveryNoticeKind.NOTIFICATIONS) "notification_failure" else "storage_failure")
