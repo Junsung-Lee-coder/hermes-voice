@@ -120,7 +120,7 @@ object SettingsHelp {
             "audio focus, headset routing, volume and Do Not Disturb still apply.",
         "This phone also keeps a temporary text copy of answers that did not play (up to 8, for 3 days). " +
             "That copy is stored unencrypted, stays out of backups and device transfers, and is removed when you " +
-            "use \"Delete chat messages…\", sign out or change the dashboard or profile. A copy past 3 days is removed the next time the app runs or looks at it, " +
+            "delete this phone's chats in \"Manage saved chats\", sign out or change the dashboard or profile. A copy past 3 days is removed the next time the app runs or looks at it, " +
             "not at the exact moment: while the app is not running it stays on the phone. If the phone cannot remove the copy when you sign out " +
             "or change the connection, the app says so, keeps it hidden and unplayable while it runs, and tries again; if the app is closed " +
             "before that works, the app may load the copy again on restart, until it is removed or 3 days have passed.",

@@ -50,6 +50,10 @@ import java.util.concurrent.ConcurrentLinkedQueue
 import kotlin.random.Random
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import com.google.android.gms.wearable.MessageEvent
+import com.rumi.hermesvoice.core.watchlink.StorageDeleteRequest
+import com.rumi.hermesvoice.core.watchlink.StorageDeleteResult
+import java.util.UUID
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -70,14 +74,13 @@ import org.robolectric.shadows.ShadowLog
 import org.robolectric.shadows.ShadowSpeechRecognizer
 
 /**
- * R111 (Owner94/95, Watch104): the Watch's own "Delete saved chats". One Storage entry below the conversations of the selector and a
- * question in its own window. Only Delete there removes this Watch's stored ordinary chat messages (its recent pages and its durable
- * reader store) and the reader's memory of them; the first tap, Cancel, Back and a refused disk write remove nothing; a read asked for
- * before the delete cannot store its page, and reads after it store again; every other Watch preference (Live, settings, the
- * conversation list) stays as it was; nothing is sent to the Phone; a press on the entry or on the question is never the whole-screen
- * talk hold, which still records elsewhere. The ACTUAL WatchActivity / WatchApp / WatchVoiceRuntime under Robolectric, as
+ * R111 (Owner94/95, Watch104), moved to the Phone: the Watch deletes its own saved chats when the paired Phone asks. The Watch has no Storage
+ * entry. A request removes this Watch's stored ordinary chat messages (its recent pages and its durable reader store) and the reader's memory
+ * of them, and is answered with what the disk did; a refused write, an unreadable request and another node remove nothing; a repeated request
+ * deletes once; a read asked for before the delete cannot store its page, and reads after it store again; every other Watch preference (Live,
+ * settings, the conversation list) stays as it was. The ACTUAL WatchListenerService / WatchActivity / WatchApp under Robolectric, as
  * [WatchMinimalUiRoboTest]. Simulated: the Data Layer (mockk; reader pages are answered by this test as the Phone would, with an account
- * scope), AudioRecord PCM (synthetic noise), the platform service start. Synthetic rows only; no device and no real user data.
+ * scope). Synthetic rows only; no device and no real user data.
  */
 @RunWith(RobolectricTestRunner::class)
 @LooperMode(LooperMode.Mode.PAUSED)
@@ -93,6 +96,8 @@ class WatchStorageDeleteR111RoboTest {
     /** Every message this Watch sent to the Phone (node, path). */
     private val sent: MutableList<Pair<String, String>> = Collections.synchronizedList(mutableListOf())
     private val requests = ConcurrentLinkedQueue<ReaderRequest>()
+    /** Every answer to a storage request (node, answer). */
+    private val results: MutableList<Pair<String, StorageDeleteResult?>> = Collections.synchronizedList(mutableListOf())
     /** The Phone answers reads only while this is true (a read can be held at the Phone). */
     @Volatile private var answering = true
     private val rows = (1..3).map { ReaderSessionRow("r111-chat-$it", "Saved chat $it", "r111c$it", "synthetic rows", 0.0) }
@@ -111,6 +116,7 @@ class WatchStorageDeleteR111RoboTest {
         val messages = mockk<MessageClient>()
         every { messages.sendMessage(any(), any(), any()) } answers {
             if (secondArg<String>() == WatchLinkPaths.READER_REQUEST) ReaderRequest.decode(thirdArg<ByteArray>())?.let(requests::add)
+            if (secondArg<String>() == WatchLinkPaths.STORAGE_RESULT) results += firstArg<String>() to StorageDeleteResult.decode(thirdArg<ByteArray>())
             sent += firstArg<String>() to secondArg<String>()
             Tasks.forResult(1)
         }
@@ -230,74 +236,59 @@ class WatchStorageDeleteR111RoboTest {
         until("both shown conversations are on the Watch's disk") { onDisk("answer of ${rows[0].id}") && onDisk("answer of ${rows[1].id}") }
     }
 
-    private fun ask() {
-        compose.onNodeWithTag("watch_storage").performScrollTo().performClick(); idle(300)
-        until("the question is open") { has("watch_storage_question") }
+    /** The Phone's message as the platform delivers it, through the real listener service. */
+    private fun deliver(bytes: ByteArray, node: String = PHONE) {
+        val event = mockk<MessageEvent>()
+        every { event.path } returns WatchLinkPaths.STORAGE_DELETE
+        every { event.sourceNodeId } returns node
+        every { event.data } returns bytes
+        Robolectric.buildService(WatchListenerService::class.java).get().onMessageReceived(event)
+        idle(300)
     }
 
-    private fun tapInQuestion(tag: String) { compose.onNodeWithTag(tag).performScrollTo().performClick(); idle(300) }
+    private fun phoneAsks(id: String = UUID.randomUUID().toString()): StorageDeleteResult {
+        val before = results.size
+        deliver(StorageDeleteRequest(id).encode())
+        until("the Watch answers the Phone") { results.size > before }
+        assertEquals("the asking Phone is answered", PHONE, results.last().first)
+        return results.last().second ?: throw R111Setup("unreadable answer")
+    }
 
-    @Test fun W111_01_theStorageEntrySitsBelowTheConversationsAndItsFirstTapOnlyAsks() {
+    @Test fun W111_01_theWatchHasNoStorageEntryAndOnlyThePairedPhonesReadableRequestCounts() {
         storedTwo()
-        assertTrue("one Storage entry on the selector", has("watch_storage"))
-        assertTrue("it says what it is about", shown("Saved on this watch"))
-        compose.onNodeWithTag("watch_storage").performScrollTo(); idle(100)
-        // Both measured in the same scroll position: the last conversation is the item right above the entry.
-        val storage = compose.onNodeWithTag("watch_storage").fetchSemanticsNode().boundsInRoot
-        val lastChat = compose.onNodeWithTag("session_${rows[2].alias}").fetchSemanticsNode().boundsInRoot
-        assertTrue("below every conversation: $storage under $lastChat", storage.top >= lastChat.bottom)
-        assertFalse("nothing asks before the tap", has("watch_storage_question"))
-        val before = sent.size
-        ask()
-        for (line in listOf("Delete saved chats?", "This watch only.", "Live sessions and transcripts are kept.", "Phone and server chats stay."))
-            assertTrue("the question says '$line'", shown(line))
-        assertTrue("Cancel and Delete are separate actions", has("watch_storage_cancel") && has("watch_storage_delete"))
-        assertTrue("the first tap deletes nothing", onDisk("answer of ${rows[0].id}") && onDisk("answer of ${rows[1].id}"))
-        assertEquals("asking sends nothing to the Phone", before, sent.size)
-        assertFalse("nor records", recording())
-        tapInQuestion("watch_storage_cancel")
-        assertFalse("Cancel closes the question", has("watch_storage_question"))
-        assertTrue("Cancel deletes nothing", onDisk("answer of ${rows[0].id}") && onDisk("answer of ${rows[1].id}"))
+        for (text in listOf("Storage", "Saved on this watch", "Delete saved chats?")) assertFalse("'$text' is not on the Watch", shown(text))
+        assertFalse(has("watch_storage"))
+        deliver(StorageDeleteRequest(UUID.randomUUID().toString()).encode(), node = "another-node")
+        deliver("{}".toByteArray()); deliver(ByteArray(0))
+        idle(500)
+        assertTrue("nothing is deleted", onDisk("answer of ${rows[0].id}") && onDisk("answer of ${rows[1].id}"))
+        assertTrue("and nobody is answered", results.isEmpty())
         assertEquals("a reopened store still has the messages", listOf("question of ${rows[0].id}", "answer of ${rows[0].id}"), reopened(rows[0].id))
-        assertTrue(onSelector())
     }
 
-    @Test fun W111_02_backAndARefusedDiskWriteDeleteNothing() {
+    @Test fun W111_02_aRefusedDiskWriteIsToldAndDeletesNothing() {
         storedTwo()
-        ask()
-        val question = ShadowDialog.getLatestDialog() ?: throw R111Setup("the question is not its own window")
-        question.onBackPressed(); idle(300)
-        assertFalse("Back closes the question", has("watch_storage_question"))
-        assertTrue("Back deletes nothing", onDisk("answer of ${rows[0].id}") && onDisk("answer of ${rows[1].id}"))
-        assertEquals("Back on the question does not send the app to the background", 0, hides())
-        assertTrue(onSelector())
         val store = app.localStore
         mockkObject(store)
         every { store.commitString("reader_bodies_v1", "{}") } returns false
-        try {
-            ask()
-            tapInQuestion("watch_storage_delete")
-            assertTrue("the refused write is said", await { shown("Couldn't delete the saved chats.") })
-            assertFalse("never a false success", shown("Chat messages stored on this watch were deleted."))
-        } finally { unmockkObject(store) }
+        try { assertFalse("never a false success", phoneAsks().deleted) } finally { unmockkObject(store) }
         assertTrue("a refused write deletes nothing", onDisk("answer of ${rows[0].id}") && onDisk("answer of ${rows[1].id}"))
         assertEquals(listOf("question of ${rows[1].id}", "answer of ${rows[1].id}"), reopened(rows[1].id))
-        assertFalse(recording())
+        assertTrue("a later request deletes", phoneAsks().deleted)
+        assertFalse(onDisk("answer of ${rows[0].id}") || onDisk("answer of ${rows[1].id}"))
     }
 
-    @Test fun W111_03_deleteRemovesOnlyThisWatchsSavedChatsKeepsEverythingElseAndSendsNothing() {
+    @Test fun W111_03_deleteRemovesOnlyThisWatchsSavedChatsAndKeepsEverythingElse() {
         storedTwo()
         val kept = otherPreferences()
-        ask()
         val before = sent.size
-        tapInQuestion("watch_storage_delete")
-        assertTrue("an actual delete is said", await { shown("Chat messages stored on this watch were deleted.") })
-        assertFalse("the question closed", has("watch_storage_question"))
-        assertEquals("nothing is sent to the Phone (no remote delete)", before, sent.size)
+        val id = UUID.randomUUID().toString()
+        assertEquals(StorageDeleteResult(id, true), phoneAsks(id))
+        assertEquals("only the answer is sent to the Phone", listOf(PHONE to WatchLinkPaths.STORAGE_RESULT), sent.toList().drop(before))
         for (row in rows.take(2)) assertFalse("no stored message of ${row.id} is left on the Watch's disk", onDisk("question of ${row.id}") || onDisk("answer of ${row.id}"))
         assertTrue("a reopened store has nothing", reopened(rows[0].id).isEmpty() && reopened(rows[1].id).isEmpty())
         assertEquals("every other preference (Live, settings, the conversation list) is unchanged", kept, otherPreferences())
-        assertTrue("the conversation list stays", has("session_${rows[0].alias}") && has("session_${rows[2].alias}"))
+        assertTrue("the conversation list stays", onSelector() && has("session_${rows[0].alias}") && has("session_${rows[2].alias}"))
         assertFalse("nothing records", recording())
         answering = false
         compose.onNodeWithTag("session_${rows[0].alias}").performScrollTo().performClick(); idle(300)
@@ -305,6 +296,8 @@ class WatchStorageDeleteR111RoboTest {
             app.reader.value.selectedHistory?.messages.orEmpty().isEmpty())
         answering = true; idle(300)
         assertTrue("messages received again are stored again", await { onDisk("answer of ${rows[0].id}") })
+        assertEquals("the same request again is answered as before", StorageDeleteResult(id, true), phoneAsks(id))
+        assertTrue("and deletes nothing more", onDisk("answer of ${rows[0].id}"))
     }
 
     @Test fun W111_04_aReadAskedForBeforeTheDeleteCannotStoreItsPage() {
@@ -314,9 +307,7 @@ class WatchStorageDeleteR111RoboTest {
         until("the read of ${rows[2].id} waits at the Phone") { requests.any { it.kind == ReaderKind.HISTORY && it.sessionId == rows[2].id } }
         back()
         until("the selector") { onSelector() }
-        ask()
-        tapInQuestion("watch_storage_delete")
-        assertTrue(await { shown("Chat messages stored on this watch were deleted.") })
+        assertTrue(phoneAsks().deleted)
         answering = true; idle(500); idle(500)
         assertFalse("the page of a read asked for before the delete is not stored after it", onDisk("answer of ${rows[2].id}"))
         assertTrue(reopened(rows[2].id).isEmpty())
@@ -324,24 +315,14 @@ class WatchStorageDeleteR111RoboTest {
         assertTrue("a read after the delete stores again", await { onDisk("answer of ${rows[2].id}") })
     }
 
-    @Test fun W111_05_holdingTheStorageEntryOrTheQuestionNeverStartsARecordingWhileTheHoldStillWorksElsewhere() {
-        startNoisePcm()
-        launch()
-        deliverService()
-        until("the selector with its Storage entry") { onSelector() && has("watch_storage") }
-        compose.onNodeWithTag("watch_storage").performScrollTo().performTouchInput { longClick(durationMillis = 1_300) }; idle(300)
-        assertFalse("a hold on the Storage entry is not the talk hold", recording())
-        if (!has("watch_storage_question")) ask()
-        compose.onNodeWithTag("watch_storage_question").performTouchInput { longClick(durationMillis = 1_300) }; idle(300)
-        assertFalse("a hold on the question is not the talk hold either", recording())
-        assertTrue("the question is still open after the hold", has("watch_storage_question"))
-        tapInQuestion("watch_storage_cancel")
-        assertFalse(has("watch_storage_question"))
-        assertFalse(recording())
-        compose.onNodeWithTag("reader_root").performTouchInput { longClick(durationMillis = 1_300) }; idle(300)
-        assertTrue("the whole-screen hold still records elsewhere", recording())
-        compose.onNodeWithTag("reader_root").performTouchInput { longClick(durationMillis = 1_300) }; idle(300)
-        assertFalse("and the next hold stops it", app.talk.value.phase == WatchPhase.RECORDING)
+    @Test fun W111_05_aConversationOnScreenIsReadAgainInsteadOfLookingEmpty() {
+        storedTwo()
+        compose.onNodeWithTag("session_${rows[0].alias}").performScrollTo().performClick(); idle(300)
+        until("the conversation is on screen") { has("chat_list") && shown("answer of ${rows[0].id}") }
+        val reads = sent.count { it.second == WatchLinkPaths.READER_REQUEST }
+        assertTrue(phoneAsks().deleted)
+        assertTrue("it is read again at once", await { sent.count { it.second == WatchLinkPaths.READER_REQUEST } > reads && shown("answer of ${rows[0].id}") })
+        assertFalse("the other conversation stays deleted", onDisk("answer of ${rows[1].id}"))
     }
 
     companion object {

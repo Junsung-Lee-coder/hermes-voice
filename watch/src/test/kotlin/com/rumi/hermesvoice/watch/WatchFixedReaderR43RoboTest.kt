@@ -203,18 +203,50 @@ class WatchFixedReaderR43RoboTest {
         assertEquals(1, peers.size)
     }
 
-    @Test fun W01_bothFixedEntriesAreOrdinaryChipsAboveOneDividerThenTheSessions() {
+    @Test fun W01_bothFixedEntriesShareTheRowAboveOneDividerThenTheSessions() {
         launch()
         assertTrue(has("session_fixed_routing") && has("session_fixed_live"))
-        assertTrue("titles", shows("라우팅 대화") && shows("Live 대화"))
+        assertTrue("titles", shows("Routing") && shows("Live"))
         assertEquals(1, compose.onAllNodesWithTag("fixed_reader_divider", useUnmergedTree = true).fetchSemanticsNodes().size)
         val top = { tag: String -> compose.onNodeWithTag(tag, useUnmergedTree = true).getBoundsInRoot().top.value }
-        assertTrue(top("session_fixed_routing") < top("session_fixed_live"))
+        assertEquals("one row", top("session_fixed_routing"), top("session_fixed_live"), 0.5f)
         assertTrue(top("session_fixed_live") < top("fixed_reader_divider"))
         assertTrue(top("fixed_reader_divider") < top("session_alpha"))
         val height = { tag: String -> compose.onNodeWithTag(tag, useUnmergedTree = true).getBoundsInRoot().let { it.bottom.value - it.top.value } }
         assertEquals("the ordinary chip's metrics", height("session_alpha"), height("session_fixed_live"), 0.5f)
         assertEquals(rows.map { it.id }, app.reader.value.sessions.rows.map { it.id })
+    }
+
+    /** The SM-R930's screen: 432 px at 340 dpi, round. */
+    @Test @Config(sdk = [34], shadows = [RecordingVibratorShadow::class], qualifiers = "w203dp-h203dp-small-notlong-round-watch-340dpi")
+    fun W01b_routingAndLiveShareOneRowAndThreeConversationsFitWithoutScrolling() {
+        launch()
+        val bounds = { tag: String -> compose.onNodeWithTag(tag, useUnmergedTree = true).getBoundsInRoot() }
+        val routing = bounds("session_fixed_routing"); val live = bounds("session_fixed_live")
+        assertTrue("side by side: $routing $live", routing.right <= live.left)
+        assertEquals("equal widths", (routing.right - routing.left).value, (live.right - live.left).value, 1f)
+        val chats = rows.map { bounds("session_${it.alias}") }
+        assertTrue("whole on the first screen: $chats", chats.all { it.bottom.value <= 203f })
+        val pitch = chats[1].top.value - chats[0].top.value
+        assertTrue("a third conversation is whole on the first screen too", chats[1].bottom.value + pitch <= 203f)
+        assertFalse("no heading takes a row", shows("Conversations"))
+        // The row's upper corners stay inside the round glass, half a chip below its top edge.
+        val y = 101.5f - (routing.top.value + (routing.bottom - routing.top).value / 2)
+        assertTrue("inside the circle", 101.5f - routing.left.value <= kotlin.math.sqrt(101.5f * 101.5f - y * y))
+    }
+
+    @Test @Config(sdk = [34], shadows = [RecordingVibratorShadow::class], qualifiers = "w203dp-h203dp-small-notlong-round-watch-340dpi")
+    fun W01c_largeTextGrowsTheChipsInsteadOfBeingCut() {
+        RuntimeEnvironment.setFontScale(1.6f)
+        launch()
+        for (tag in listOf("session_fixed_routing", "session_fixed_live", "session_alpha")) {
+            val chip = compose.onNodeWithTag(tag, useUnmergedTree = true).fetchSemanticsNode()
+            fun label(node: SemanticsNode): SemanticsNode? = node.takeIf { it.config.getOrNull(SemanticsProperties.Text) != null } ?: node.children.firstNotNullOfOrNull(::label)
+            val results = mutableListOf<androidx.compose.ui.text.TextLayoutResult>()
+            label(chip)!!.config[androidx.compose.ui.semantics.SemanticsActions.GetTextLayoutResult].action!!.invoke(results)
+            assertFalse("$tag is not cut", results.single().didOverflowHeight)
+            assertTrue("$tag has room", results.single().size.height <= chip.size.height)
+        }
     }
 
     @Test fun W02_openingAReaderSelectsAndCapturesNothingAndAsksThePhoneOnce() {

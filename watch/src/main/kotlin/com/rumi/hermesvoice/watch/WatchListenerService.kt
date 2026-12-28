@@ -85,6 +85,11 @@ class WatchListenerService : WearableListenerService() {
             WatchLinkPaths.DIAG_REQUEST -> app.onDiagRequest(event.sourceNodeId, event.data, DiagWire.SCHEMA)
             WatchLinkPaths.DIAG_REQUEST_V2 -> app.onDiagRequest(event.sourceNodeId, event.data, DiagWireV2.SCHEMA)
             WatchLinkPaths.DIAG_REQUEST_V3 -> app.onDiagRequest(event.sourceNodeId, event.data, DiagWireV2.SCHEMA_3)
+            WatchLinkPaths.STORAGE_DELETE -> {
+                val source = event.sourceNodeId
+                val data = event.data
+                app.scope.launch { app.onStorageDelete(source, data) }
+            }
             WatchLinkPaths.WAKE_VERDICT -> {
                 val source = event.sourceNodeId
                 val data = event.data

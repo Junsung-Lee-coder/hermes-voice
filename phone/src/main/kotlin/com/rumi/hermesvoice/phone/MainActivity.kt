@@ -26,6 +26,11 @@ import android.app.Activity
 import android.content.Context
 import android.content.ContextWrapper
 import androidx.activity.compose.BackHandler
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Arrangement
@@ -517,7 +522,7 @@ class MainActivity : ComponentActivity() {
     }
 }
 
-internal enum class Tab(val label: String) { CONVERSATIONS("Conversations"), CHAT("Chat"), SETTINGS("Settings") }
+internal enum class Tab(val label: String) { CONVERSATIONS("Conversations"), CHAT("Chat"), SETTINGS("Settings"), SAVED_CHATS("Manage saved chats") }
 
 @Composable
 private fun PhoneScreen(model: PhoneViewModel, recognizerAvailable: Boolean, onTalk: () -> Unit) {
@@ -560,7 +565,10 @@ private fun PhoneScreen(model: PhoneViewModel, recognizerAvailable: Boolean, onT
         }
     }
     val goBack: () -> Unit = {
-        if (tab != Tab.CONVERSATIONS) {
+        if (tab == Tab.SAVED_CHATS) {
+            model.leftSavedChats()
+            tab = Tab.SETTINGS
+        } else if (tab != Tab.CONVERSATIONS) {
             // Leaving a fixed entry was never a navigation of the work: a call and its answer follow stay as they were.
             if (tab == Tab.CHAT && state.fixedReader != null) model.closeFixedReader() else model.onUserNavigated()
             if (tab == Tab.CHAT && state.fixedReader == null) model.leaveNewChat()
@@ -573,8 +581,11 @@ private fun PhoneScreen(model: PhoneViewModel, recognizerAvailable: Boolean, onT
     val chatKey = state.fixedReader?.let { "reader_" + it.kind.wire } ?: state.selected?.storedSessionId ?: state.newChat?.let { "new_" + it.key }.orEmpty()
     val chatList = rememberSaveable(chatKey, saver = LazyListState.Saver) { LazyListState() }
     val chatFollow = rememberSaveable(chatKey, saver = ChatFollowSaver) { ChatFollow() }
+    // Settings opens at its top and is where it was when the user comes back from its saved-chats page.
+    var settingsVisit by rememberSaveable { mutableStateOf(0) }
+    val settingsScroll = rememberSaveable(settingsVisit, saver = ScrollState.Saver) { ScrollState(0) }
     PhoneChrome(
-        title = (state.fixedReader?.kind?.title?.let { tr(it) } ?: state.selected?.title)?.takeIf { tab == Tab.CHAT } ?: "Hermes Voice",
+        title = if (tab == Tab.SAVED_CHATS) tr(tab.label) else (state.fixedReader?.kind?.title?.let { tr(it) } ?: state.selected?.title)?.takeIf { tab == Tab.CHAT } ?: "Hermes Voice",
         tab = tab,
         onBack = goBack,
         talkBar = if (!state.signedIn) null else ({
@@ -585,7 +596,7 @@ private fun PhoneScreen(model: PhoneViewModel, recognizerAvailable: Boolean, onT
             }
         }),
         onSettings = {
-            if (tab != Tab.SETTINGS) model.onUserNavigated()
+            if (tab != Tab.SETTINGS) { model.onUserNavigated(); settingsVisit++ }
             tab = Tab.SETTINGS
         },
         // New opens the same chat with empty content and no destination: no title step and nothing created until the first request.
@@ -605,7 +616,8 @@ private fun PhoneScreen(model: PhoneViewModel, recognizerAvailable: Boolean, onT
                 tab = Tab.CHAT
             })
             Tab.CHAT -> ChatTab(state, model, chatList, chatFollow, goBack)
-            Tab.SETTINGS -> SettingsTab(state, model, recognizerAvailable)
+            Tab.SETTINGS -> SettingsTab(state, model, recognizerAvailable, settingsScroll, onManageSavedChats = { tab = Tab.SAVED_CHATS })
+            Tab.SAVED_CHATS -> SavedChatsPage(state, model)
         }
     }
 }
@@ -1425,12 +1437,13 @@ internal fun ChatPane(
 }
 
 @Composable
-internal fun SettingsTab(state: PhoneUiState, model: PhoneViewModel, recognizerAvailable: Boolean) {
+internal fun SettingsTab(state: PhoneUiState, model: PhoneViewModel, recognizerAvailable: Boolean,
+                         scroll: ScrollState = rememberScrollState(), onManageSavedChats: () -> Unit = {}) {
     var patterns by remember(state.watch.wakePatterns) { mutableStateOf(state.watch.wakePatterns) }
     var silence by remember(state.watch.vadSilenceSeconds) { mutableStateOf(state.watch.vadSilenceSeconds.toFloat()) }
     val context = androidx.compose.ui.platform.LocalContext.current
     val micGranted = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
-    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+    Column(Modifier.fillMaxSize().verticalScroll(scroll).padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Text(tr("Hermes dashboard"), style = MaterialTheme.typography.titleSmall)
         ConnectionFields(state, model, primaryAction = "Sign in")
 
@@ -1527,7 +1540,12 @@ internal fun SettingsTab(state: PhoneUiState, model: PhoneViewModel, recognizerA
         DiagnosticsRow()
 
         HorizontalDivider()
-        MessageStorageRow(model)
+        Surface(onClick = onManageSavedChats, color = Color.Transparent, modifier = Modifier.fillMaxWidth().testTag("manage_saved_chats")) {
+            Row(Modifier.heightIn(min = 48.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text(tr("Manage saved chats"), Modifier.weight(1f), style = MaterialTheme.typography.titleSmall)
+                Icon(ComposerIcons.Chevron, contentDescription = null, modifier = Modifier.size(24.dp))
+            }
+        }
 
         HorizontalDivider()
         SectionTitle("Background", SettingsHelp.backgroundRelay())
@@ -1684,55 +1702,69 @@ private fun DiagnosticsRow() {
 }
 
 /**
- * R99/R102 (Owner94/95) "Message storage": received messages stay on this phone until the user deletes them here. The question names what
- * goes and what stays before anything is deleted; Cancel deletes nothing; the outcome (deleted, or the disk refused) is said.
+ * R99/R102 (Owner94/95) "Manage saved chats": received messages stay on the device that received them until the user deletes them here, this
+ * phone's and the Watch's apart. A tap only asks; the question names what goes and what stays; Cancel and Back delete nothing and send
+ * nothing; the outcome is said under its device ([SavedChatsOutcome]).
  */
 @Composable
-private fun MessageStorageRow(model: PhoneViewModel) {
-    val scope = rememberCoroutineScope()
-    var asking by remember { mutableStateOf(false) }
-    var working by remember { mutableStateOf(false) }
-    var result by remember { mutableStateOf<Boolean?>(null) }
-    Text("Message storage", style = MaterialTheme.typography.titleSmall)
-    Text("Received messages stay on this device until you delete them.", style = MaterialTheme.typography.bodyMedium)
-    Text("Live session data is kept.", style = MaterialTheme.typography.bodyMedium)
-    OutlinedButton(
-        onClick = { result = null; asking = true },
-        enabled = !working,
-        modifier = Modifier.fillMaxWidth().testTag("delete_chat_messages"),
-    ) { Text(if (working) "Deleting…" else "Delete chat messages…") }
-    result?.let { deleted ->
-        Text(if (deleted) "Chat messages stored on this phone were deleted." else "Couldn't delete the stored chat messages. Check device storage and try again.",
-            modifier = Modifier.testTag("delete_chat_messages_result"), style = MaterialTheme.typography.bodyMedium,
-            color = if (deleted) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.error)
+internal fun SavedChatsPage(state: PhoneUiState, model: PhoneViewModel) {
+    var askingPhone by rememberSaveable { mutableStateOf(false) }
+    var askingWatch by rememberSaveable { mutableStateOf(false) }
+    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp).testTag("saved_chats_page"), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        SavedChatsRow(ComposerIcons.Phone, "Phone", state.phoneChats, "saved_chats_phone", "delete_chat_messages_result") { askingPhone = true }
+        SavedChatsRow(ComposerIcons.Watch, "Watch", state.watchChats, "saved_chats_watch", "delete_watch_chats_result") { askingWatch = true }
+        Text(tr("Received messages stay on each device until you delete them."), style = MaterialTheme.typography.bodyMedium)
+        Text(tr("Live session data is kept."), style = MaterialTheme.typography.bodyMedium)
     }
-    if (asking) {
-        AlertDialog(
-            onDismissRequest = { asking = false },
-            title = { Text("Delete chat messages?") },
-            text = {
-                Column(Modifier.verticalScroll(rememberScrollState()).testTag("delete_chat_messages_question"), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("Only non-Live chat messages stored on this device are deleted.")
-                    Text("Live sessions and transcripts are kept.")
-                    Text("Server conversations and sign-in settings are unchanged.")
-                    Text("Messages are saved again when received or reopened.")
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-                        TextButton(onClick = { asking = false }, modifier = Modifier.heightIn(min = 48.dp).testTag("delete_chat_messages_cancel")) { Text("Cancel") }
-                        TextButton(
-                            onClick = {
-                                asking = false
-                                working = true
-                                scope.launch { result = try { model.deleteChatMessages() } finally { working = false } }
-                            },
-                            colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error),
-                            modifier = Modifier.heightIn(min = 48.dp).testTag("delete_chat_messages_confirm"),
-                        ) { Text("Delete") }
-                    }
+    if (askingPhone) DeleteChatsQuestion("Delete chat messages?", listOf("Only non-Live chat messages stored on this phone are deleted.",
+        "Live sessions and transcripts are kept.", "Server conversations and sign-in settings are unchanged.", "Messages are saved again when received or reopened."),
+        "delete_chat_messages", onCancel = { askingPhone = false }) { askingPhone = false; model.deletePhoneChats() }
+    if (askingWatch) DeleteChatsQuestion("Delete the watch's saved chats?", listOf("Only non-Live chat messages stored on the watch are deleted.",
+        "Live sessions and transcripts are kept.", "Phone and server chats stay.", "Messages are saved again when received or reopened."),
+        "delete_watch_chats", onCancel = { askingWatch = false }) { askingWatch = false; model.deleteWatchChats() }
+}
+
+/** One device on the saved-chats page. While its delete runs it says so and takes no tap. */
+@Composable
+private fun SavedChatsRow(icon: ImageVector, device: String, chats: SavedChatsState, tag: String, resultTag: String, onClick: () -> Unit) {
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Surface(onClick = onClick, enabled = !chats.working, shape = RoundedCornerShape(16.dp), color = MaterialTheme.colorScheme.surfaceContainerHigh,
+            modifier = Modifier.fillMaxWidth().testTag(tag)) {
+            Row(Modifier.heightIn(min = 72.dp).padding(horizontal = 20.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(20.dp)) {
+                Icon(icon, contentDescription = null, modifier = Modifier.size(28.dp))
+                Column(Modifier.weight(1f)) {
+                    Text(tr(device), style = MaterialTheme.typography.titleMedium)
+                    if (chats.working) Text(tr("Deleting…"), style = MaterialTheme.typography.bodyMedium)
                 }
-            },
-            confirmButton = {},
-        )
+                Icon(ComposerIcons.Chevron, contentDescription = null, modifier = Modifier.size(24.dp))
+            }
+        }
+        chats.outcome?.let {
+            Text(tr(it.text), Modifier.padding(horizontal = 4.dp).semantics { liveRegion = LiveRegionMode.Polite }.testTag(resultTag), style = MaterialTheme.typography.bodyMedium,
+                color = if (it.deleted) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.error)
+        }
     }
+}
+
+/** The question before a delete; [tag] names it and its two buttons. */
+@Composable
+private fun DeleteChatsQuestion(title: String, lines: List<String>, tag: String, onCancel: () -> Unit, onDelete: () -> Unit) {
+    AlertDialog(
+        onDismissRequest = onCancel,
+        title = { Text(tr(title)) },
+        text = {
+            Column(Modifier.verticalScroll(rememberScrollState()).testTag(tag + "_question"), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                for (line in lines) Text(tr(line))
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                    TextButton(onClick = onCancel, modifier = Modifier.heightIn(min = 48.dp).testTag(tag + "_cancel")) { Text(tr("Cancel")) }
+                    TextButton(onClick = onDelete, colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error),
+                        modifier = Modifier.heightIn(min = 48.dp).testTag(tag + "_confirm")) { Text(tr("Delete")) }
+                }
+            }
+        },
+        confirmButton = {},
+    )
 }
 
 /**

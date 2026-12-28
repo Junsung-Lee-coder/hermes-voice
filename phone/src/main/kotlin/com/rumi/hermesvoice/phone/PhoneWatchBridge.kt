@@ -281,6 +281,7 @@ class PhoneWatchListenerService : WearableListenerService() {
                 Log.i(TAG, "watch private-audio receipt from=${event.sourceNodeId.take(8)} confirmed=$confirmed")
             }
             WatchLinkPaths.DIAG_RESPONSE -> PhoneApp.from(this).diagnostics.onWatchResponse(event.sourceNodeId, event.data)
+            WatchLinkPaths.STORAGE_RESULT -> PhoneApp.from(this).watchStorage.onResult(event.sourceNodeId, event.data)
             WatchLinkPaths.READER_REQUEST -> answerReader(event.sourceNodeId, event.data)
             WatchLinkPaths.WAKE_CLAIM -> answerWakeClaim(event.sourceNodeId, event.data)
         }

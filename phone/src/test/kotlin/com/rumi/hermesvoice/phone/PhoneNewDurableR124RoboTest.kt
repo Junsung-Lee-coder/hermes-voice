@@ -208,7 +208,8 @@ class PhoneNewDurableR124RoboTest : PhoneNavRoboBase() {
         leave()
         fake.turnBehavior = { stored -> if (isRouter(stored)) "not_owned" else "start_first" }
         rule.onNodeWithTag("settings_button").performClick(); settle()
-        rule.onNodeWithTag("delete_chat_messages").performScrollTo().performClick(); settle()
+        rule.onNodeWithTag("manage_saved_chats").performScrollTo().performClick(); settle()
+        rule.onNodeWithTag("saved_chats_phone").performScrollTo().performClick(); settle()
         rule.onNodeWithTag("delete_chat_messages_confirm").performScrollTo().performClick(); settle()
         until("the delete is said") { textShown("Chat messages stored on this phone were deleted.") }
         release.countDown()

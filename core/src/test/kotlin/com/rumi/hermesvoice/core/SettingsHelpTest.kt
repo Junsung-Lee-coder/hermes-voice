@@ -162,7 +162,7 @@ class SettingsHelpTest {
         assertTrue(diagnostics.contains("\"Clear this phone's log\"") && phoneSource("MainActivity").contains("Text(tr(\"Clear this phone's log\"))"))
         assertFalse("the Watch has no such control", diagnostics.contains("Clear this watch's log"))
         val headset = SettingsHelp.useHeadset().text
-        assertTrue(headset.contains("\"Delete chat messages…\"") && phoneSource("MainActivity").contains("\"Delete chat messages…\""))
+        assertTrue(headset.contains("\"Manage saved chats\"") && phoneSource("MainActivity").contains("Text(tr(\"Manage saved chats\")"))
         assertTrue(headset.contains("with voice routing off, have a conversation selected") && headset.contains("the button starts or ends a Live call instead"))
         for (topic in listOf(SettingsHelp.useHeadset(), SettingsHelp.spokenReplies())) assertTrue(topic.id, topic.text.contains("unless Phone Live is on, answers to messages you type"))
         assertTrue(SettingsHelp.laterReplies(30).text.contains("A new message sent to that conversation from this app ends that follow"))

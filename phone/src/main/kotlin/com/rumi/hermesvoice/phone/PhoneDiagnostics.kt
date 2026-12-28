@@ -102,7 +102,7 @@ class PhoneDiagnostics(private val app: PhoneApp) {
     /** Whether the Watch app can be reached now (what the consent dialog says); asked only when the dialog opens. */
     suspend fun watchReachable(): Boolean = watchNode() != null
 
-    private suspend fun watchNode(): String? = runCatching {
+    internal suspend fun watchNode(): String? = runCatching {
         Wearable.getCapabilityClient(app).getCapability(WatchLinkPaths.CAPABILITY_WATCH, CapabilityClient.FILTER_REACHABLE).await()
             .nodes.let { nodes -> (nodes.firstOrNull { it.isNearby } ?: nodes.firstOrNull())?.id }
     }.getOrNull()

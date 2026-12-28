@@ -148,7 +148,7 @@ class WatchApp : Application() {
     suspend fun clearLocalLog(): Boolean = withContext(Dispatchers.IO) { diagJournal.clearNow() }
 
     /**
-     * R99/R111 (Owner94/95, Watch104) "Delete saved chats" on this Watch: every ordinary chat message this Watch stored leaves its disk (the
+     * R99/R111 (Owner94/95, Watch104) "Delete saved chats" for this Watch, asked for on the Phone ([onStorageDelete]): every ordinary chat message this Watch stored leaves its disk (the
      * recent pages and the durable reader store, of every Phone and account) and the reader's memory of conversation histories. Live
      * sessions, transcripts, context and restoration, the conversation list, settings and the Phone's and server's chats are untouched;
      * nothing is sent to the Phone and no recording, provider or media starts. A read asked for before this cannot store its page; reads
@@ -166,6 +166,30 @@ class WatchApp : Application() {
         }
         return deleted
     }
+
+    private val storageResponder = com.rumi.hermesvoice.core.watchlink.WatchStorageResponder(::deleteStoredChats)
+
+    /**
+     * The Phone's confirmed "delete the Watch's saved chats", accepted only from the paired Phone and answered with what this Watch's disk
+     * did. A conversation on screen is read again at once, so that it is not drawn as if it had no messages.
+     */
+    internal suspend fun onStorageDelete(sourceNodeId: String, bytes: ByteArray) {
+        val request = com.rumi.hermesvoice.core.watchlink.StorageDeleteRequest.decode(bytes)
+        if (request == null || phoneNode() != sourceNodeId) {
+            Log.w(TAG, "storage delete ignored reason=${if (request == null) "unreadable" else "node"}")
+            return
+        }
+        val result = storageResponder.answer(request)
+        Log.i(TAG, "storage delete id=${request.id.take(8)} deleted=${result.deleted}")
+        val reader = _reader.value
+        if (result.deleted && reader.surface == ReaderSurface.CHAT && reader.selectedSessionId?.let { presence.isVisible(it) } == true) refreshSelected()
+        runCatching {
+            withTimeoutOrNull(PROGRESS_SEND_MS) {
+                Wearable.getMessageClient(this@WatchApp).sendMessage(sourceNodeId, WatchLinkPaths.STORAGE_RESULT, result.encode()).await()
+            }
+        }
+    }
+
     private val _talk = MutableStateFlow(WatchTalkState())
     val talk: StateFlow<WatchTalkState> = _talk
     private val _settings = MutableStateFlow(WatchSettings())
@@ -236,7 +260,7 @@ class WatchApp : Application() {
 
     private val _storageFailed = MutableStateFlow(false)
 
-    /** R124 (R121 F03): this Watch's disk refused to keep something it showed: said on the Storage entry's status line ([SAVE_FAILURE]) until
+    /** R124 (R121 F03): this Watch's disk refused to keep something it showed: said at the end of the conversation list ([SAVE_FAILURE]) until
      *  a delete of the saved chats succeeds. */
     val storageFailed: StateFlow<Boolean> = _storageFailed
 

@@ -30,7 +30,7 @@ import org.robolectric.annotation.LooperMode
 import org.robolectric.util.ReflectionHelpers
 
 /**
- * R99 (Owner94 settings delete, superseded in scope by Owner95): Settings offers "Delete chat messages" beside "Live session data is kept.",
+ * R99 (Owner94 settings delete, superseded in scope by Owner95): Settings > Manage saved chats offers this phone's delete beside "Live session data is kept.",
  * asks first, and deletes only this phone's stored ordinary chat messages. Live transcripts and context files stay byte for byte, the server
  * conversations, sign-in and settings are unchanged, nothing is sent, a cold app shows nothing stored, a read issued before the delete cannot
  * store its page, and a later reopen stores messages again. A refused disk write is said and a retry deletes.
@@ -145,22 +145,28 @@ class PhoneMessageStorageDeleteR99RoboTest : PhoneNavRoboBase() {
         settle()
     }
 
+    /** Settings > Manage saved chats > Phone: the question is open. */
+    private fun ask() {
+        if (!exists("saved_chats_page")) tap("manage_saved_chats")
+        tap("saved_chats_phone")
+    }
+
     private fun deleteConfirmed() {
-        tap("delete_chat_messages")
+        ask()
         tap("delete_chat_messages_confirm")
     }
 
-    @Test fun S01_settingsOffersDeleteChatMessagesBesideTheLiveDataNoteAndAsksFirst() {
+    @Test fun S01_theSavedChatsPageOffersThisPhonesDeleteBesideTheLiveDataNoteAndAsksFirst() {
         showing()
         rule.onNodeWithTag("settings_button").performClick()
         settle()
-        assertTrue("Settings has a Delete chat messages action", exists("delete_chat_messages"))
-        assertTrue(textShown("Message storage"))
-        assertTrue(textShown("Received messages stay on this device until you delete them."))
+        assertTrue("Settings has the saved chats entry", exists("manage_saved_chats"))
+        tap("manage_saved_chats")
+        assertTrue(textShown("Received messages stay on each device until you delete them."))
         assertTrue("the Live note is beside the action", textShown("Live session data is kept."))
-        tap("delete_chat_messages")
+        ask()
         assertTrue("it asks first", textShown("Delete chat messages?"))
-        assertTrue(textShown("Only non-Live chat messages stored on this device are deleted."))
+        assertTrue(textShown("Only non-Live chat messages stored on this phone are deleted."))
         assertTrue(textShown("Live sessions and transcripts are kept."))
         assertTrue(textShown("Server conversations and sign-in settings are unchanged."))
         assertTrue(textShown("Messages are saved again when received or reopened."))
@@ -178,7 +184,7 @@ class PhoneMessageStorageDeleteR99RoboTest : PhoneNavRoboBase() {
         val serverRows = fake.rows.getValue(id).messages.size
         val prompts = fake.prompts.size
         toSettings()
-        assertTrue("Settings has a Delete chat messages action", exists("delete_chat_messages"))
+        assertTrue("Settings has the saved chats entry", exists("manage_saved_chats"))
         deleteConfirmed()
         await(20_000) { textShown("Chat messages stored on this phone were deleted.") }
         assertTrue("an actual delete says so", textShown("Chat messages stored on this phone were deleted."))
@@ -205,8 +211,8 @@ class PhoneMessageStorageDeleteR99RoboTest : PhoneNavRoboBase() {
     @Test fun S03_cancelDeletesNothing() {
         val (id, _) = shownConversation()
         toSettings()
-        assertTrue("Settings has a Delete chat messages action", exists("delete_chat_messages"))
-        tap("delete_chat_messages")
+        assertTrue("Settings has the saved chats entry", exists("manage_saved_chats"))
+        ask()
         tap("delete_chat_messages_cancel")
         settle()
         assertTrue("Cancel deletes nothing", (0 until 6).all { anywhere("r99d-$it;") })
@@ -227,7 +233,7 @@ class PhoneMessageStorageDeleteR99RoboTest : PhoneNavRoboBase() {
         io.mockk.every { local.commitString(any(), "{}") } answers { refused.incrementAndGet(); false }
         ReflectionHelpers.setField(app, "localStore\$delegate", lazyOf(local))
         toSettings()
-        assertTrue("Settings has a Delete chat messages action", exists("delete_chat_messages"))
+        assertTrue("Settings has the saved chats entry", exists("manage_saved_chats"))
         deleteConfirmed()
         await(20_000) { textShown("Couldn't delete the stored chat messages.") }
         assertTrue("the refused write is said", textShown("Couldn't delete the stored chat messages."))
@@ -255,7 +261,7 @@ class PhoneMessageStorageDeleteR99RoboTest : PhoneNavRoboBase() {
         reader.open(owned(id))
         until("the read before the delete is held at the server") { reached.count == 0L }
         toSettings()
-        assertTrue("Settings has a Delete chat messages action", exists("delete_chat_messages"))
+        assertTrue("Settings has the saved chats entry", exists("manage_saved_chats"))
         deleteConfirmed()
         await(20_000) { textShown("Chat messages stored on this phone were deleted.") }
         assertTrue(textShown("Chat messages stored on this phone were deleted."))

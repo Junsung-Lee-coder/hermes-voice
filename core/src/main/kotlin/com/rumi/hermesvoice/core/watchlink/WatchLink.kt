@@ -72,6 +72,9 @@ object WatchLinkPaths {
     const val DIAG_REQUEST_V2 = "/hv/v1/diag/request2"
     const val DIAG_REQUEST_V3 = "/hv/v1/diag/request3"
     const val DIAG_RESPONSE = "/hv/v1/diag/response"
+    /** Phone → Watch: delete the Watch's saved chats ([StorageDeleteRequest]); Watch → Phone: [StorageDeleteResult]. */
+    const val STORAGE_DELETE = "/hv/v1/storage/delete"
+    const val STORAGE_RESULT = "/hv/v1/storage/result"
     const val NAVIGATE = "/hv/v1/navigate"
 
     /** Phone → Watch: a final answer for this Watch arrived without audio; the Watch shows its own alert ([ReplyAlertMessage]). */

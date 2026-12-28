@@ -22,8 +22,6 @@ import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -38,9 +36,6 @@ import androidx.compose.runtime.key
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.staticCompositionLocalOf
-import androidx.compose.ui.window.Dialog
-import androidx.compose.ui.window.DialogProperties
-import kotlinx.coroutines.CancellationException
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
@@ -60,6 +55,8 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.CustomAccessibilityAction
 import androidx.compose.ui.semantics.customActions
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.semantics.paneTitle
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -423,10 +420,17 @@ private fun ChatSurfaceContent(
     }
 }
 
+/** The selector's chips: compact, so that more conversations fit, and as tall as the system's font size needs. */
+@Composable
+private fun selectorChipHeight(): Dp = with(LocalDensity.current) { MaterialTheme.typography.button.lineHeight.toDp() + 10.dp }.coerceAtLeast(32.dp)
+
+private val SelectorChipPadding = PaddingValues(horizontal = 14.dp, vertical = 4.dp)
+
 /**
- * App-owned active conversations; tapping one opens it in chat. Only the list, its load error with Retry and the empty-list placeholder
- * are drawn (no refresh or cache prose, no settings or log controls); R111 (Watch104) adds one Storage entry below the conversations
- * for this Watch's own saved chats ([onDeleteStoredChats], [StorageEntry]). [talkStatus] is the one status line over its bottom.
+ * App-owned active conversations; tapping one opens it in chat. The two fixed readers share the first row, so that more conversations fit
+ * on the first screen. Only the list, its load error with Retry and the empty-list placeholder are drawn (no refresh or cache prose, no
+ * settings, storage or log controls); a save this Watch's disk refused ([WatchApp.storageFailed]) is said at the end of the list.
+ * [talkStatus] is the one status line over its bottom.
  */
 @Composable
 fun SessionsSurface(
@@ -437,44 +441,49 @@ fun SessionsSurface(
     onRefresh: () -> Unit,
     onScrollStep: () -> Unit,
     onSelectFixed: (FixedReader) -> Unit = {},
-    /** R111 (Watch104): deletes this Watch's stored chat messages (true when deleted); null draws no Storage entry. */
-    onDeleteStoredChats: (suspend () -> Boolean)? = null,
     talkStatus: @Composable () -> Unit = {},
 ) {
     val listState = rememberLazyListState()
     var covered by remember { mutableIntStateOf(0) }
+    val saveFailed = (LocalContext.current.applicationContext as? WatchApp)?.storageFailed?.collectAsState()?.value == true
+    val screen = LocalConfiguration.current
+    val chip = selectorChipHeight()
+    val name = tr("Conversations")
     Box(Modifier.fillMaxSize()) {
         LazyColumn(
-            Modifier.fillMaxSize().rotaryScroll(listState, focusRequester, onScrollStep).testTag("session_list"),
+            Modifier.fillMaxSize().rotaryScroll(listState, focusRequester, onScrollStep).semantics { paneTitle = name }.testTag("session_list"),
             state = listState,
-            contentPadding = PaddingValues(start = 12.dp, end = 12.dp, top = 26.dp, bottom = maxOf(40.dp, with(LocalDensity.current) { covered.toDp() })),
+            // The first row starts where a round screen is wide enough for it.
+            contentPadding = PaddingValues(start = (screen.screenWidthDp * 0.095f).dp, end = (screen.screenWidthDp * 0.095f).dp, top = (screen.screenHeightDp * 0.16f).dp,
+                bottom = maxOf(40.dp, with(LocalDensity.current) { covered.toDp() })),
             verticalArrangement = Arrangement.spacedBy(4.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
-            item(key = "header") {
-                Text("Conversations", style = MaterialTheme.typography.title3, color = MaterialTheme.colors.onBackground)
-            }
-            items(FixedReader.entries, key = { "fixed_" + it.wire }) { reader ->
-                Chip(
-                    onClick = { onSelectFixed(reader) },
-                    label = { Text(reader.title, maxLines = 1, overflow = TextOverflow.Ellipsis) },
-                    colors = ChipDefaults.secondaryChipColors(),
-                    modifier = Modifier.fillMaxWidth().testTag("session_fixed_" + reader.wire),
-                )
+            item(key = "fixed") {
+                Row(Modifier.fillMaxWidth().padding(horizontal = 6.dp), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    for (reader in FixedReader.entries) Chip(
+                        onClick = { onSelectFixed(reader) },
+                        label = { Text(tr(reader.title), Modifier.fillMaxWidth(), textAlign = TextAlign.Center, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                        colors = ChipDefaults.secondaryChipColors(),
+                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp),
+                        modifier = Modifier.weight(1f).height(chip).testTag("session_fixed_" + reader.wire),
+                    )
+                }
             }
             item(key = "fixed_divider") {
                 Box(Modifier.fillMaxWidth().padding(vertical = 2.dp).height(1.dp).background(MaterialTheme.colors.onSurfaceVariant.copy(alpha = 0.4f)).testTag("fixed_reader_divider"))
             }
-            item(key = "status") {
-                when (sessions.status) {
-                    LoadStatus.LOADING -> if (sessions.rows.isEmpty()) StatusText("Loading…")
-                    LoadStatus.OFFLINE, LoadStatus.ERROR -> Column(horizontalAlignment = Alignment.CenterHorizontally) {
+            // Only while it says something: an empty item would still take a gap of the list.
+            when (sessions.status) {
+                LoadStatus.LOADING -> if (sessions.rows.isEmpty()) item(key = "status") { StatusText("Loading…") }
+                LoadStatus.OFFLINE, LoadStatus.ERROR -> item(key = "status") {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
                         StatusText(readerErrorText(sessions.error), error = true)
-                        CompactChip(onClick = onRefresh, label = { Text("Retry") }, colors = ChipDefaults.secondaryChipColors())
+                        CompactChip(onClick = onRefresh, label = { Text(tr("Retry")) }, colors = ChipDefaults.secondaryChipColors())
                     }
-                    LoadStatus.READY -> if (sessions.rows.isEmpty()) StatusText("No conversations. Create one on the phone.")
-                    LoadStatus.IDLE -> Unit
                 }
+                LoadStatus.READY -> if (sessions.rows.isEmpty()) item(key = "status") { StatusText("No conversations. Create one on the phone.") }
+                LoadStatus.IDLE -> Unit
             }
             sessions.alertNotice?.let { note -> item(key = "alert_pending") { StatusText(note, error = true) } }
             items(sessions.rows, key = { it.id }) { row ->
@@ -483,90 +492,13 @@ fun SessionsSurface(
                     label = { Text(row.title, maxLines = 1, overflow = TextOverflow.Ellipsis,
                         fontWeight = if (row.unread) androidx.compose.ui.text.font.FontWeight.Bold else androidx.compose.ui.text.font.FontWeight.Normal) },
                     colors = if (row.id == selectedId) ChipDefaults.primaryChipColors() else ChipDefaults.secondaryChipColors(),
-                    modifier = Modifier.fillMaxWidth().testTag("session_${row.alias}"),
+                    contentPadding = SelectorChipPadding,
+                    modifier = Modifier.fillMaxWidth().height(chip).testTag("session_${row.alias}"),
                 )
             }
-            if (onDeleteStoredChats != null) item(key = "storage") { StorageEntry(onDeleteStoredChats) }
+            if (saveFailed) item(key = "save_failed") { StatusText(WatchApp.SAVE_FAILURE, error = true) }
         }
         BottomStatus(onCovered = { covered = it }, talkStatus)
-    }
-}
-
-/**
- * R111 (Owner94/95, Watch104): this Watch's own saved chats, the last item of the selector. A tap only asks ([StorageQuestion]); Delete
- * there removes this Watch's stored ordinary chat messages ([onDelete]); Cancel, Back and a refused write remove nothing, and the outcome
- * (deleted, or not) is said here. A press on the entry is never the whole-screen talk hold ([ownPress]); while a delete runs nothing
- * starts another. R124 (R121 F03): a write this Watch's disk refused is said on the same status line ([WatchApp.storageFailed]).
- */
-@Composable
-private fun StorageEntry(onDelete: suspend () -> Boolean) {
-    val scope = rememberCoroutineScope()
-    var asking by remember { mutableStateOf(false) }
-    var busy by remember { mutableStateOf(false) }
-    var outcome by remember { mutableStateOf<Boolean?>(null) }
-    val saveFailed = (LocalContext.current.applicationContext as? WatchApp)?.storageFailed?.collectAsState()?.value == true
-    Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
-        Box(Modifier.fillMaxWidth().padding(vertical = 4.dp).height(1.dp).background(MaterialTheme.colors.onSurfaceVariant.copy(alpha = 0.4f)))
-        CompactChip(
-            onClick = { if (!busy) { outcome = null; asking = true } },
-            enabled = !busy,
-            label = { Text("Storage", maxLines = 1) },
-            colors = ChipDefaults.primaryChipColors(),
-            modifier = Modifier.ownPress().testTag("watch_storage"),
-        )
-        when (outcome) {
-            true -> StatusText("Chat messages stored on this watch were deleted.")
-            false -> StatusText("Couldn't delete the saved chats. Try again.", error = true)
-            null -> if (saveFailed) StatusText(WatchApp.SAVE_FAILURE, error = true) else StatusText("Saved on this watch")
-        }
-    }
-    if (asking) StorageQuestion(busy, onCancel = { if (!busy) asking = false }, onDelete = {
-        if (!busy) {
-            busy = true
-            scope.launch {
-                val deleted = try { onDelete() } catch (cancelled: CancellationException) { throw cancelled } catch (_: Exception) { false }
-                outcome = deleted
-                busy = false
-                asking = false
-            }
-        }
-    })
-}
-
-/**
- * R111 (Watch104): the modal question before a delete, in its own full-screen window: no press on it reaches the main screen's talk
- * hold, swipe or lists, and Back is Cancel. Its body scrolls for large text; Cancel and Delete are separate full-height chips.
- */
-@Composable
-private fun StorageQuestion(busy: Boolean, onCancel: () -> Unit, onDelete: () -> Unit) {
-    Dialog(onDismissRequest = onCancel, properties = DialogProperties(dismissOnBackPress = true, dismissOnClickOutside = false, usePlatformDefaultWidth = false)) {
-        Box(Modifier.fillMaxSize().background(MaterialTheme.colors.background).testTag("watch_storage_question"), contentAlignment = Alignment.Center) {
-            Column(
-                Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 20.dp, vertical = 30.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                Text("Delete saved chats?", style = MaterialTheme.typography.title3, color = MaterialTheme.colors.onBackground, textAlign = TextAlign.Center)
-                for (line in listOf("This watch only.", "Live sessions and transcripts are kept.", "Phone and server chats stay."))
-                    Text(line, style = MaterialTheme.typography.body2, color = MaterialTheme.colors.onSurface, textAlign = TextAlign.Center)
-                Row(Modifier.fillMaxWidth().padding(top = 4.dp), horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally)) {
-                    Chip(
-                        onClick = onCancel,
-                        enabled = !busy,
-                        label = { Text("Cancel", maxLines = 1) },
-                        colors = ChipDefaults.primaryChipColors(),
-                        modifier = Modifier.weight(1f).testTag("watch_storage_cancel"),
-                    )
-                    Chip(
-                        onClick = onDelete,
-                        enabled = !busy,
-                        label = { Text(if (busy) "Deleting…" else "Delete", maxLines = 1) },
-                        colors = ChipDefaults.chipColors(backgroundColor = MaterialTheme.colors.error, contentColor = MaterialTheme.colors.onError),
-                        modifier = Modifier.weight(1f).testTag("watch_storage_delete"),
-                    )
-                }
-            }
-        }
     }
 }
 

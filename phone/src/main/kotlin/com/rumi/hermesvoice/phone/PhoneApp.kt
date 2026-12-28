@@ -78,6 +78,7 @@ import com.rumi.hermesvoice.core.notify.ReplyAlertLedger
 import com.rumi.hermesvoice.core.notify.ReplyAlerts
 import okhttp3.OkHttpClient
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -297,6 +298,20 @@ class PhoneApp : Application() {
         val replays = withContext(Dispatchers.IO) { purgeOrdinaryReplays() }
         val stores = recentBodies.clearAll()
         return stores && ledger && journals && replays
+    }
+
+    /** Asks the Watch to delete its own saved chats. A Watch that is not connected gets nothing, now or later. */
+    internal val watchStorage by lazy {
+        com.rumi.hermesvoice.core.watchlink.WatchStorageClient({ diagnostics.watchNode() }) { node, request ->
+            try {
+                com.google.android.gms.wearable.Wearable.getMessageClient(this)
+                    .sendMessage(node, com.rumi.hermesvoice.core.watchlink.WatchLinkPaths.STORAGE_DELETE, request).await()
+                true
+            } catch (error: com.google.android.gms.common.api.ApiException) {
+                if (error.statusCode != com.google.android.gms.wearable.WearableStatusCodes.TARGET_NODE_NOT_CONNECTED) throw error
+                false
+            }
+        }
     }
 
     /** C136 (A03): see [deleteChatMessages]. True when neither memory nor the replay file holds a reply's words any more. */

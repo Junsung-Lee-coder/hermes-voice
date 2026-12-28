@@ -256,8 +256,9 @@ class PhoneProvisionalSendsR102RoboTest : PhoneNavRoboBase() {
         systemBack()
         until("the conversation list is shown") { exists("settings_button") }
         rule.onNodeWithTag("settings_button").performClick(); settle()
-        assertTrue("Settings has a Delete chat messages action", exists("delete_chat_messages"))
-        rule.onNodeWithTag("delete_chat_messages").performScrollTo().performClick(); settle()
+        assertTrue("Settings has the saved chats entry", exists("manage_saved_chats"))
+        rule.onNodeWithTag("manage_saved_chats").performScrollTo().performClick(); settle()
+        rule.onNodeWithTag("saved_chats_phone").performScrollTo().performClick(); settle()
         rule.onNodeWithTag("delete_chat_messages_confirm").performScrollTo().performClick(); settle()
         await(20_000) { textShown("Chat messages stored on this phone were deleted.") }
         assertTrue(textShown("Chat messages stored on this phone were deleted."))

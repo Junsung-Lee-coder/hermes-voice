@@ -107,7 +107,22 @@ data class FixedReaderUi(
     }
 }
 
+/** How a delete of saved chats ended, in the words the page shows. */
+enum class SavedChatsOutcome(val text: String, val deleted: Boolean = false) {
+    PHONE_DELETED("Chat messages stored on this phone were deleted.", true),
+    PHONE_FAILED("Couldn't delete the stored chat messages. Check device storage and try again."),
+    WATCH_DELETED("Chat messages stored on the watch were deleted.", true),
+    WATCH_FAILED("The watch couldn't delete its saved chats. Try again."),
+    WATCH_UNREACHABLE("Watch app not reachable. Nothing was deleted."),
+    WATCH_UNCONFIRMED("The watch didn't confirm the delete. Check the connection and try again."),
+}
+
+/** One device's part of the "Manage saved chats" page; kept here so that it outlives the page. */
+data class SavedChatsState(val working: Boolean = false, val outcome: SavedChatsOutcome? = null)
+
 data class PhoneUiState(
+    val phoneChats: SavedChatsState = SavedChatsState(),
+    val watchChats: SavedChatsState = SavedChatsState(),
     val dashboardUrl: String = "",
     val profile: String = "",
     val signedIn: Boolean = false,
@@ -1564,6 +1579,37 @@ class PhoneViewModel(application: Application) : AndroidViewModel(application), 
                 failure = s.failure?.takeUnless { line -> line.lines().any { it.startsWith("New chat:") } || line.contains(UNCONFIRMED_KEPT) })
         }
         return true
+    }
+
+    /** The page's confirmed delete of this phone's saved chats. */
+    fun deletePhoneChats() {
+        if (_state.value.phoneChats.working) return
+        _state.update { it.copy(phoneChats = SavedChatsState(working = true)) }
+        viewModelScope.launch {
+            val outcome = if (deleteChatMessages()) SavedChatsOutcome.PHONE_DELETED else SavedChatsOutcome.PHONE_FAILED
+            _state.update { it.copy(phoneChats = SavedChatsState(outcome = outcome)) }
+        }
+    }
+
+    /** The page's confirmed delete of the Watch's saved chats: the Watch does it and says so; this phone's own chats are not touched. */
+    fun deleteWatchChats() {
+        if (_state.value.watchChats.working) return
+        _state.update { it.copy(watchChats = SavedChatsState(working = true)) }
+        viewModelScope.launch {
+            val outcome = when (app.watchStorage.delete()) {
+                com.rumi.hermesvoice.core.watchlink.WatchStorageOutcome.DELETED -> SavedChatsOutcome.WATCH_DELETED
+                com.rumi.hermesvoice.core.watchlink.WatchStorageOutcome.FAILED -> SavedChatsOutcome.WATCH_FAILED
+                com.rumi.hermesvoice.core.watchlink.WatchStorageOutcome.UNREACHABLE -> SavedChatsOutcome.WATCH_UNREACHABLE
+                com.rumi.hermesvoice.core.watchlink.WatchStorageOutcome.UNCONFIRMED -> SavedChatsOutcome.WATCH_UNCONFIRMED
+            }
+            Log.i(TAG, "watch saved chats delete outcome=$outcome")
+            _state.update { it.copy(watchChats = SavedChatsState(outcome = outcome)) }
+        }
+    }
+
+    /** Leaving the page clears the outcomes it showed. A delete still running goes on, and its outcome waits for the next visit. */
+    fun leftSavedChats() = _state.update { s ->
+        s.copy(phoneChats = if (s.phoneChats.working) s.phoneChats else SavedChatsState(), watchChats = if (s.watchChats.working) s.watchChats else SavedChatsState())
     }
 
     private fun onSendAccepted(send: DispatchedSend) {

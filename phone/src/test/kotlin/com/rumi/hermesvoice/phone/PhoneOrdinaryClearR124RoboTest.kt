@@ -143,11 +143,12 @@ class PhoneOrdinaryClearR124RoboTest : PhoneNavRoboBase() {
         return sessions.javaClass.getDeclaredField("journal").also { it.isAccessible = true }.get(sessions) as TurnCreateJournal
     }
 
-    /** Settings > Delete chat messages > Delete, from the conversation list. */
+    /** Settings > Manage saved chats > Phone > Delete, from the conversation list. */
     private fun deleteFromSettings() {
         until("the conversation list is shown") { exists("settings_button") }
         rule.onNodeWithTag("settings_button").performClick(); settle()
-        rule.onNodeWithTag("delete_chat_messages").performScrollTo().performClick(); settle()
+        rule.onNodeWithTag("manage_saved_chats").performScrollTo().performClick(); settle()
+        rule.onNodeWithTag("saved_chats_phone").performScrollTo().performClick(); settle()
         rule.onNodeWithTag("delete_chat_messages_confirm").performScrollTo().performClick(); settle()
         until("the delete is said") { textShown("Chat messages stored on this phone were deleted.") }
     }

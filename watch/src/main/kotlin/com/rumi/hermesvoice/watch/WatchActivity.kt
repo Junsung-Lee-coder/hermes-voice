@@ -154,7 +154,6 @@ class WatchActivity : ComponentActivity() {
                     ) { TalkStatusLine(talk, listening, failure = owed?.detail ?: reader.sessions.alertNotice, live = live) }
                     else SessionsSurface(reader.sessions, reader.selectedSessionId, sessionsFocus,
                         onSelect = app::selectSession, onRefresh = app::loadSessions, onScrollStep = onScrollStep, onSelectFixed = app::openFixedReader,
-                        onDeleteStoredChats = app::deleteStoredChats,
                     ) { TalkStatusLine(talk, listening, failure = owed?.detail, live = live) }
                     // Bezel input goes to the list on screen; focus follows the surface.
                     LaunchedEffect(inChat, fixed != null) {
