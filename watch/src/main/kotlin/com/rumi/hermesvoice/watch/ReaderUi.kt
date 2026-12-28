@@ -469,7 +469,7 @@ fun SessionsSurface(
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
             item(key = "fixed") {
-                Row(Modifier.fillMaxWidth().padding(horizontal = 2.dp), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                Row(Modifier.fillMaxWidth().padding(horizontal = 5.dp), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                     for (reader in FixedReader.entries) Chip(
                         onClick = { onSelectFixed(reader) },
                         label = { FittingLabel(tr(reader.title)) },

@@ -233,9 +233,9 @@ class WatchFixedReaderR43RoboTest {
         // Its bottom edge, which starts after the chip's round end, is inside the round glass.
         val half = (chats[1].bottom - chats[1].top).value / 2; val down = chats[1].bottom.value + pitch - 101.5f
         assertTrue("the third one is not cut by the bezel", 101.5f - (chats[1].left.value + half) <= kotlin.math.sqrt(101.5f * 101.5f - down * down))
-        // The row's upper corners stay inside the round glass, half a chip below its top edge.
-        val y = 101.5f - (routing.top.value + (routing.bottom - routing.top).value / 2)
-        assertTrue("inside the circle", 101.5f - routing.left.value <= kotlin.math.sqrt(101.5f * 101.5f - y * y))
+        // The outer round corner of the row's first chip, at its middle (45 degrees), is inside the round glass.
+        val inset = (routing.bottom - routing.top).value / 2 * (1 - 0.7071f)
+        assertTrue("inside the circle", kotlin.math.hypot(101.5f - routing.left.value - inset, 101.5f - routing.top.value - inset) <= 101.5f)
     }
 
     /** ルーティング is the longest of the four languages' words for the two entries. */
