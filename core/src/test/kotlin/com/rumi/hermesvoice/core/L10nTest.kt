@@ -38,13 +38,14 @@ class L10nTest {
 
     @Test fun everyTranslatedLiteralIsInTheCatalog() {
         val known = L10nCatalog.rows.map { it.source }.toSet()
-        val call = Regex("""\btr\(\s*$literal""")
+        // StatusText translates what it is given, so its literals need a row like those of tr.
+        val call = Regex("""\b(?:tr|StatusText)\(\s*$literal""")
         val unknown = sources().flatMap { file -> call.findAll(file.readText()).map { unescape(it.groupValues[1]) }.filter { it !in known }.map { "${file.name}: $it" } }
         assertEquals(emptyList<String>(), unknown)
     }
 
     @Test fun noScreenTextIsDrawnUntranslated() {
-        val bare = Regex("""(?:\bText\(|\bStatusText\(|\bcontentDescription = |\bsetContentTitle\(|\bsetContentText\(|\baddAction\(0, ?|\bcreateChooser\(\w+, ?)$literal""")
+        val bare = Regex("""(?:\bText\(|\bcontentDescription = |\bsetContentTitle\(|\bsetContentText\(|\baddAction\(0, ?|\bcreateChooser\(\w+, ?)$literal""")
         val left = sources().flatMap { file ->
             bare.findAll(file.readText()).map { it.groupValues[1] }
                 .filter { text -> text.replace(Regex("""\$\{[^}]*\}|\$\w+"""), "").replace("Hermes Voice", "").any(Char::isLetter) }

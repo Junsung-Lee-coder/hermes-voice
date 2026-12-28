@@ -14,6 +14,7 @@ import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import com.rumi.hermesvoice.core.background.BackgroundText
 import com.rumi.hermesvoice.core.background.WatchVoiceStatus
+import com.rumi.hermesvoice.l10n.tr
 import java.util.UUID
 
 /**
@@ -167,8 +168,8 @@ class WatchVoiceService : Service() {
 
         fun createChannel(context: Context) {
             context.getSystemService(NotificationManager::class.java).createNotificationChannel(
-                NotificationChannel(CHANNEL, "Background operation", NotificationManager.IMPORTANCE_LOW).apply {
-                    description = "Shown while Hermes Voice listens or plays replies with the app closed"
+                NotificationChannel(CHANNEL, context.tr("Background operation"), NotificationManager.IMPORTANCE_LOW).apply {
+                    description = context.tr("Shown while Hermes Voice listens or plays replies with the app closed")
                 })
         }
 
@@ -181,20 +182,20 @@ class WatchVoiceService : Service() {
             return NotificationCompat.Builder(context, CHANNEL)
                 .setSmallIcon(R.drawable.ic_stat_voice)
                 .setContentTitle("Hermes Voice")
-                .setContentText(if (liveToken != null) WatchApp.from(context).live.mediaWords()
-                    else BackgroundText.watchNotification(status.session, status.loop) ?: "Stopped")
+                .setContentText(context.tr(if (liveToken != null) WatchApp.from(context).live.mediaWords()
+                    else BackgroundText.watchNotification(status.session, status.loop) ?: "Stopped"))
                 .setOngoing(true)
                 .setOnlyAlertOnce(true)
                 .setCategory(NotificationCompat.CATEGORY_SERVICE)
                 .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
                 .setContentIntent(open)
-                .addAction(0, "Stop", stop)
+                .addAction(0, context.tr("Stop"), stop)
                 .apply {
                     if (liveToken != null) {
                         val end = PendingIntent.getService(context, liveToken.hashCode(), Intent(context, WatchVoiceService::class.java)
                             .setAction(ACTION_END_LIVE).setData(liveActionData(liveToken))
                             .putExtra(EXTRA_LIVE_TOKEN, liveToken), PendingIntent.FLAG_IMMUTABLE)
-                        addAction(0, "End Live", end)
+                        addAction(0, context.tr("End Live"), end)
                     }
                 }
                 .build()

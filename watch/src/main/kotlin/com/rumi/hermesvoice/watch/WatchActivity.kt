@@ -41,6 +41,7 @@ import com.rumi.hermesvoice.core.watchlink.SwipeDirection
 import com.rumi.hermesvoice.core.watchlink.TurnTrigger
 import com.rumi.hermesvoice.core.watchlink.WatchPhase
 import com.rumi.hermesvoice.core.watchlink.WatchLinkPaths
+import com.rumi.hermesvoice.l10n.tr
 import java.io.File
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
@@ -141,12 +142,12 @@ class WatchActivity : ComponentActivity() {
                     liveEnabled = settings.watchLiveEnabled,
                 ) {
                     if (fixed != null) ChatSurface(
-                        title = fixed.kind.title, history = fixed.history, focusRequester = chatFocus, onOlder = app::loadFixedOlder, onRetry = app::refreshFixed,
+                        title = tr(fixed.kind.title), history = fixed.history, focusRequester = chatFocus, onOlder = app::loadFixedOlder, onRetry = app::refreshFixed,
                         onScrollStep = onScrollStep, followGrowth = true,
                         talkStatus = { TalkStatusLine(talk, listening, failure = owed?.detail, live = live) },
                     )
                     else if (inChat && history != null) ReceivedChatSurface(
-                        title = reader.sessions.rows.firstOrNull { it.id == history.sessionId }?.title ?: "Conversation",
+                        title = reader.sessions.rows.firstOrNull { it.id == history.sessionId }?.title ?: tr("Conversation"),
                         history = history, focusRequester = chatFocus, onOlder = app::loadOlder, onRetry = app::refreshSelected,
                         onScrollStep = onScrollStep,
                         onDisplayed = { app.contentDisplayed(history.sessionId, it) },

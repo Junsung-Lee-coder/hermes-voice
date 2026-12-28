@@ -7,6 +7,7 @@ import android.os.IBinder
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
+import com.rumi.hermesvoice.l10n.tr
 
 /** A separate Watch microphone/media lease, restarted by Android only in its resident role; does not retype or stop legacy background voice. */
 class WatchLiveVoiceService:Service(){
@@ -16,9 +17,9 @@ class WatchLiveVoiceService:Service(){
     /** Entered the foreground with the microphone type, from the visible app. No capture exists because of it. */
     @Volatile var microphoneHeld=false;private set
     private fun residentNotification():Notification{
-        getSystemService(NotificationManager::class.java).createNotificationChannel(NotificationChannel("live_call","Live voice call",NotificationManager.IMPORTANCE_LOW))
+        getSystemService(NotificationManager::class.java).createNotificationChannel(NotificationChannel("live_call",tr("Live voice call"),NotificationManager.IMPORTANCE_LOW))
         val open=PendingIntent.getActivity(this,49,Intent(this,WatchActivity::class.java),PendingIntent.FLAG_IMMUTABLE)
-        return NotificationCompat.Builder(this,"live_call").setSmallIcon(R.drawable.ic_stat_voice).setContentTitle("Hermes Voice · Live on").setContentText("Ready for replies · no call or microphone until one is needed")
+        return NotificationCompat.Builder(this,"live_call").setSmallIcon(R.drawable.ic_stat_voice).setContentTitle(tr("Hermes Voice · Live on")).setContentText(tr("Ready for replies · no call or microphone until one is needed"))
             .setOngoing(true).setLocalOnly(true).setOnlyAlertOnce(true).setContentIntent(open).setCategory(NotificationCompat.CATEGORY_SERVICE).build()
     }
     /** What the foreground service last entered with. A resident refresh only adds to it, and keeps the words of a media that is up. */
@@ -35,13 +36,13 @@ class WatchLiveVoiceService:Service(){
     }.onFailure{Log.w(TAG,"resident foreground refused microphone=$microphone cause=${it.javaClass.simpleName}")}.isSuccess
     /** What the notification says and offers while [incoming]'s media is up. */
     private fun callNotification(incoming:Long):Notification{
-        getSystemService(NotificationManager::class.java).createNotificationChannel(NotificationChannel("live_call","Live voice call",NotificationManager.IMPORTANCE_LOW))
+        getSystemService(NotificationManager::class.java).createNotificationChannel(NotificationChannel("live_call",tr("Live voice call"),NotificationManager.IMPORTANCE_LOW))
         val stop=PendingIntent.getService(this,incoming.hashCode(),Intent(this,WatchLiveVoiceService::class.java).setAction("end")
             .setData(android.net.Uri.parse("hermesvoice://watch-live/$incoming")).putExtra("generation",incoming),PendingIntent.FLAG_IMMUTABLE)
         val open=PendingIntent.getActivity(this,49,Intent(this,WatchActivity::class.java),PendingIntent.FLAG_IMMUTABLE)
         return NotificationCompat.Builder(this,"live_call").setSmallIcon(R.drawable.ic_stat_voice)
-            .setContentTitle("Hermes Voice · Watch Live").setContentText(WatchApp.from(this).live.mediaWords())
-            .setOngoing(true).setOnlyAlertOnce(true).setContentIntent(open).addAction(0,"End Live",stop).setCategory(NotificationCompat.CATEGORY_SERVICE).build()
+            .setContentTitle(tr("Hermes Voice · Watch Live")).setContentText(tr(WatchApp.from(this).live.mediaWords()))
+            .setOngoing(true).setOnlyAlertOnce(true).setContentIntent(open).addAction(0,tr("End Live"),stop).setCategory(NotificationCompat.CATEGORY_SERVICE).build()
     }
     private fun show(notification:Notification){lastNotification=notification;runCatching{getSystemService(NotificationManager::class.java).notify(49,notification)}}
     /** Stops a start only if nothing here is still valid: a late or refused request says nothing about a resident or a newer media's owner. */

@@ -83,6 +83,7 @@ import com.rumi.hermesvoice.core.watchlink.SwipeDirection
 import com.rumi.hermesvoice.core.watchlink.SwipeTracker
 import com.rumi.hermesvoice.core.watchlink.WatchPhase
 import com.rumi.hermesvoice.core.watchlink.WatchTalkState
+import com.rumi.hermesvoice.l10n.tr
 import kotlin.math.roundToInt
 import kotlin.math.sqrt
 import kotlinx.coroutines.launch
@@ -222,10 +223,10 @@ fun ReaderRoot(
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
     val actionLabel = when {
-        recording -> "Stop recording and send"
-        live != null && (live.active || live.pending) -> "End Watch Live · ${live.status}"
-        liveEnabled -> "Start Watch Live"
-        else -> "Start recording"
+        recording -> tr("Stop recording and send")
+        live != null && (live.active || live.pending) -> tr("End Watch Live · {0:t}", live.status)
+        liveEnabled -> tr("Start Watch Live")
+        else -> tr("Start recording")
     }
     Box(
         modifier.fillMaxSize().background(MaterialTheme.colors.background)
@@ -270,7 +271,8 @@ private fun Bubble(message: ReaderMessageRow) {
                 .testTag(if (message.sent) "bubble_sent" else "bubble_received"),
         ) {
             val color = if (message.sent) OnSentBubble else OnReceivedBubble
-            val shown = remember(message.text, message.truncated, color) { watchMessageText(message.text, message.truncated, color.copy(alpha = 0.18f)) }
+            val more = tr("(more on phone)")
+            val shown = remember(message.text, message.truncated, color, more) { watchMessageText(message.text, message.truncated, color.copy(alpha = 0.18f), more) }
             Text(shown, color = color, style = MaterialTheme.typography.caption2)
         }
     }
@@ -287,9 +289,10 @@ fun readerErrorText(error: String?): String = when (error) {
     else -> "Could not load"
 }
 
+/** App text only: it is given in English and translated here. */
 @Composable
 private fun StatusText(text: String, error: Boolean = false) {
-    Text(text, Modifier.fillMaxWidth().padding(vertical = 4.dp), textAlign = TextAlign.Center,
+    Text(tr(text), Modifier.fillMaxWidth().padding(vertical = 4.dp), textAlign = TextAlign.Center,
         color = if (error) MaterialTheme.colors.error else MaterialTheme.colors.onSurfaceVariant,
         style = MaterialTheme.typography.caption3)
 }
@@ -397,7 +400,7 @@ private fun ChatSurfaceContent(
                     // R124 (R121 F10): older rows load past the in-memory bound too (the app slides its window), so the same chip is offered.
                     when {
                         history.loadingOlder -> StatusText("Loading older…")
-                        history.hasOlder -> CompactChip(onClick = onOlder, label = { Text("Load older") },
+                        history.hasOlder -> CompactChip(onClick = onOlder, label = { Text(tr("Load older")) },
                             colors = ChipDefaults.secondaryChipColors(), modifier = Modifier.testTag("load_older"))
                     }
                 }
@@ -410,7 +413,7 @@ private fun ChatSurfaceContent(
                     history.status == LoadStatus.OFFLINE || history.status == LoadStatus.ERROR -> Column(horizontalAlignment = Alignment.CenterHorizontally,
                         modifier = Modifier.fillMaxWidth()) {
                         StatusText(readerErrorText(history.error), error = true)
-                        CompactChip(onClick = onRetry, label = { Text("Retry") }, colors = ChipDefaults.secondaryChipColors())
+                        CompactChip(onClick = onRetry, label = { Text(tr("Retry")) }, colors = ChipDefaults.secondaryChipColors())
                     }
                     ids.isEmpty() && history.status == LoadStatus.READY -> StatusText("No messages yet")
                 }
@@ -635,7 +638,7 @@ fun TalkStatusLine(talk: WatchTalkState, wakeListening: Boolean, failure: String
         shown = true
     }
     val whole = !recording && (line == billing || WatchTalkState.isRetainedFailure(line))
-    Text(line,
+    Text(tr(line),
         // Whole notices stand over the list, not only over its end: nothing shows through or under them.
         Modifier.background(if (whole) MaterialTheme.colors.background else Color(0xCC000000), RoundedCornerShape(8.dp))
             .then(if (whole) Modifier.clearOfRoundEdge() else Modifier).padding(horizontal = 6.dp, vertical = 2.dp).testTag("talk_status"),
