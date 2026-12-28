@@ -16,7 +16,7 @@
 
 Hermes Voice is an experimental Android app with a Wear OS companion. The Phone signs in to a compatible [Hermes](#what-the-dashboard-must-provide) dashboard and shows the conversations the app creates, plus existing Hermes sessions that were marked for it. The Watch records on the watch itself, reads those conversations and plays replies. It relies on the paired Phone to relay its requests and never connects to Hermes directly.
 
-This source is **version 99** (Phone `0.1.74-live-dev`, Watch `0.1.67-live-dev`).
+This source is **version 100** (Phone `0.1.75-live-dev`, Watch `0.1.68-live-dev`).
 
 ## Features
 
@@ -157,7 +157,7 @@ If the last message this Phone delivered was typed, replies are not brought into
 ## Data and diagnostics
 
 - **Sign-in.** The token is stored with an Android Keystore key, excluded from backup and device transfer, and bound to one dashboard URL and profile. **Sign out** forgets it; your conversations stay on the dashboard.
-- **Messages.** Each device keeps the messages it received until you delete them: **Delete chat messages…** in the Phone's Settings, **Storage** on the Watch. Neither changes the dashboard or removes Live transcripts.
+- **Messages.** Each device keeps the messages it received until you delete them: **Manage saved chats** in the Phone's Settings has one button for the Phone and one for the Watch. Neither changes the dashboard or removes Live transcripts.
 - **Share diagnostics.** Each device keeps technical events for 24 hours, at most 256. They contain no audio, message text or names, and nothing is sent unless you tap **Share diagnostics…** and choose where.
 - **Field trace.** Debug builds also keep device, audio route, playback and Live setup events for up to seven days, about 4 MB per device, without speech or message text. The trace never leaves the device on its own. To read the newest part over USB debugging:
 
@@ -169,7 +169,7 @@ adb exec-out run-as com.rumi.hermesvoice cat no_backup/field-trace/trace-0.jsonl
 
 | Item | Version |
 | --- | --- |
-| App | `versionCode` 99; Phone `0.1.74-live-dev`, Watch `0.1.67-live-dev` |
+| App | `versionCode` 100; Phone `0.1.75-live-dev`, Watch `0.1.68-live-dev` |
 | JDK | 17 |
 | Kotlin | 1.9.22 |
 | Android Gradle Plugin | 8.13.2 |
