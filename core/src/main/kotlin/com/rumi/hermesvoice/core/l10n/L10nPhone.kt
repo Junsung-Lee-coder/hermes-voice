@@ -41,7 +41,7 @@ internal object L10nPhone {
             "このスマートフォンからHermesのサインイン情報を削除します。会話はダッシュボードに残ります。",
             "此手机将清除 Hermes 登录信息。你的对话仍保留在仪表板上。"),
         L10nRow("Dashboard URL (https, or http to loopback/Tailscale)", "대시보드 URL(https, 루프백/Tailscale은 http 가능)",
-            "ダッシュボードURL（https、ループバック/Tailscaleはhttpも可）", "仪表板 URL（https；回环地址/Tailscale 可用 http）"),
+            "URL（https、ループバック/Tailscaleはhttp可）", "仪表板 URL（https；回环地址/Tailscale 可用 http）"),
         L10nRow("Profile (optional)", "프로필(선택 사항)", "プロファイル（任意）", "配置文件（可选）"),
         L10nRow("Save", "저장", "保存", "保存"),
         L10nRow("Cancel", "취소", "キャンセル", "取消"),

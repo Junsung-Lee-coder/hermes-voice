@@ -238,6 +238,21 @@ class WatchFixedReaderR43RoboTest {
         assertTrue("inside the circle", 101.5f - routing.left.value <= kotlin.math.sqrt(101.5f * 101.5f - y * y))
     }
 
+    /** ルーティング is the longest of the four languages' words for the two entries. */
+    @Test @Config(sdk = [34], shadows = [RecordingVibratorShadow::class], qualifiers = "ja-w203dp-h203dp-small-notlong-round-watch-340dpi")
+    fun W01d_theLongestWordIsDrawnWholeInHalfARow() {
+        launch()
+        fun label(node: SemanticsNode): SemanticsNode? = node.takeIf { it.config.getOrNull(SemanticsProperties.Text) != null } ?: node.children.firstNotNullOfOrNull(::label)
+        for ((tag, word) in listOf("session_fixed_routing" to "ルーティング", "session_fixed_live" to "Live")) {
+            compose.waitForIdle()
+            val node = label(compose.onNodeWithTag(tag, useUnmergedTree = true).fetchSemanticsNode())!!
+            val results = mutableListOf<androidx.compose.ui.text.TextLayoutResult>()
+            node.config[androidx.compose.ui.semantics.SemanticsActions.GetTextLayoutResult].action!!.invoke(results)
+            assertEquals(word, results.single().layoutInput.text.text)
+            assertFalse("$word is not cut", results.single().isLineEllipsized(0))
+        }
+    }
+
     @Test @Config(sdk = [34], shadows = [RecordingVibratorShadow::class], qualifiers = "w203dp-h203dp-small-notlong-round-watch-340dpi")
     fun W01c_largeTextGrowsTheChipsInsteadOfBeingCut() {
         RuntimeEnvironment.setFontScale(1.6f)

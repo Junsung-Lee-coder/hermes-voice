@@ -424,6 +424,15 @@ private fun ChatSurfaceContent(
 @Composable
 private fun selectorChipHeight(): Dp = with(LocalDensity.current) { MaterialTheme.typography.button.lineHeight.toDp() + 10.dp }.coerceAtLeast(30.dp)
 
+/** One centred line that gets smaller, instead of losing its end, when the language's word is too long for half a row. */
+@Composable
+private fun FittingLabel(text: String) {
+    val full = MaterialTheme.typography.button.fontSize
+    var size by remember(text, full) { mutableStateOf(full) }
+    Text(text, Modifier.fillMaxWidth(), fontSize = size, textAlign = TextAlign.Center, maxLines = 1, overflow = TextOverflow.Ellipsis,
+        onTextLayout = { if (it.isLineEllipsized(0) && size > full * 0.6f) size *= 0.95f })
+}
+
 private val SelectorChipPadding = PaddingValues(horizontal = 14.dp, vertical = 4.dp)
 
 /**
@@ -460,12 +469,12 @@ fun SessionsSurface(
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
             item(key = "fixed") {
-                Row(Modifier.fillMaxWidth().padding(horizontal = 6.dp), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                Row(Modifier.fillMaxWidth().padding(horizontal = 2.dp), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                     for (reader in FixedReader.entries) Chip(
                         onClick = { onSelectFixed(reader) },
-                        label = { Text(tr(reader.title), Modifier.fillMaxWidth(), textAlign = TextAlign.Center, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                        label = { FittingLabel(tr(reader.title)) },
                         colors = ChipDefaults.secondaryChipColors(),
-                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp),
+                        contentPadding = PaddingValues(4.dp),
                         modifier = Modifier.weight(1f).height(chip).testTag("session_fixed_" + reader.wire),
                     )
                 }
