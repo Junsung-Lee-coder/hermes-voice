@@ -135,7 +135,11 @@ class WatchLiveVoiceRuntime(private val app:WatchApp,private val phone:suspend()
     /** Live ON is this device's notification-backed resident service too: a media's end leaves it, and it starts no media or capture by itself. */
     internal fun syncResident(){
         val running=WatchLiveVoiceService.running
-        if(!app.settings.value.watchLiveEnabled){running?.residentReleased();return}
+        if(!app.settings.value.watchLiveEnabled){
+            running?.residentReleased()
+            if(mutable.value.status==RESIDENT_REFUSED_STATUS)mutable.value=mutable.value.copy(status="Watch Live")
+            return
+        }
         if(!app.phoneSignedIn){running?.residentReleased();if(mediaId==null)mutable.value=mutable.value.copy(status=SIGN_IN_STATUS);return}
         // Visibility decides only the microphone type, which Android refuses to add from the background. The resident itself is always asked for; a refusal is said, and the next visit or setting change asks again.
         val microphone=app.isInForeground&&app.checkSelfPermission(Manifest.permission.RECORD_AUDIO)==PackageManager.PERMISSION_GRANTED
@@ -143,12 +147,13 @@ class WatchLiveVoiceRuntime(private val app:WatchApp,private val phone:suspend()
         try{ContextCompat.startForegroundService(app,WatchLiveVoiceService.resident(app,microphone))}
         catch(error:Exception){
             Log.w(TAG,"resident start refused cause=${error.javaClass.simpleName}")
-            if(mediaId==null)mutable.value=mutable.value.copy(status="Live is on, but Android refused its notification service; opening the app tries again")
+            if(mediaId==null)mutable.value=mutable.value.copy(status=RESIDENT_REFUSED_STATUS)
         }
     }
+    /** The resident is in the foreground: the last media's end line, or an earlier refusal of this service, no longer describes it. */
     internal fun residentStarted() {
         if (residentWanted() && mediaId == null && !awaitingMedia && !mutable.value.active && !mutable.value.pending &&
-            mutable.value.status == "Watch Live ended; Hermes work continues") {
+            (mutable.value.status == "Watch Live ended; Hermes work continues" || mutable.value.status == RESIDENT_REFUSED_STATUS)) {
             mutable.value = mutable.value.copy(status = "Watch Live")
         }
     }
@@ -737,6 +742,7 @@ class WatchLiveVoiceRuntime(private val app:WatchApp,private val phone:suspend()
         const val COMMAND=WatchLinkPaths.LIVE_CONTROL;const val STATUS=WatchLinkPaths.LIVE_STATUS
         private const val LISTEN_ONLY_STATUS="Late reply playback · microphone off"
         private const val SIGN_IN_STATUS="Sign in on Phone to use Watch Live"
+        private const val RESIDENT_REFUSED_STATUS="Live is on, but Android refused its notification service; opening the app tries again"
         /** Phone ends that say nothing about delegated work: the control stays so that work can reopen this Watch. Every other end takes it back. */
         private val WORK_KEEPING_ENDS=setOf("hangup","idle","cap","provider","handoff")
     }

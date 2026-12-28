@@ -82,6 +82,37 @@ class R22WatchResidentRestoreRoboTest {
         assertTrue("not pretended: ${live.state.value.status}",live.state.value.status.contains("notification service"))
         assertNull(WatchLiveVoiceService.running)
     }
+    private fun refusedInANewProcess(){
+        mockkStatic(ContextCompat::class)
+        every{ContextCompat.startForegroundService(any(),any())}throws IllegalStateException("synthetic background refusal")
+        app.onCreate();idle()
+        assertTrue("stated: ${live.state.value.status}",live.state.value.status.contains("notification service"))
+        unmockkStatic(ContextCompat::class);drain();intents.clear()
+    }
+    /** Seen on a watch with v100: refused in Application.onCreate, allowed 0.3 s later while still hidden. */
+    @Test fun aRefusalEndsWhenAHiddenRetryBringsTheResidentUp(){
+        refusedInANewProcess()
+        live.settingsChanged();idle()
+        val retry=residentIntent()
+        assertNotNull("the next setting asks again",retry);assertFalse(retry!!.getBooleanExtra("microphone",true))
+        assertTrue("asking alone is not a start",live.state.value.status.contains("notification service"))
+        val service=Robolectric.buildService(WatchLiveVoiceService::class.java,retry).create().startCommand(0,1).get()
+        assertTrue(service.resident)
+        assertEquals("Watch Live",live.state.value.status)
+    }
+    @Test fun aRefusalEndsWhenLiveIsSwitchedOff(){
+        refusedInANewProcess()
+        settings(on=false)
+        assertEquals("Watch Live",live.state.value.status)
+    }
+    @Test fun aServiceThatCannotEnterTheForegroundKeepsTheRefusal(){
+        refusedInANewProcess()
+        mockkStatic(androidx.core.app.ServiceCompat::class)
+        every{androidx.core.app.ServiceCompat.startForeground(any(),any(),any(),any())}throws SecurityException("synthetic refusal")
+        val service=resident()
+        assertFalse(service.resident)
+        assertTrue(live.state.value.status,live.state.value.status.contains("notification service"))
+    }
     @Test fun G_aNewProcessWithLiveOffAsksForNothing(){
         settings(on=false);drain();intents.clear()
         app.onCreate();idle()

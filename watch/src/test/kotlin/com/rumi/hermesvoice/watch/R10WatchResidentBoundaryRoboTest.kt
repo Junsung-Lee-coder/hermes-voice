@@ -135,7 +135,7 @@ class R10WatchResidentBoundaryRoboTest {
         assertNotNull("the next visit tries again",intent)
         val retry = Robolectric.buildService(WatchLiveVoiceService::class.java, intent!!).create().startCommand(0, 1).get()
         assertTrue(retry.resident)
-        assertTrue(live.state.value.status,live.state.value.status.contains("notification service"))
+        assertEquals("the retry worked, so the refusal is over","Watch Live",live.state.value.status)
     }
 
     // R10-02: a service an ordinary media admitted takes up the enabled resident role.

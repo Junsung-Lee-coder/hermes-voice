@@ -192,7 +192,10 @@ class R10ResidentBoundaryRoboTest : PhoneRoboBase() {
         assertNull(PhoneLiveVoiceService.running)
         unmockkStatic(ContextCompat::class)
         app.onActivityStarted(); settle()
-        assertNotNull("the next visit tries again", residentIntent())
+        val intent = residentIntent()
+        assertNotNull("the next visit tries again", intent)
+        assertTrue(Robolectric.buildService(PhoneLiveVoiceService::class.java, intent!!).create().startCommand(0, 1).get().resident)
+        assertEquals("the retry worked, so the refusal is over", "", app.live.state.value.status)
     }
 
     // R10-02: a service an ordinary call admitted takes up the enabled resident role.

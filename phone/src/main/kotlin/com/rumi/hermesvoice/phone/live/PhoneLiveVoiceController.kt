@@ -530,15 +530,21 @@ class PhoneLiveVoiceController(private val app: PhoneApp) {
     internal fun residentWanted(): Boolean = app.bodyScope() != null && app.settings.watchSettings().let { it.phoneLiveEnabled || it.watchLiveEnabled }
     internal fun syncResident() {
         val running = PhoneLiveVoiceService.running
-        if (!residentWanted()) { running?.residentReleased(); return }
+        if (!residentWanted()) { running?.residentReleased(); residentRefusalOver(); return }
         // Visibility decides only the microphone type, which Android refuses to add from the background. The resident itself is always asked for; a refusal is said, and the next visit or setting change asks again.
         val microphone = app.activityVisible && ContextCompat.checkSelfPermission(app, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
-        if (running?.resident == true && (running.microphoneHeld || !microphone)) return
+        if (running?.resident == true && (running.microphoneHeld || !microphone)) { residentRefusalOver(); return }
         try { ContextCompat.startForegroundService(app, PhoneLiveVoiceService.resident(app, microphone)) }
         catch (error: Exception) {
             Log.w(PHONE_LIVE_TAG, "resident start refused cause=${error.javaClass.simpleName}")
-            continuationPending("Live is on, but Android refused its notification service; opening the app tries again")
+            continuationPending(RESIDENT_REFUSED)
         }
+    }
+    /** The resident is in the foreground, or no longer wanted: an earlier refusal of it is withdrawn. Any other words stay. */
+    internal fun residentRefusalOver() {
+        if (active) return
+        if (endMessage == RESIDENT_REFUSED) endMessage = ""
+        mutable.update { if (it.status.startsWith(RESIDENT_REFUSED)) it.copy(status = "") else it }
     }
     /** Main-thread consumers reconcile the latest suppression before any queued packet can leave.
      * Pending admission holds, but does not consume, voice debt; positive TEXT retires unsent
@@ -3766,6 +3772,7 @@ class PhoneLiveVoiceController(private val app: PhoneApp) {
         const val AUTH_KIND = "auth"
         const val AUTH_ENDED = "Live sign-in needs attention; nothing new was submitted and saved replies stay here"
         const val LISTEN_ONLY_STATUS = "Late reply playback · microphone off"
+        const val RESIDENT_REFUSED = "Live is on, but Android refused its notification service; opening the app tries again"
         const val FEED_SETTLE_MS = 1500L
         val FEED_BACKOFF_MS = longArrayOf(1_000, 2_000, 5_000, 15_000, 30_000)
         /** [DiagCode.LIVE_ENDED]'s fixed end kinds, by index; any other is the next index. */

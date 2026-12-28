@@ -48,6 +48,7 @@ class PhoneLiveVoiceService:Service(){
         heldTypes=type;lastNotification=notification;resident=true;microphoneHeld=microphoneHeld||microphone;running=this
         // Only Live's resident may be keeping this process: its bounded look at the session history runs too.
         PhoneApp.from(this).finalRecovery.start()
+        PhoneApp.from(this).live.residentRefusalOver()
         Log.i(TAG,"resident foreground microphone=$microphoneHeld")
     }.onFailure{Log.w(TAG,"resident foreground refused microphone=$microphone cause=${it.javaClass.simpleName}")}.isSuccess
     /** What the notification says and offers while [incoming]'s call is up. */

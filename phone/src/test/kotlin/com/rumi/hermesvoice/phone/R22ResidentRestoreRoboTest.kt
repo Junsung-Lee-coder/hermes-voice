@@ -21,6 +21,7 @@ import io.mockk.coEvery
 import io.mockk.every
 import io.mockk.mockk
 import io.mockk.mockkStatic
+import io.mockk.unmockkStatic
 import java.util.Collections
 import kotlinx.coroutines.launch
 import org.json.JSONArray
@@ -113,6 +114,36 @@ class R22ResidentRestoreRoboTest : PhoneRoboBase() {
         app.onCreate()
         assertTrue("stated: ${app.live.state.value.status}", await { app.live.state.value.status.contains("notification service") })
         assertNull(PhoneLiveVoiceService.running); assertEquals(0, media.size)
+    }
+    private fun refusedInANewProcess() {
+        mockkStatic(ContextCompat::class)
+        every { ContextCompat.startForegroundService(any(), any()) } throws IllegalStateException("synthetic background refusal")
+        app.onCreate()
+        assertTrue("stated: ${app.live.state.value.status}", await { app.live.state.value.status.contains("notification service") })
+        unmockkStatic(ContextCompat::class); drain(); intents.clear()
+    }
+    /** Seen on a phone with v100: refused in Application.onCreate, allowed 0.7 s later. */
+    @Test fun aRefusalEndsWhenTheRetryBringsTheResidentUp() {
+        refusedInANewProcess()
+        app.live.syncResident(); settle()
+        val retry = residentIntent()
+        assertNotNull("asked again", retry)
+        assertTrue("asking alone is not a start", app.live.state.value.status.contains("notification service"))
+        val service = Robolectric.buildService(PhoneLiveVoiceService::class.java, retry!!).create().startCommand(0, 1).get()
+        assertTrue(service.resident)
+        assertEquals("", app.live.state.value.status)
+    }
+    @Test fun aRefusalEndsWhenLiveIsSwitchedOff() {
+        refusedInANewProcess()
+        app.settings.saveWatchSettings(WatchSettings(liveIdleSeconds = 60))
+        app.live.settingsChanged(); settle()
+        assertEquals("", app.live.state.value.status)
+    }
+    @Test fun aResidentStartLeavesOtherWordsAlone() {
+        val words = "Wake request is too long; open Live and restate the full request"
+        app.live.continuationPending(words)
+        assertTrue(resident().resident); app.live.syncResident(); settle()
+        assertEquals(words, app.live.state.value.status)
     }
     @Test fun G_aNewProcessWithLiveOffAsksForNothing() {
         app.settings.saveWatchSettings(WatchSettings(liveIdleSeconds = 60))
