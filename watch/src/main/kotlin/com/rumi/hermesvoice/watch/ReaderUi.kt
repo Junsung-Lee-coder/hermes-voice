@@ -7,6 +7,7 @@ import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.Column
@@ -455,15 +456,16 @@ fun SessionsSurface(
     val listState = rememberLazyListState()
     var covered by remember { mutableIntStateOf(0) }
     val saveFailed = (LocalContext.current.applicationContext as? WatchApp)?.storageFailed?.collectAsState()?.value == true
-    val screen = LocalConfiguration.current
     val chip = selectorChipHeight()
     val name = tr("Conversations")
-    Box(Modifier.fillMaxSize()) {
+    BoxWithConstraints(Modifier.fillMaxSize()) {
+        val side = maxWidth * 0.095f
+        val top = maxHeight * 0.14f
         LazyColumn(
             Modifier.fillMaxSize().rotaryScroll(listState, focusRequester, onScrollStep).semantics { paneTitle = name }.testTag("session_list"),
             state = listState,
             // The first row starts where a round screen is wide enough for it.
-            contentPadding = PaddingValues(start = (screen.screenWidthDp * 0.095f).dp, end = (screen.screenWidthDp * 0.095f).dp, top = (screen.screenHeightDp * 0.14f).dp,
+            contentPadding = PaddingValues(start = side, end = side, top = top,
                 bottom = maxOf(40.dp, with(LocalDensity.current) { covered.toDp() })),
             verticalArrangement = Arrangement.spacedBy(4.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
