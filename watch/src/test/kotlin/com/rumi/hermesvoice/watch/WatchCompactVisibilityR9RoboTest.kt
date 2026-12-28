@@ -96,7 +96,7 @@ class WatchCompactVisibilityR9RoboTest {
             val node=rule.onNodeWithTag("session_${row.alias}")
             val b=node.getBoundsInRoot()
             // Compact by design, so that three conversations fit under the Routing/Live row; the whole chip is the target.
-            assertTrue("32dp minimum",b.height.value >= 32f)
+            assertTrue("30dp minimum",b.height.value >= 30f)
             assertTrue("compact maximum",b.height.value <= 40f)
             assertTrue("full available width",b.width.value >= 150f)
             node.assertHasClickAction().performTouchInput { click() }

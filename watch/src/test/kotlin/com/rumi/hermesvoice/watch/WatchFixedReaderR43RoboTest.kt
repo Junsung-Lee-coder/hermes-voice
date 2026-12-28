@@ -230,6 +230,9 @@ class WatchFixedReaderR43RoboTest {
         val pitch = chats[1].top.value - chats[0].top.value
         assertTrue("a third conversation is whole on the first screen too", chats[1].bottom.value + pitch <= 203f)
         assertFalse("no heading takes a row", shows("Conversations"))
+        // Its bottom edge, which starts after the chip's round end, is inside the round glass.
+        val half = (chats[1].bottom - chats[1].top).value / 2; val down = chats[1].bottom.value + pitch - 101.5f
+        assertTrue("the third one is not cut by the bezel", 101.5f - (chats[1].left.value + half) <= kotlin.math.sqrt(101.5f * 101.5f - down * down))
         // The row's upper corners stay inside the round glass, half a chip below its top edge.
         val y = 101.5f - (routing.top.value + (routing.bottom - routing.top).value / 2)
         assertTrue("inside the circle", 101.5f - routing.left.value <= kotlin.math.sqrt(101.5f * 101.5f - y * y))

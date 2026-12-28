@@ -422,7 +422,7 @@ private fun ChatSurfaceContent(
 
 /** The selector's chips: compact, so that more conversations fit, and as tall as the system's font size needs. */
 @Composable
-private fun selectorChipHeight(): Dp = with(LocalDensity.current) { MaterialTheme.typography.button.lineHeight.toDp() + 10.dp }.coerceAtLeast(32.dp)
+private fun selectorChipHeight(): Dp = with(LocalDensity.current) { MaterialTheme.typography.button.lineHeight.toDp() + 10.dp }.coerceAtLeast(30.dp)
 
 private val SelectorChipPadding = PaddingValues(horizontal = 14.dp, vertical = 4.dp)
 
@@ -454,7 +454,7 @@ fun SessionsSurface(
             Modifier.fillMaxSize().rotaryScroll(listState, focusRequester, onScrollStep).semantics { paneTitle = name }.testTag("session_list"),
             state = listState,
             // The first row starts where a round screen is wide enough for it.
-            contentPadding = PaddingValues(start = (screen.screenWidthDp * 0.095f).dp, end = (screen.screenWidthDp * 0.095f).dp, top = (screen.screenHeightDp * 0.16f).dp,
+            contentPadding = PaddingValues(start = (screen.screenWidthDp * 0.095f).dp, end = (screen.screenWidthDp * 0.095f).dp, top = (screen.screenHeightDp * 0.14f).dp,
                 bottom = maxOf(40.dp, with(LocalDensity.current) { covered.toDp() })),
             verticalArrangement = Arrangement.spacedBy(4.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
