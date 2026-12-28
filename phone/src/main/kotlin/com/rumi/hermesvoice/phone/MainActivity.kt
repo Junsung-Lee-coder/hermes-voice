@@ -173,6 +173,7 @@ import com.rumi.hermesvoice.core.wake.WakeClaimPort
 import com.rumi.hermesvoice.core.wake.WakeBlock
 import com.rumi.hermesvoice.core.wake.WakeContract
 import com.rumi.hermesvoice.core.wake.WakeDevicePort
+import com.rumi.hermesvoice.l10n.tr
 
 class MainActivity : ComponentActivity() {
     /** Check keys delivered to this Activity before normal dispatch; physical headset delivery is OS-owned. */
@@ -573,7 +574,7 @@ private fun PhoneScreen(model: PhoneViewModel, recognizerAvailable: Boolean, onT
     val chatList = rememberSaveable(chatKey, saver = LazyListState.Saver) { LazyListState() }
     val chatFollow = rememberSaveable(chatKey, saver = ChatFollowSaver) { ChatFollow() }
     PhoneChrome(
-        title = (state.fixedReader?.kind?.title ?: state.selected?.title)?.takeIf { tab == Tab.CHAT } ?: "Hermes Voice",
+        title = (state.fixedReader?.kind?.title?.let { tr(it) } ?: state.selected?.title)?.takeIf { tab == Tab.CHAT } ?: "Hermes Voice",
         tab = tab,
         onBack = goBack,
         talkBar = if (!state.signedIn) null else ({
@@ -640,7 +641,7 @@ internal fun PhoneChrome(
                 navigationIcon = {
                     if (tab != Tab.CONVERSATIONS) {
                         IconButton(onClick = onBack, modifier = Modifier.size(48.dp).testTag("back_button")) {
-                            Icon(ComposerIcons.Back, contentDescription = "Back")
+                            Icon(ComposerIcons.Back, contentDescription = tr("Back"))
                         }
                     }
                 },
@@ -648,12 +649,12 @@ internal fun PhoneChrome(
                     if (tab == Tab.CONVERSATIONS) {
                         if (onNewConversation != null) {
                             IconButton(onClick = onNewConversation, modifier = Modifier.size(48.dp).testTag("new_conversation_button")) {
-                                Icon(ComposerIcons.Plus, contentDescription = "New conversation")
+                                Icon(ComposerIcons.Plus, contentDescription = tr("New conversation"))
                             }
                         }
                         if (onSettings != null) {
                             IconButton(onClick = onSettings, modifier = Modifier.size(48.dp).testTag("settings_button")) {
-                                Icon(ComposerIcons.Gear, contentDescription = "Settings")
+                                Icon(ComposerIcons.Gear, contentDescription = tr("Settings"))
                             }
                         }
                     }
@@ -693,7 +694,7 @@ internal fun TalkBar(
         ) {
             state.failure?.let { ActionFailure(it) }
             state.live.billingNotice?.let { notice ->
-                Text(notice, style = MaterialTheme.typography.labelMedium, textAlign = TextAlign.Center,
+                Text(tr(notice), style = MaterialTheme.typography.labelMedium, textAlign = TextAlign.Center,
                     modifier = Modifier.fillMaxWidth().padding(bottom = 6.dp).testTag("live_billing_notice"))
             }
             val recovery = state.recoveryNotice
@@ -720,10 +721,10 @@ internal fun TalkBar(
                 ) {
                     Box(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp), contentAlignment = Alignment.Center) {
                         if (phoneLive) Row(verticalAlignment = Alignment.CenterVertically) {
-                            Text(if (listening) "Listening" else if (state.live.started && state.live.muted) "Muted" else "Connecting…",
+                            Text(tr(if (listening) "Listening" else if (state.live.started && state.live.muted) "Muted" else "Connecting…"),
                                 fontSize = 14.sp, lineHeight = 18.sp, modifier = Modifier.padding(end = 12.dp).testTag("talk_live_state"))
-                            Text("End Live", fontSize = 20.sp, lineHeight = 24.sp, fontWeight = FontWeight.SemiBold)
-                        } else Text(if (state.recording) "Stop & send" else if (capturing) "Send now" else "Talk",
+                            Text(tr("End Live"), fontSize = 20.sp, lineHeight = 24.sp, fontWeight = FontWeight.SemiBold)
+                        } else Text(tr(if (state.recording) "Stop & send" else if (capturing) "Send now" else "Talk"),
                             fontSize = 20.sp, lineHeight = 24.sp, fontWeight = FontWeight.SemiBold)
                     }
                 }
@@ -735,9 +736,13 @@ internal fun TalkBar(
 /** Why the user's last action did not happen (or a failure the user must act on), said once where the user acts next. */
 @Composable
 internal fun ActionFailure(text: String, tag: String = "action_failure") {
-    Text(text, style = MaterialTheme.typography.labelMedium, textAlign = TextAlign.Center, color = MaterialTheme.colorScheme.error,
+    Text(failureLines(text).map { tr(it) }.joinToString("\n"), style = MaterialTheme.typography.labelMedium, textAlign = TextAlign.Center, color = MaterialTheme.colorScheme.error,
         modifier = Modifier.fillMaxWidth().padding(bottom = 6.dp).testTag(tag))
 }
+
+/** The separate texts of one failure line: they are joined with line breaks, and a question of Hermes inside one may hold breaks of its own. */
+private fun failureLines(text: String): List<String> =
+    text.split(Regex("\n(?=New chat: |\\d+ more unsent request|A message from before the app closed)"))
 
 /**
  * One conversation's own voice actions, in its chat: each pending request routed to it, and any not yet routed (it may still go here),
@@ -766,9 +771,9 @@ internal fun PendingTurnsList(pending: List<PendingTurn>, onStop: (String) -> Un
     Column(Modifier.fillMaxWidth().padding(bottom = 6.dp).testTag("pending_requests")) {
         pending.forEachIndexed { index, turn ->
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
-                Text(pendingLabel(turn), style = MaterialTheme.typography.labelMedium, modifier = Modifier.weight(1f).testTag("pending_$index"),
+                Text(tr(pendingLabel(turn)), style = MaterialTheme.typography.labelMedium, modifier = Modifier.weight(1f).testTag("pending_$index"),
                     color = MaterialTheme.colorScheme.onSurfaceVariant)
-                TextButton(onClick = { onStop(turn.turnId) }, modifier = Modifier.testTag("pending_stop_$index")) { Text("Stop") }
+                TextButton(onClick = { onStop(turn.turnId) }, modifier = Modifier.testTag("pending_stop_$index")) { Text(tr("Stop")) }
             }
         }
     }
@@ -783,10 +788,10 @@ internal fun BackgroundAnswersStatus(state: PhoneUiState, tag: String, onTurnOn:
     val setup = com.rumi.hermesvoice.core.headset.HeadsetBackground.state(state.useHeadset, state.androidSdk, state.relay, state.relayForeground)
     val text = compactHeadsetBackgroundLine(setup) ?: return
     Column(Modifier.fillMaxWidth()) {
-        Text(text, style = MaterialTheme.typography.bodySmall, modifier = Modifier.testTag("${tag}_status"),
+        Text(tr(text), style = MaterialTheme.typography.bodySmall, modifier = Modifier.testTag("${tag}_status"),
             color = if (setup == com.rumi.hermesvoice.core.headset.HeadsetBackgroundState.ACTIVE) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.onSurfaceVariant)
         com.rumi.hermesvoice.core.headset.HeadsetBackground.actionLabel(setup)?.let { label ->
-            OutlinedButton(onClick = onTurnOn, modifier = Modifier.testTag("${tag}_action")) { Text(label) }
+            OutlinedButton(onClick = onTurnOn, modifier = Modifier.testTag("${tag}_action")) { Text(tr(label)) }
         }
     }
 }
@@ -822,14 +827,14 @@ private fun ConversationsTab(state: PhoneUiState, model: PhoneViewModel, onOpen:
     }
     LazyColumn(Modifier.fillMaxSize().padding(horizontal = 16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
         items(com.rumi.hermesvoice.core.live.FixedReader.entries, key = { "reader_" + it.wire }) { reader ->
-            ConversationRow(id = "reader_" + reader.wire, title = reader.title, archivedView = false, busy = false, onOpen = { onOpenFixed(reader) }, onToggleArchive = {}, archivable = false)
+            ConversationRow(id = "reader_" + reader.wire, title = tr(reader.title), archivedView = false, busy = false, onOpen = { onOpenFixed(reader) }, onToggleArchive = {}, archivable = false)
         }
         item(key = "fixed_reader_divider") { HorizontalDivider(Modifier.testTag("fixed_reader_divider")) }
         item {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                FilterChip(selected = !state.showArchived, onClick = { model.setShowArchived(false) }, label = { Text("Active") })
-                FilterChip(selected = state.showArchived, onClick = { model.setShowArchived(true) }, label = { Text("Archived") })
-                TextButton(onClick = model::refresh) { Text("Refresh") }
+                FilterChip(selected = !state.showArchived, onClick = { model.setShowArchived(false) }, label = { Text(tr("Active")) })
+                FilterChip(selected = state.showArchived, onClick = { model.setShowArchived(true) }, label = { Text(tr("Archived")) })
+                TextButton(onClick = model::refresh) { Text(tr("Refresh")) }
                 InfoHelpButton(SettingsHelp.sessionMarker())
             }
         }
@@ -837,7 +842,7 @@ private fun ConversationsTab(state: PhoneUiState, model: PhoneViewModel, onOpen:
             val id = conversation.owned.storedSessionId
             ConversationRow(
                 id = id,
-                title = conversation.stored.title.ifBlank { conversation.owned.title }.ifBlank { "Untitled" },
+                title = conversation.stored.title.ifBlank { conversation.owned.title }.ifBlank { tr("Untitled") },
                 archivedView = state.showArchived,
                 busy = id in state.archiving,
                 unread = conversation.unread,
@@ -846,7 +851,7 @@ private fun ConversationsTab(state: PhoneUiState, model: PhoneViewModel, onOpen:
             )
         }
         if (state.conversations.isEmpty()) item {
-            Text(if (state.showArchived) "No archived conversations." else "No conversations yet. Tap + to start one, or just talk: one is created when nothing fits.",
+            Text(tr(if (state.showArchived) "No archived conversations." else "No conversations yet. Tap + to start one, or just talk: one is created when nothing fits."),
                 color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
     }
@@ -867,7 +872,7 @@ private fun ConversationRow(
     archivable: Boolean = true,
 ) {
     val toggle by rememberUpdatedState(onToggleArchive)
-    val label = if (archivedView) "Unarchive" else "Archive"
+    val label = tr(if (archivedView) "Unarchive" else "Archive")
     val sign = if (archivedView) 1f else -1f
     var widthPx by remember { mutableStateOf(0) }
     var dx by remember { mutableStateOf(0f) }
@@ -907,7 +912,7 @@ private fun ConversationRow(
                 .semantics(mergeDescendants = true) {
                     customActions = if (busy || !archivable) emptyList() else listOf(CustomAccessibilityAction(label) { onToggleArchive(); true })
                 }
-                .then(if (archivedView) Modifier else Modifier.clickable(enabled = !busy, onClickLabel = "Open", onClick = onOpen)),
+                .then(if (archivedView) Modifier else Modifier.clickable(enabled = !busy, onClickLabel = tr("Open"), onClick = onOpen)),
         ) {
             Box(Modifier.heightIn(min = 48.dp).padding(horizontal = 16.dp, vertical = 12.dp), contentAlignment = Alignment.CenterStart) {
                 Text(title, maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.titleMedium,
@@ -925,8 +930,8 @@ private fun SignInScreen(state: PhoneUiState, model: PhoneViewModel) {
         Card(Modifier.widthIn(max = 560.dp).fillMaxWidth(),
             colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerHigh)) {
             Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text("Sign in to Hermes", style = MaterialTheme.typography.headlineSmall)
-                Text("Enter your Hermes dashboard address. Sign-in finishes in the browser and returns here.",
+                Text(tr("Sign in to Hermes"), style = MaterialTheme.typography.headlineSmall)
+                Text(tr("Enter your Hermes dashboard address. Sign-in finishes in the browser and returns here."),
                     style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 state.failure?.let { ActionFailure(it) }
                 ConnectionFields(state, model, primaryAction = "Sign in")
@@ -941,24 +946,24 @@ private fun ConnectionFields(state: PhoneUiState, model: PhoneViewModel, primary
     var url by remember(state.dashboardUrl) { mutableStateOf(state.dashboardUrl) }
     var profile by remember(state.profile) { mutableStateOf(state.profile) }
     var confirmSignOut by remember { mutableStateOf(false) }
-    OutlinedTextField(url, { url = it }, label = { Text("Dashboard URL (https, or http to loopback/Tailscale)") },
+    OutlinedTextField(url, { url = it }, label = { Text(tr("Dashboard URL (https, or http to loopback/Tailscale)")) },
         singleLine = true, modifier = Modifier.fillMaxWidth())
-    OutlinedTextField(profile, { profile = it }, label = { Text("Profile (optional)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+    OutlinedTextField(profile, { profile = it }, label = { Text(tr("Profile (optional)")) }, singleLine = true, modifier = Modifier.fillMaxWidth())
     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        OutlinedButton(onClick = { model.saveConnection(url, profile) }) { Text("Save") }
+        OutlinedButton(onClick = { model.saveConnection(url, profile) }) { Text(tr("Save")) }
         if (state.signedIn) {
-            OutlinedButton(onClick = { confirmSignOut = true }) { Text("Sign out") }
+            OutlinedButton(onClick = { confirmSignOut = true }) { Text(tr("Sign out")) }
         } else {
-            Button(onClick = { model.saveConnection(url, profile); model.signIn() }, enabled = url.isNotBlank()) { Text(primaryAction) }
+            Button(onClick = { model.saveConnection(url, profile); model.signIn() }, enabled = url.isNotBlank()) { Text(tr(primaryAction)) }
         }
     }
     if (confirmSignOut) {
         AlertDialog(
             onDismissRequest = { confirmSignOut = false },
-            title = { Text("Sign out?") },
-            text = { Text("This phone forgets its Hermes sign-in. Your conversations stay on the dashboard.") },
-            confirmButton = { TextButton(onClick = { confirmSignOut = false; model.signOut() }) { Text("Sign out") } },
-            dismissButton = { TextButton(onClick = { confirmSignOut = false }) { Text("Cancel") } },
+            title = { Text(tr("Sign out?")) },
+            text = { Text(tr("This phone forgets its Hermes sign-in. Your conversations stay on the dashboard.")) },
+            confirmButton = { TextButton(onClick = { confirmSignOut = false; model.signOut() }) { Text(tr("Sign out")) } },
+            dismissButton = { TextButton(onClick = { confirmSignOut = false }) { Text(tr("Cancel")) } },
         )
     }
 }
@@ -1032,7 +1037,7 @@ private fun ChatTab(state: PhoneUiState, model: PhoneViewModel, listState: LazyL
         return
     }
     if (selected == null) {
-        Text("Open a conversation first.", Modifier.padding(16.dp), color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Text(tr("Open a conversation first."), Modifier.padding(16.dp), color = MaterialTheme.colorScheme.onSurfaceVariant)
         return
     }
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri -> uri?.let(model::addAttachment) }
@@ -1101,9 +1106,9 @@ private fun ChatTab(state: PhoneUiState, model: PhoneViewModel, listState: LazyL
 private fun LiveCaptionLines(captions: List<com.rumi.hermesvoice.core.live.LiveTextMessage>) {
     if (captions.isEmpty()) return
     Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp)) {
-        Text("Live captions", style = MaterialTheme.typography.labelMedium)
+        Text(tr("Live captions"), style = MaterialTheme.typography.labelMedium)
         captions.forEach { caption ->
-            val speaker = if (caption.role == "user") "You" else "Voice assistant"
+            val speaker = tr(if (caption.role == "user") "You" else "Voice assistant")
             Text("$speaker · ${caption.text}", style = MaterialTheme.typography.bodySmall, maxLines = 2)
         }
     }
@@ -1286,7 +1291,9 @@ internal fun ChatPane(
                         contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
                     ),
                 ) {
-                    Text(bubble.label, Modifier.padding(10.dp), style = MaterialTheme.typography.bodyMedium)
+                    // "ℹ️" and "💬" lead Hermes' own words (ActivityLabels); they are shown as written.
+                    val label = bubble.label
+                    Text(if (label.startsWith("ℹ️ ") || label.startsWith("💬 ")) label else tr(label), Modifier.padding(10.dp), style = MaterialTheme.typography.bodyMedium)
                 }
             }
             // A New chat's requests, newest first, each with the router's answer under it, in the same bubbles as sent messages and replies.
@@ -1307,9 +1314,9 @@ internal fun ChatPane(
                         Column(Modifier.padding(10.dp)) {
                             SentMessageText(turn.text, onOpenLink)
                             Text(when (turn.phase) {
-                                NewChatPhase.ROUTING -> "Sending…"
-                                NewChatPhase.REFUSED, NewChatPhase.UNRESOLVED -> turn.reply.orEmpty()
-                                else -> "Sent"
+                                NewChatPhase.ROUTING -> tr("Sending…")
+                                NewChatPhase.REFUSED, NewChatPhase.UNRESOLVED -> tr(turn.reply.orEmpty())
+                                else -> tr("Sent")
                             }, style = MaterialTheme.typography.labelSmall)
                         }
                     }
@@ -1321,7 +1328,8 @@ internal fun ChatPane(
                                 contentColor = MaterialTheme.colorScheme.onSurface,
                             ),
                         ) {
-                            Text(turn.reply, Modifier.padding(10.dp), style = MaterialTheme.typography.bodyMedium)
+                            // A question is Hermes' own words; "no work" is the app's.
+                            Text(if (turn.phase == NewChatPhase.CLARIFY) turn.reply else tr(turn.reply), Modifier.padding(10.dp), style = MaterialTheme.typography.bodyMedium)
                         }
                     }
                 }
@@ -1337,7 +1345,7 @@ internal fun ChatPane(
                     Column(Modifier.padding(10.dp)) {
                         if (pending.send.text.isNotBlank()) SentMessageText(pending.send.text, onOpenLink)
                         pending.send.attachments.forEach { Text("📎 ${it.name}", style = MaterialTheme.typography.bodySmall) }
-                        Text(if (pending.delivered) "Sent" else if (pending.send.id in unconfirmedSends) "Not confirmed" else "Sending…", style = MaterialTheme.typography.labelSmall)
+                        Text(tr(if (pending.delivered) "Sent" else if (pending.send.id in unconfirmedSends) "Not confirmed" else "Sending…"), style = MaterialTheme.typography.labelSmall)
                     }
                 }
             }
@@ -1355,30 +1363,30 @@ internal fun ChatPane(
                 }
             }
             if (history.isEmpty() && emptyText != null) item(key = "reader_empty") {
-                Text(emptyText, Modifier.fillMaxWidth().padding(vertical = 12.dp).testTag("reader_empty"), style = MaterialTheme.typography.bodyMedium,
+                Text(tr(emptyText), Modifier.fillMaxWidth().padding(vertical = 12.dp).testTag("reader_empty"), style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant, textAlign = TextAlign.Center)
             }
             if (hasOlder) item(key = "load_older") {
                 if (olderLoading) {
-                    Text("Loading older messages…", Modifier.fillMaxWidth().padding(vertical = 12.dp).testTag("load_older_loading"),
+                    Text(tr("Loading older messages…"), Modifier.fillMaxWidth().padding(vertical = 12.dp).testTag("load_older_loading"),
                         style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, textAlign = TextAlign.Center)
                 } else if (olderError) {
                     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                        Text("Couldn't load older messages", Modifier.weight(1f), style = MaterialTheme.typography.bodySmall,
+                        Text(tr("Couldn't load older messages"), Modifier.weight(1f), style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.error)
-                        TextButton(onClick = onRetryOlder, modifier = Modifier.heightIn(min = 48.dp).testTag("load_older_retry")) { Text("Retry") }
+                        TextButton(onClick = onRetryOlder, modifier = Modifier.heightIn(min = 48.dp).testTag("load_older_retry")) { Text(tr("Retry")) }
                     }
                 } else {
-                    TextButton(onClick = onLoadOlder, modifier = Modifier.testTag("load_older")) { Text("Load older") }
+                    TextButton(onClick = onLoadOlder, modifier = Modifier.testTag("load_older")) { Text(tr("Load older")) }
                 }
             }
         }
-        notice?.let { Text(it, Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp).testTag("reader_notice"), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error) }
+        notice?.let { Text(tr(it), Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp).testTag("reader_notice"), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error) }
         failedSends.forEach { failed ->
             Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp).testTag("failed_send_${failed.send.id}"), verticalAlignment = Alignment.CenterVertically) {
-                Text("Not sent: ${failed.reason}", Modifier.weight(1f), color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
-                TextButton(onClick = { onRetry(failed.send.id) }, modifier = Modifier.heightIn(min = 48.dp).testTag("retry_${failed.send.id}")) { Text("Retry") }
-                TextButton(onClick = { onDismissFailed(failed.send.id) }, modifier = Modifier.heightIn(min = 48.dp).testTag("dismiss_${failed.send.id}")) { Text("Dismiss") }
+                Text(tr("Not sent: {0:t}", failed.reason), Modifier.weight(1f), color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+                TextButton(onClick = { onRetry(failed.send.id) }, modifier = Modifier.heightIn(min = 48.dp).testTag("retry_${failed.send.id}")) { Text(tr("Retry")) }
+                TextButton(onClick = { onDismissFailed(failed.send.id) }, modifier = Modifier.heightIn(min = 48.dp).testTag("dismiss_${failed.send.id}")) { Text(tr("Dismiss")) }
             }
         }
         newChatTurns.filter { it.phase == NewChatPhase.NOT_SENT }.forEach { turn ->
@@ -1386,31 +1394,31 @@ internal fun ChatPane(
                 // The kept request itself, so the user knows what Retry would send (it may come from an earlier New chat).
                 Column(Modifier.weight(1f)) {
                     Text(turn.text, maxLines = 2, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodySmall)
-                    Text("Not sent: ${turn.reply.orEmpty()}", color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+                    Text(tr("Not sent: {0:t}", turn.reply.orEmpty()), color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
                 }
-                TextButton(onClick = { onRetryNewChat(turn.id) }, modifier = Modifier.heightIn(min = 48.dp).testTag("retry_${turn.id}")) { Text("Retry") }
-                TextButton(onClick = { onDismissNewChat(turn.id) }, modifier = Modifier.heightIn(min = 48.dp).testTag("dismiss_${turn.id}")) { Text("Dismiss") }
+                TextButton(onClick = { onRetryNewChat(turn.id) }, modifier = Modifier.heightIn(min = 48.dp).testTag("retry_${turn.id}")) { Text(tr("Retry")) }
+                TextButton(onClick = { onDismissNewChat(turn.id) }, modifier = Modifier.heightIn(min = 48.dp).testTag("dismiss_${turn.id}")) { Text(tr("Dismiss")) }
             }
         }
         voiceActions()
         attachments.forEachIndexed { index, attachment ->
             Row(Modifier.padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
                 TextButton(onClick = { onPreviewAttachment(index) }, modifier = Modifier.weight(1f).heightIn(min = 48.dp).testTag("attachment_$index")) {
-                    Text("📎 ${attachment.name} (${attachment.bytes.size / 1024} KiB)", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text(tr("📎 {0} ({1} KiB)", attachment.name, attachment.bytes.size / 1024), maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
-                TextButton(onClick = { onRemoveAttachment(index) }, modifier = Modifier.heightIn(min = 48.dp).testTag("remove_attachment_$index")) { Text("Remove") }
+                TextButton(onClick = { onRemoveAttachment(index) }, modifier = Modifier.heightIn(min = 48.dp).testTag("remove_attachment_$index")) { Text(tr("Remove")) }
             }
         }
         if (!readOnly) Row(Modifier.padding(horizontal = 16.dp, vertical = 8.dp).testTag("composer_row"), verticalAlignment = Alignment.Bottom,
             horizontalArrangement = Arrangement.spacedBy(4.dp)) {
             IconButton(onClick = onAttach, modifier = Modifier.size(48.dp).testTag("attach")) {
-                Icon(ComposerIcons.Plus, contentDescription = "Attach file")
+                Icon(ComposerIcons.Plus, contentDescription = tr("Attach file"))
             }
             OutlinedTextField(draft, onDraft, Modifier.weight(1f).testTag("composer").onFocusChanged { if (it.isFocused) toLatest() },
-                placeholder = { Text("Message") }, minLines = 1, maxLines = 6)
+                placeholder = { Text(tr("Message")) }, minLines = 1, maxLines = 6)
             FilledIconButton(onClick = { toLatest(); onSend() }, enabled = draft.isNotBlank() || attachments.isNotEmpty(),
                 modifier = Modifier.size(48.dp).testTag("send")) {
-                Icon(ComposerIcons.ArrowUp, contentDescription = "Send message")
+                Icon(ComposerIcons.ArrowUp, contentDescription = tr("Send message"))
             }
         }
     }
@@ -1423,22 +1431,24 @@ internal fun SettingsTab(state: PhoneUiState, model: PhoneViewModel, recognizerA
     val context = androidx.compose.ui.platform.LocalContext.current
     val micGranted = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        Text("Hermes dashboard", style = MaterialTheme.typography.titleSmall)
+        Text(tr("Hermes dashboard"), style = MaterialTheme.typography.titleSmall)
         ConnectionFields(state, model, primaryAction = "Sign in")
 
         HorizontalDivider()
-        Text("Appearance", style = MaterialTheme.typography.titleSmall)
+        Text(tr("Appearance"), style = MaterialTheme.typography.titleSmall)
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             listOf(ThemeMode.DARK to "Dark", ThemeMode.LIGHT to "Light", ThemeMode.SYSTEM to "System").forEach { (mode, label) ->
-                FilterChip(selected = state.themeMode == mode, onClick = { model.setThemeMode(mode) }, label = { Text(label) })
+                FilterChip(selected = state.themeMode == mode, onClick = { model.setThemeMode(mode) }, label = { Text(tr(label)) })
             }
         }
-        Text("Text size", style = MaterialTheme.typography.labelLarge)
+        Text(tr("Text size"), style = MaterialTheme.typography.labelLarge)
+        val smaller = tr("Smaller text")
+        val larger = tr("Larger text")
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             OutlinedButton(
                 onClick = { model.setFontScalePercent(state.fontScalePercent - PhoneDisplaySettings.STEP) },
                 enabled = state.fontScalePercent > PhoneDisplaySettings.MIN,
-                modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp).testTag("font_scale_down").semantics { contentDescription = "Smaller text" },
+                modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp).testTag("font_scale_down").semantics { contentDescription = smaller },
                 contentPadding = PaddingValues(horizontal = 12.dp),
             ) { Text("−") }
             Text("${state.fontScalePercent}%", Modifier.widthIn(min = 56.dp).testTag("font_scale_value"), textAlign = TextAlign.Center,
@@ -1446,14 +1456,14 @@ internal fun SettingsTab(state: PhoneUiState, model: PhoneViewModel, recognizerA
             OutlinedButton(
                 onClick = { model.setFontScalePercent(state.fontScalePercent + PhoneDisplaySettings.STEP) },
                 enabled = state.fontScalePercent < PhoneDisplaySettings.MAX,
-                modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp).testTag("font_scale_up").semantics { contentDescription = "Larger text" },
+                modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp).testTag("font_scale_up").semantics { contentDescription = larger },
                 contentPadding = PaddingValues(horizontal = 12.dp),
             ) { Text("+") }
             TextButton(
                 onClick = model::resetFontScale,
                 enabled = state.fontScalePercent != PhoneDisplaySettings.DEFAULT,
                 modifier = Modifier.heightIn(min = 48.dp).testTag("font_scale_reset"),
-            ) { Text("Reset") }
+            ) { Text(tr("Reset")) }
         }
 
         HorizontalDivider()
@@ -1461,7 +1471,7 @@ internal fun SettingsTab(state: PhoneUiState, model: PhoneViewModel, recognizerA
             onChange = { model.setLiveMode(VoiceOrigin.PHONE, it) })
         SwitchRow("Watch Live", state.watch.watchLiveEnabled, tag = "watch_live_enabled", help = SettingsHelp.live("Watch"),
             onChange = { model.setLiveMode(VoiceOrigin.WATCH, it) })
-        SwitchRow("늦은 답변 재생 시 Live 마이크 켜기", state.watch.lateReplyLiveMic, tag = "late_reply_live_mic", help = SettingsHelp.lateReplyLiveMic(),
+        SwitchRow("Turn on Live mic for late replies", state.watch.lateReplyLiveMic, tag = "late_reply_live_mic", help = SettingsHelp.lateReplyLiveMic(),
             onChange = model::setLateReplyLiveMic)
         LiveIdleRow(state.watch.liveIdleSeconds, model::setLiveIdleSeconds)
         SectionTitle("Spoken replies", SettingsHelp.spokenReplies())
@@ -1483,7 +1493,7 @@ internal fun SettingsTab(state: PhoneUiState, model: PhoneViewModel, recognizerA
             }
         })
         state.headsetControl?.let {
-            Text(compactHeadsetControlLine(it), style = MaterialTheme.typography.bodySmall, modifier = Modifier.testTag("headset_control_status"))
+            Text(tr(compactHeadsetControlLine(it)), style = MaterialTheme.typography.bodySmall, modifier = Modifier.testTag("headset_control_status"))
         }
         val requestBackgroundAnswers = rememberBackgroundRelayRequest(model)
         BackgroundAnswersStatus(state, tag = "headset_background", onTurnOn = requestBackgroundAnswers)
@@ -1498,16 +1508,16 @@ internal fun SettingsTab(state: PhoneUiState, model: PhoneViewModel, recognizerA
 
         HorizontalDivider()
         Row(verticalAlignment = Alignment.CenterVertically) {
-            Text("Watch", style = MaterialTheme.typography.titleSmall, modifier = Modifier.weight(1f))
+            Text(tr("Watch"), style = MaterialTheme.typography.titleSmall, modifier = Modifier.weight(1f))
             InfoHelpButton(SettingsHelp.watch())
-            TextButton(onClick = model::refreshWatchStatus) { Text("Check") }
+            TextButton(onClick = model::refreshWatchStatus) { Text(tr("Check")) }
         }
         Text(
-            when (state.watchReachable) {
+            tr(when (state.watchReachable) {
                 true -> "Watch app connected"
                 false -> "Watch app not reachable"
                 null -> "Checking the Watch…"
-            },
+            }),
             color = if (state.watchReachable == false) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.tertiary,
             style = MaterialTheme.typography.bodyMedium,
         )
@@ -1526,7 +1536,7 @@ internal fun SettingsTab(state: PhoneUiState, model: PhoneViewModel, recognizerA
         val notifications = PhoneApp.from(context).relayNotificationCapability().shown
         val notificationPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { model.setBackgroundRelay(true) }
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-            Text("Keep relaying for the Watch when this app is closed", Modifier.weight(1f))
+            Text(tr("Keep relaying for the Watch when this app is closed"), Modifier.weight(1f))
             Switch(checked = state.relay.running, modifier = Modifier.testTag("background_relay"), onCheckedChange = { on ->
                 if (on && !notifications && model.askNotificationsOnce()) {
                     notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
@@ -1535,51 +1545,51 @@ internal fun SettingsTab(state: PhoneUiState, model: PhoneViewModel, recognizerA
                 }
             })
         }
-        Text(BackgroundText.phoneStatus(state.relay, notifications), style = MaterialTheme.typography.bodyMedium,
+        Text(tr(BackgroundText.phoneStatus(state.relay, notifications)), style = MaterialTheme.typography.bodyMedium,
             modifier = Modifier.testTag("background_relay_status"),
             color = if (state.relay.wanted && !state.relay.running) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.tertiary)
 
         HorizontalDivider()
         SectionTitle("Wake phrase", SettingsHelp.wakePhrase())
-        Text("Listen on", style = MaterialTheme.typography.bodyMedium)
+        Text(tr("Listen on"), style = MaterialTheme.typography.bodyMedium)
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             WakeLocation.values().forEach { location ->
                 FilterChip(selected = state.watch.wakeLocation == location, onClick = { model.setWakeLocation(location) },
-                    label = { Text(location.label) }, modifier = Modifier.testTag("wake_${location.name.lowercase()}"))
+                    label = { Text(tr(location.label)) }, modifier = Modifier.testTag("wake_${location.name.lowercase()}"))
             }
         }
         // "Listen on" selects the device in the foreground and the background; a standby switch is an extra condition with the app hidden (see PhoneBackgroundWakeRow).
         val phoneListens = state.watch.listensIn(VoiceOrigin.PHONE, WakeGate.FOREGROUND)
         val watchListens = state.watch.listensIn(VoiceOrigin.WATCH, WakeGate.FOREGROUND)
         Text(
-            when {
+            tr(when {
                 !phoneListens -> "Phone: not listening (not selected in Listen on)" + if (state.watch.phoneBackgroundWakeEnabled) "; its background standby below has no effect" else ""
                 !recognizerAvailable -> "Phone: unavailable, this phone has no speech recognizer"
                 !micGranted -> "Phone: needs the microphone permission (tap Talk once to grant it)"
                 !state.signedIn -> "Phone: sign in to Hermes first"
                 state.handsFree == HandsFree.LISTENING -> "Phone: listening now"
                 else -> "Phone: listens for ${WakeContract.WINDOW_MS / 1000} s each time you open this app, screen on"
-            },
+            }),
             style = MaterialTheme.typography.bodyMedium, modifier = Modifier.testTag("phone_wake_status"),
             color = if (phoneListens && (!recognizerAvailable || !micGranted)) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.tertiary,
         )
         Text(
-            when {
+            tr(when {
                 !watchListens -> "Watch: not listening (not selected in Listen on)" + if (state.watch.watchBackgroundWakeEnabled) "; its background standby below has no effect" else ""
                 state.watchReachable == false -> "Watch: app not reachable; it applies this when it syncs"
                 else -> "Watch: listens for ${WakeContract.WINDOW_MS / 1000} s each time the Watch app opens; the Watch shows if it has no recognizer"
-            },
+            }),
             style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.tertiary,
         )
         PhoneBackgroundWakeRow(state, model)
-        OutlinedTextField(patterns, { patterns = it }, label = { Text("Wake phrases for both devices (space-separated, * wildcard)") },
+        OutlinedTextField(patterns, { patterns = it }, label = { Text(tr("Wake phrases for both devices (space-separated, * wildcard)")) },
             modifier = Modifier.fillMaxWidth())
         Row(verticalAlignment = Alignment.CenterVertically) {
-            OutlinedButton(onClick = { model.updateWatch(state.watch.copy(wakePatterns = patterns)) }) { Text("Save wake phrases") }
+            OutlinedButton(onClick = { model.updateWatch(state.watch.copy(wakePatterns = patterns)) }) { Text(tr("Save wake phrases")) }
             InfoHelpButton(SettingsHelp.wakePatterns())
         }
         Row(verticalAlignment = Alignment.CenterVertically) {
-            Text("Send after ${VadSilence.label(silence.toDouble())} of silence", style = MaterialTheme.typography.bodyMedium,
+            Text(tr("Send after {0} of silence", VadSilence.label(silence.toDouble())), style = MaterialTheme.typography.bodyMedium,
                 modifier = Modifier.weight(1f).testTag("vad_silence_label"))
             InfoHelpButton(SettingsHelp.vad())
         }
@@ -1609,13 +1619,13 @@ private fun DiagnosticsRow() {
     var message by remember { mutableStateOf<String?>(null) }
     var cleared by remember { mutableStateOf<String?>(null) }
     SectionTitle("Share diagnostics", SettingsHelp.diagnostics())
-    Text("Prepares a private file of recent technical events and opens the share sheet. Nothing is sent unless you choose where.",
+    Text(tr("Prepares a private file of recent technical events and opens the share sheet. Nothing is sent unless you choose where."),
         style = MaterialTheme.typography.bodyMedium)
     OutlinedButton(
         onClick = { message = null; watchReachable = null; asking = true },
         enabled = !working,
         modifier = Modifier.fillMaxWidth().testTag("share_diagnostics"),
-    ) { Text(if (working) "Preparing…" else "Share diagnostics…") }
+    ) { Text(tr(if (working) "Preparing…" else "Share diagnostics…")) }
     TextButton(
         onClick = {
             cleared = null
@@ -1623,29 +1633,29 @@ private fun DiagnosticsRow() {
         },
         enabled = !working,
         modifier = Modifier.fillMaxWidth().testTag("clear_phone_diagnostics"),
-    ) { Text("Clear this phone's log") }
-    cleared?.let { Text(it, modifier = Modifier.testTag("diagnostics_cleared"), style = MaterialTheme.typography.bodyMedium) }
-    message?.let { Text(it, modifier = Modifier.testTag("diagnostics_message"), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.error) }
+    ) { Text(tr("Clear this phone's log")) }
+    cleared?.let { Text(tr(it), modifier = Modifier.testTag("diagnostics_cleared"), style = MaterialTheme.typography.bodyMedium) }
+    message?.let { Text(tr(it), modifier = Modifier.testTag("diagnostics_message"), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.error) }
     if (asking) {
         LaunchedEffect(Unit) { watchReachable = diagnostics.watchReachable() }
         AlertDialog(
             onDismissRequest = { asking = false },
-            title = { Text("Share diagnostics?") },
+            title = { Text(tr("Share diagnostics?")) },
             text = {
                 Column(Modifier.verticalScroll(rememberScrollState()).testTag("diagnostics_consent"), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("Included:", style = MaterialTheme.typography.titleSmall)
-                    com.rumi.hermesvoice.core.diag.DiagReport.CONTENT_LINES.forEach { Text("• $it") }
-                    Text("Not included:", style = MaterialTheme.typography.titleSmall)
-                    com.rumi.hermesvoice.core.diag.DiagReport.EXCLUDED_LINES.forEach { Text("• $it") }
+                    Text(tr("Included:"), style = MaterialTheme.typography.titleSmall)
+                    com.rumi.hermesvoice.core.diag.DiagReport.CONTENT_LINES.forEach { Text("• " + tr(it)) }
+                    Text(tr("Not included:"), style = MaterialTheme.typography.titleSmall)
+                    com.rumi.hermesvoice.core.diag.DiagReport.EXCLUDED_LINES.forEach { Text("• " + tr(it)) }
                     Text(
-                        when (watchReachable) {
+                        tr(when (watchReachable) {
                             true -> "Watch: reachable now, its events will be included."
                             false -> "Watch: not reachable now, only this phone's events will be shared."
                             null -> "Watch: checking…"
-                        },
+                        }),
                         modifier = Modifier.testTag("diagnostics_watch_status"),
                     )
-                    Text("You choose the recipient in the share sheet. This doesn't interrupt a recording or a reply.")
+                    Text(tr("You choose the recipient in the share sheet. This doesn't interrupt a recording or a reply."))
                 }
             },
             confirmButton = {
@@ -1666,9 +1676,9 @@ private fun DiagnosticsRow() {
                             is com.rumi.hermesvoice.core.diag.DiagExportResult.Failed -> message = "Couldn't prepare the diagnostics file."
                         }
                     }
-                }) { Text("Share") }
+                }) { Text(tr("Share")) }
             },
-            dismissButton = { TextButton(onClick = { asking = false }) { Text("Cancel") } },
+            dismissButton = { TextButton(onClick = { asking = false }) { Text(tr("Cancel")) } },
         )
     }
 }
@@ -1738,11 +1748,11 @@ private fun PhoneBackgroundWakeRow(state: PhoneUiState, model: PhoneViewModel) {
         model.setPhoneBackgroundWake(true)
     }
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-        Text("Background standby", Modifier.weight(1f), style = MaterialTheme.typography.titleSmall)
+        Text(tr("Background standby"), Modifier.weight(1f), style = MaterialTheme.typography.titleSmall)
         InfoHelpButton(SettingsHelp.standby())
     }
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-        Text("Phone background wake standby", Modifier.weight(1f))
+        Text(tr("Phone background wake standby"), Modifier.weight(1f))
         Switch(checked = state.watch.phoneBackgroundWakeEnabled, modifier = Modifier.testTag("phone_background_wake"), onCheckedChange = { on ->
             if (on && !notifications && model.askNotificationsOnce()) {
                 notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
@@ -1752,7 +1762,7 @@ private fun PhoneBackgroundWakeRow(state: PhoneUiState, model: PhoneViewModel) {
         })
     }
     if (wake != null) {
-        Text(BackgroundText.phoneWakeStatus(wake, notifications), style = MaterialTheme.typography.bodyMedium,
+        Text(tr(BackgroundText.phoneWakeStatus(wake, notifications)), style = MaterialTheme.typography.bodyMedium,
             modifier = Modifier.testTag("phone_background_wake_status"),
             color = if (wake.session.wanted && !wake.session.microphone) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.tertiary)
     }
@@ -1767,17 +1777,17 @@ private fun PhoneBackgroundWakeRow(state: PhoneUiState, model: PhoneViewModel) {
     ChargingWakeRow("Phone", state.watch.phoneWakeWhileCharging, state.watch.phoneBackgroundWakeEnabled,
         "phone_wake_while_charging", model::setPhoneWakeWhileCharging)
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-        Text("Watch background wake standby", Modifier.weight(1f))
+        Text(tr("Watch background wake standby"), Modifier.weight(1f))
         Switch(checked = state.watch.watchBackgroundWakeEnabled, modifier = Modifier.testTag("watch_background_wake"),
             onCheckedChange = { on -> model.setWatchBackgroundWake(on) })
     }
     Text(
-        when {
+        tr(when {
             !state.watch.watchBackgroundWakeEnabled -> "Watch standby: off"
             state.watchReachable == false -> "Watch standby: requested; the Watch is not reachable, it applies this when it syncs"
             else -> "Watch standby: requested. It starts when the Watch app is next opened (Android lets a microphone start only " +
                 "from a visible app); the Watch shows what it is really doing."
-        },
+        }),
         style = MaterialTheme.typography.bodyMedium, modifier = Modifier.testTag("watch_background_wake_status"),
         color = MaterialTheme.colorScheme.tertiary,
     )
@@ -1800,11 +1810,11 @@ private fun PhoneBackgroundWakeRow(state: PhoneUiState, model: PhoneViewModel) {
 @Composable
 private fun ChargingWakeRow(device: String, checked: Boolean, masterOn: Boolean, tag: String, onChange: (Boolean) -> Unit) {
     SwitchRow("$device · Always listen while charging", checked, tag = tag, help = SettingsHelp.chargingWake(device), onChange = onChange)
-    Text(when {
+    Text(tr(when {
         !checked -> "$device charging listening: off"
         !masterOn -> "$device charging listening: requested; standby is off"
         else -> "$device charging listening: requested; actual listening depends on local charge and system admission"
-    }, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
+    }), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
         modifier = Modifier.testTag(tag + "_note"))
 }
 
@@ -1812,11 +1822,11 @@ private fun ChargingWakeRow(device: String, checked: Boolean, masterOn: Boolean,
 private fun ScreenOffRow(label: String, checked: Boolean, masterOn: Boolean, device: String, tag: String, onChange: (Boolean) -> Unit) {
     SwitchRow(label, checked, enabled = masterOn, tag = tag, onChange = onChange)
     Text(
-        when {
+        tr(when {
             !masterOn -> "$device standby is off: no effect now. Your choice (${if (checked) "on" else "off"}) is kept."
             checked -> "$device recognition continues, also with its screen off (requested only)."
             else -> "$device listens for the wake phrase for 5 seconds after its own screen turns on."
-        },
+        }),
         style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
         modifier = Modifier.testTag(tag + "_note"),
     )
@@ -1826,7 +1836,7 @@ private fun ScreenOffRow(label: String, checked: Boolean, masterOn: Boolean, dev
 private fun SwitchRow(label: String, checked: Boolean, enabled: Boolean = true, tag: String? = null, help: HelpTopic? = null,
                       onChange: (Boolean) -> Unit) {
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-        Text(label, Modifier.weight(1f), color = if (enabled) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant)
+        Text(tr(label), Modifier.weight(1f), color = if (enabled) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant)
         if (help != null) InfoHelpButton(help)
         Switch(checked = checked, onCheckedChange = onChange, enabled = enabled,
             modifier = if (tag != null) Modifier.testTag(tag) else Modifier)
@@ -1836,7 +1846,7 @@ private fun SwitchRow(label: String, checked: Boolean, enabled: Boolean = true, 
 @Composable
 private fun SectionTitle(title: String, help: HelpTopic) {
     Row(verticalAlignment = Alignment.CenterVertically) {
-        Text(title, style = MaterialTheme.typography.titleSmall, modifier = Modifier.weight(1f))
+        Text(tr(title), style = MaterialTheme.typography.titleSmall, modifier = Modifier.weight(1f))
         InfoHelpButton(help)
     }
 }
@@ -1848,9 +1858,10 @@ private fun SectionTitle(title: String, help: HelpTopic) {
 @Composable
 internal fun InfoHelpButton(topic: HelpTopic) {
     var open by rememberSaveable(topic.id) { mutableStateOf(false) }
+    val description = tr(topic.contentDescription)
     IconButton(onClick = { open = true },
-        modifier = Modifier.testTag(topic.buttonTag).sizeIn(minWidth = 48.dp, minHeight = 48.dp).semantics { contentDescription = topic.contentDescription }) {
-        Text("\u24D8", style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.primary,
+        modifier = Modifier.testTag(topic.buttonTag).sizeIn(minWidth = 48.dp, minHeight = 48.dp).semantics { contentDescription = description }) {
+        Text("ⓘ", style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.primary,
             modifier = Modifier.clearAndSetSemantics { })
     }
     if (open) HelpDialog(topic) { open = false }
@@ -1860,13 +1871,13 @@ internal fun InfoHelpButton(topic: HelpTopic) {
 private fun HelpDialog(topic: HelpTopic, onDismiss: () -> Unit) {
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text(topic.title) },
+        title = { Text(tr(topic.title)) },
         text = {
             Column(Modifier.verticalScroll(rememberScrollState()).testTag(topic.dialogTag), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                topic.paragraphs.forEach { Text(it, style = MaterialTheme.typography.bodyMedium) }
+                topic.paragraphs.forEach { Text(tr(it), style = MaterialTheme.typography.bodyMedium) }
             }
         },
-        confirmButton = { TextButton(onClick = onDismiss, modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp).testTag("help_close")) { Text("Close") } },
+        confirmButton = { TextButton(onClick = onDismiss, modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp).testTag("help_close")) { Text(tr("Close")) } },
     )
 }
 
@@ -1896,7 +1907,7 @@ private fun LaterReplyWindowRow(state: PhoneUiState, model: PhoneViewModel) {
                     text = value.filter { it.isDigit() }.take(7)
                     if (state.laterReplyWindowError != null) model.clearLaterReplyWindowError()
                 },
-                label = { Text("Follow for") },
+                label = { Text(tr("Follow for")) },
                 singleLine = true,
                 isError = state.laterReplyWindowError != null,
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number, imeAction = ImeAction.Done),
@@ -1910,12 +1921,12 @@ private fun LaterReplyWindowRow(state: PhoneUiState, model: PhoneViewModel) {
             FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                 LaterReplyWindow.Unit.values().forEach { choice ->
                     FilterChip(selected = unit == choice, onClick = { unit = choice; model.commitLaterReplyWindow(text, choice) },
-                        label = { Text(choice.label) }, modifier = Modifier.testTag("later_reply_unit_${choice.name.lowercase()}"))
+                        label = { Text(tr(choice.label)) }, modifier = Modifier.testTag("later_reply_unit_${choice.name.lowercase()}"))
                 }
             }
         }
         state.laterReplyWindowError?.let {
-            Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall,
+            Text(tr(it), color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall,
                 modifier = Modifier.testTag("later_reply_window_error"))
         }
     }

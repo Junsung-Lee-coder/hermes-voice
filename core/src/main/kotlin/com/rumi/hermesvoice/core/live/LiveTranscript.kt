@@ -27,7 +27,7 @@ import kotlinx.coroutines.withContext
 import org.json.JSONObject
 
 /** The two read-only entries at the top of both session selectors. Never a session id, a destination or a slot of the conversation list. */
-enum class FixedReader(val wire: String, val title: String) { ROUTING("routing", "라우팅 대화"), LIVE("live", "Live 대화") }
+enum class FixedReader(val wire: String, val title: String) { ROUTING("routing", "Routing"), LIVE("live", "Live") }
 
 /** One provider caption. Timing stays private to the Phone's record. */
 data class LiveTranscriptFragment(val input: Boolean, val text: String, val startMs: Long, val endMs: Long)

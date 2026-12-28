@@ -85,6 +85,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import com.rumi.hermesvoice.core.sessions.AppConversation
 import com.rumi.hermesvoice.core.net.StoredSession
+import com.rumi.hermesvoice.l10n.appLanguage
 
 /**
  * Process-wide graph. One [HermesVoiceCore] per (dashboard URL, profile), shared by the Phone UI,
@@ -484,10 +485,7 @@ class PhoneApp : Application() {
         // An undelivered earlier build kept "speak later replies" in the backed-up settings: never taken as consent here.
         if (LaterReplyConsent.dropLegacy(settingsStore)) Log.i(VOICE_TAG, "legacy later-reply opt-in dropped from the backed-up settings")
         appScope.launch(Dispatchers.IO) { runCatching { diagnostics.pruneOnStart() } }
-        PhoneRelayService.createChannel(this)
-        PhoneWakeService.createChannel(this)
-        PhoneManualService.createChannel(this)
-        ReplyAlertNotifier.createChannel(this)
+        createChannels()
         privateAudio.refresh()
         _relayStatus.value = relay.status
         if (applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE != 0) {
@@ -498,6 +496,22 @@ class PhoneApp : Application() {
         runCatching { if (settings.watchSettings().let { it.phoneLiveEnabled || it.watchLiveEnabled } && bodyScope() != null) live.syncResident() }
         mainScope.launch { proactiveFollow.start() }
         publishCurrentLiveAccount()
+    }
+
+    private var channelLanguage: com.rumi.hermesvoice.core.l10n.AppLanguage? = null
+
+    private fun createChannels() {
+        PhoneRelayService.createChannel(this)
+        PhoneWakeService.createChannel(this)
+        PhoneManualService.createChannel(this)
+        ReplyAlertNotifier.createChannel(this)
+        channelLanguage = resources.configuration.appLanguage()
+    }
+
+    /** Creating a channel again only renames it: its name and description follow a language change. */
+    override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
+        super.onConfigurationChanged(newConfig)
+        if (resources.configuration.appLanguage() != channelLanguage) createChannels()
     }
 
     /** This Phone's account for Live changed: the resident follows now, and the Watch hears it through a retained item. */

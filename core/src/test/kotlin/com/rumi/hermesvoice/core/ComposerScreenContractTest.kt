@@ -33,10 +33,10 @@ class ComposerScreenContractTest {
     @Test
     fun `attach and send are icon-only 48dp controls with descriptions, and send is never disabled by a request in flight`() {
         assertTrue(composer.contains("IconButton(onClick = onAttach, modifier = Modifier.size(48.dp).testTag(\"attach\"))"))
-        assertTrue(composer.contains("Icon(ComposerIcons.Plus, contentDescription = \"Attach file\")"))
+        assertTrue(composer.contains("Icon(ComposerIcons.Plus, contentDescription = tr(\"Attach file\"))"))
         assertTrue(composer.contains("FilledIconButton(onClick = { toLatest(); onSend() }, enabled = draft.isNotBlank() || attachments.isNotEmpty(),"))
         assertTrue(composer.contains("Modifier.size(48.dp).testTag(\"send\")"))
-        assertTrue(composer.contains("Icon(ComposerIcons.ArrowUp, contentDescription = \"Send message\")"))
+        assertTrue(composer.contains("Icon(ComposerIcons.ArrowUp, contentDescription = tr(\"Send message\"))"))
         assertFalse("no text buttons remain", composer.contains("Text(\"Attach\")") || composer.contains("Text(\"Send\")"))
         assertFalse("a request in flight does not disable the composer", composer.contains("sending") || composer.contains("sendsInFlight"))
     }
@@ -67,7 +67,7 @@ class ComposerScreenContractTest {
         assertTrue(content.contains("MessageLinks.safeUrl(url)"))
         assertTrue(content.contains("Intent(Intent.ACTION_VIEW, Uri.parse(safe)).addCategory(Intent.CATEGORY_BROWSABLE)"))
         assertTrue(content.contains("ActivityNotFoundException"))
-        assertTrue("an accessibility action per link", content.contains("CustomAccessibilityAction(\"Open link to"))
+        assertTrue("an accessibility action per link", content.contains("tr(\"Open link to {0}\", LinkOpener.hostOf(link.url))") && content.contains("CustomAccessibilityAction(labels[index])"))
         assertFalse("no web view, no script bridge, no credentials", Regex("WebView|addJavascriptInterface|putExtra|Authorization|Bearer").containsMatchIn(content))
         assertTrue(main.contains("onOpenLink = { url -> LinkOpener.open(appContext, url)?.let(model::reportStatus) }"))
     }

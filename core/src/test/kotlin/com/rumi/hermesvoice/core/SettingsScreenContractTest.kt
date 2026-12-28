@@ -32,7 +32,7 @@ class SettingsScreenContractTest {
         val button = block(main, "internal fun InfoHelpButton(topic: HelpTopic)", "private fun HelpDialog")
         assertTrue(button.contains("IconButton(onClick = { open = true }"))
         assertTrue(button.contains("Modifier.testTag(topic.buttonTag)"))
-        assertTrue(button.contains("contentDescription = topic.contentDescription"))
+        assertTrue(button.contains("val description = tr(topic.contentDescription)") && button.contains("contentDescription = description"))
         assertTrue("the glyph is hidden from accessibility so only the description is spoken", button.contains("clearAndSetSemantics"))
         assertTrue(button.contains("rememberSaveable(topic.id) { mutableStateOf(false) }"))
         assertFalse("opening help changes no setting", button.contains("model.") || button.contains("settings"))

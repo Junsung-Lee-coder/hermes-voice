@@ -17,6 +17,7 @@ import com.rumi.hermesvoice.core.background.BackgroundStatus
 import com.rumi.hermesvoice.core.background.BackgroundText
 import com.rumi.hermesvoice.core.background.HoldReason
 import com.rumi.hermesvoice.core.background.WakeLockPort
+import com.rumi.hermesvoice.l10n.tr
 import java.util.UUID
 
 /**
@@ -156,8 +157,8 @@ class PhoneRelayService : Service() {
 
         fun createChannel(context: Context) {
             context.getSystemService(NotificationManager::class.java).createNotificationChannel(
-                NotificationChannel(CHANNEL, "Background relay", NotificationManager.IMPORTANCE_LOW).apply {
-                    description = "Shown while Hermes Voice relays for the Watch with the app closed"
+                NotificationChannel(CHANNEL, context.tr("Background relay"), NotificationManager.IMPORTANCE_LOW).apply {
+                    description = context.tr("Shown while Hermes Voice relays for the Watch with the app closed")
                 })
         }
 
@@ -169,19 +170,19 @@ class PhoneRelayService : Service() {
             return NotificationCompat.Builder(context, CHANNEL)
                 .setSmallIcon(R.drawable.ic_stat_voice)
                 .setContentTitle("Hermes Voice")
-                .setContentText(if (liveToken != null) "Watch Live · paired connection active" else BackgroundText.phoneNotification(status) ?: "Stopped")
+                .setContentText(context.tr(if (liveToken != null) "Watch Live · paired connection active" else BackgroundText.phoneNotification(status) ?: "Stopped"))
                 .setOngoing(true)
                 .setOnlyAlertOnce(true)
                 .setCategory(NotificationCompat.CATEGORY_SERVICE)
                 .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
                 .setContentIntent(open)
-                .addAction(0, "Stop", stop)
+                .addAction(0, context.tr("Stop"), stop)
                 .apply {
                     if (liveToken != null) {
                         val end = PendingIntent.getService(context, liveToken.hashCode(), Intent(context, PhoneRelayService::class.java)
                             .setAction(ACTION_END_LIVE).setData(liveActionData(liveToken))
                             .putExtra(EXTRA_LIVE_TOKEN, liveToken), PendingIntent.FLAG_IMMUTABLE)
-                        addAction(0, "End Live", end)
+                        addAction(0, context.tr("End Live"), end)
                     }
                 }
                 .build()

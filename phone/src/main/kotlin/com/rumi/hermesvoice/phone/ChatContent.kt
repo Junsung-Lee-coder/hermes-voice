@@ -39,6 +39,7 @@ import com.rumi.hermesvoice.core.attachments.AttachmentRefs
 import com.rumi.hermesvoice.core.text.Markdown
 import com.rumi.hermesvoice.core.text.MessageLinks
 import com.rumi.hermesvoice.core.text.MessageSegment
+import com.rumi.hermesvoice.l10n.tr
 
 /**
  * Opens a validated http/https link in the user's own browser (a plain ACTION_VIEW: no embedded browser, no script bridge, no
@@ -98,17 +99,19 @@ internal fun MessageBody(
                 Text(text, Modifier.testTag(tag))
             } else {
                 val annotated = remember(segments) { annotateLinks(segments) }
-                val actions = remember(links) {
-                    links.map { link -> CustomAccessibilityAction("Open link to ${LinkOpener.hostOf(link.url)}") { onOpenLink(link.url); true } }
+                val labels = links.map { link -> tr("Open link to {0}", LinkOpener.hostOf(link.url)) }
+                val actions = remember(links, labels) {
+                    links.mapIndexed { index, link -> CustomAccessibilityAction(labels[index]) { onOpenLink(link.url); true } }
                 }
                 LinkText(annotated, onOpenLink, Modifier.testTag(tag).semantics { customActions = actions })
             }
         }
         DisableSelection {
             refs.forEachIndexed { index, ref ->
+                val view = tr("View attachment {0}", ref.name)
                 OutlinedButton(
                     onClick = { onOpenAttachment(ref) },
-                    modifier = Modifier.heightIn(min = 48.dp).testTag("${tag}_file_$index").semantics { contentDescription = "View attachment ${ref.name}" },
+                    modifier = Modifier.heightIn(min = 48.dp).testTag("${tag}_file_$index").semantics { contentDescription = view },
                 ) {
                     Text("📎 ${ref.name}", maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }

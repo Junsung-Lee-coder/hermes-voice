@@ -137,8 +137,8 @@ class LiveTranscriptReaderR43RoboTest : PhoneRoboBase() {
         val alpha = conversation("alpha")
         showing()
         assertTrue(await { has("conversation_row_$alpha") })
-        assertEquals("title only", listOf("라우팅 대화"), rowTexts("reader_routing"))
-        assertEquals("title only", listOf("Live 대화"), rowTexts("reader_live"))
+        assertEquals("title only", listOf("Routing"), rowTexts("reader_routing"))
+        assertEquals("title only", listOf("Live"), rowTexts("reader_live"))
         assertEquals("exactly one divider", 1, rule.onAllNodes(tagIs("fixed_reader_divider"), useUnmergedTree = true).fetchSemanticsNodes().size)
         val top = { tag: String -> rule.onNodeWithTag(tag, useUnmergedTree = true).getBoundsInRoot().top.value }
         assertTrue("order", top("conversation_row_reader_routing") < top("conversation_row_reader_live"))

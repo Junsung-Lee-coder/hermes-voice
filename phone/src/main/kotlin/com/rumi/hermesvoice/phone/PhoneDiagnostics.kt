@@ -22,6 +22,7 @@ import com.rumi.hermesvoice.core.diag.DiagWatchClient
 import com.rumi.hermesvoice.core.diag.DiagWireV2
 import com.rumi.hermesvoice.core.diag.DiagWire
 import com.rumi.hermesvoice.core.watchlink.WatchLinkPaths
+import com.rumi.hermesvoice.l10n.tr
 import java.io.File
 import java.util.concurrent.Executor
 import java.util.concurrent.Executors
@@ -138,7 +139,7 @@ class PhoneDiagnostics(private val app: PhoneApp) {
             .putExtra(Intent.EXTRA_SUBJECT, "Hermes Voice diagnostics")
             .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         send.clipData = ClipData.newRawUri("diagnostics", uri)
-        val chooser = Intent.createChooser(send, "Share diagnostics").addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        val chooser = Intent.createChooser(send, context.tr("Share diagnostics")).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         chooser.clipData = ClipData.newRawUri("diagnostics", uri)
         return chooser
     }

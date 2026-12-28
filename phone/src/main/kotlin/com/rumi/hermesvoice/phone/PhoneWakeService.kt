@@ -14,6 +14,7 @@ import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import com.rumi.hermesvoice.core.background.BackgroundText
 import com.rumi.hermesvoice.core.background.PhoneWakeStatus
+import com.rumi.hermesvoice.l10n.tr
 
 /**
  * Keeps the Phone process in the foreground-service state while the user has switched on
@@ -139,8 +140,8 @@ class PhoneWakeService : Service() {
 
         fun createChannel(context: Context) {
             context.getSystemService(NotificationManager::class.java).createNotificationChannel(
-                NotificationChannel(CHANNEL, "Wake phrase in the background", NotificationManager.IMPORTANCE_LOW).apply {
-                    description = "Shown while Hermes Voice may listen for the wake phrase with the app closed"
+                NotificationChannel(CHANNEL, context.tr("Wake phrase in the background"), NotificationManager.IMPORTANCE_LOW).apply {
+                    description = context.tr("Shown while Hermes Voice may listen for the wake phrase with the app closed")
                 })
         }
 
@@ -152,13 +153,13 @@ class PhoneWakeService : Service() {
             return NotificationCompat.Builder(context, CHANNEL)
                 .setSmallIcon(R.drawable.ic_stat_voice)
                 .setContentTitle("Hermes Voice")
-                .setContentText(BackgroundText.phoneWakeNotification(status) ?: "Stopped")
+                .setContentText(context.tr(BackgroundText.phoneWakeNotification(status) ?: "Stopped"))
                 .setOngoing(true)
                 .setOnlyAlertOnce(true)
                 .setCategory(NotificationCompat.CATEGORY_SERVICE)
                 .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
                 .setContentIntent(open)
-                .addAction(0, "Stop", stop)
+                .addAction(0, context.tr("Stop"), stop)
                 .build()
         }
     }

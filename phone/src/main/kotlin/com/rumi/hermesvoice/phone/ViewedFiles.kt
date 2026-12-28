@@ -6,6 +6,7 @@ import android.net.Uri
 import androidx.core.content.FileProvider
 import com.rumi.hermesvoice.core.attachments.FilePreview
 import com.rumi.hermesvoice.core.attachments.PreviewKind
+import com.rumi.hermesvoice.l10n.tr
 import java.io.File
 import java.util.concurrent.atomic.AtomicLong
 
@@ -136,7 +137,7 @@ internal object ViewedFiles {
         val file = viewed.file.takeIf { shareable(context, it) } ?: return null
         val uri: Uri = uriFor(file)
         val view = Intent(Intent.ACTION_VIEW).setDataAndType(uri, viewed.mimeType).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-        return Intent.createChooser(view, "Open with").addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION).also {
+        return Intent.createChooser(view, context.tr("Open with")).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION).also {
             it.clipData = android.content.ClipData.newRawUri("attachment", uri)
         }
     }

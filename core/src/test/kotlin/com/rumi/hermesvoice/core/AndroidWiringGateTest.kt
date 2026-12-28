@@ -364,7 +364,7 @@ class AndroidWiringGateTest {
             assertFalse(service.contains("START_STICKY") || service.contains("START_REDELIVER_INTENT"))
             assertTrue(service.substringAfter("ACTION_STOP -> {").substringBefore("ACTION_START -> {").contains(stop))
             assertTrue(service.substringAfter("override fun onDestroy()").contains(gone))
-            assertTrue(service.contains(".addAction(0, \"Stop\", stop)") && service.contains(".setOngoing(true)"))
+            assertTrue(Regex("""\.addAction\(0, (?:\w+\.)?(?:tr\()?"Stop"\)?, stop\)""").containsMatchIn(service) && service.contains(".setOngoing(true)"))
             assertTrue(service.contains("PendingIntent.FLAG_IMMUTABLE") && !service.contains("FLAG_MUTABLE"))
             assertFalse("no full-screen intent or screen wake", service.contains("setFullScreenIntent") || service.contains("ACQUIRE_CAUSES_WAKEUP"))
         }

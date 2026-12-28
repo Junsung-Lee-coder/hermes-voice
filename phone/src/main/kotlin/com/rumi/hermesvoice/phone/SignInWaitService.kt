@@ -14,6 +14,7 @@ import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Deferred
+import com.rumi.hermesvoice.l10n.tr
 
 internal const val SIGN_IN_TAG = "HermesVoiceSignIn"
 
@@ -28,12 +29,12 @@ class SignInWaitService : Service() {
         }
         val started = try {
             getSystemService(NotificationManager::class.java).createNotificationChannel(
-                NotificationChannel(CHANNEL, "Dashboard sign-in", NotificationManager.IMPORTANCE_LOW),
+                NotificationChannel(CHANNEL, this.tr("Dashboard sign-in"), NotificationManager.IMPORTANCE_LOW),
             )
             val notification = NotificationCompat.Builder(this, CHANNEL)
                 .setSmallIcon(R.drawable.ic_stat_voice)
                 .setContentTitle(getString(R.string.app_name))
-                .setContentText("Finishing Hermes sign-in…")
+                .setContentText(this.tr("Finishing Hermes sign-in…"))
                 .setCategory(NotificationCompat.CATEGORY_SERVICE)
                 .setOngoing(true)
                 .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)

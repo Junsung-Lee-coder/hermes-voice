@@ -49,7 +49,7 @@ object SettingsHelp {
         "That device's Live OFF, a headset privacy change, sign-out or an account change take the authority back, and a request not yet sent is reported as not submitted. Navigating, and the background relay's or standby's Stop, don't cancel delegated work.",
     ))
 
-    fun lateReplyLiveMic() = HelpTopic("late_reply_live_mic", "늦은 답변 재생 시 Live 마이크 켜기", listOf(
+    fun lateReplyLiveMic() = HelpTopic("late_reply_live_mic", "Turn on Live mic for late replies", listOf(
         "OFF, the default: an eligible reply that arrives after a call plays through Live with no Live microphone, and nothing you say reaches Live. If the latest delivered request observed by this Phone was typed, session replies stay text-only even with Live ON. Turning this off during an eligible playback stops its microphone; the reply keeps playing.",
         "ON: that playback also opens the Live microphone, so you can answer, under the current permission and private-audio rules. Without them it plays with no microphone.",
         "This doesn't change a call you start with Talk or a wake phrase, or wake-phrase listening. Changing it starts nothing. Live uses the setting from this Phone on the Watch too.",
@@ -246,7 +246,7 @@ object SettingsHelp {
         require(device == "Phone" || device == "Watch")
         return HelpTopic(if (device == "Phone") PHONE_CHARGING else WATCH_CHARGING,
             "$device: Always listen while charging", listOf(
-                "충전 중 항상 듣기. Off by default. Saved independently for Phone and Watch in this phone's settings; the Watch mirrors its own choice.",
+                "Always listen while charging. Off by default. Saved independently for Phone and Watch in this phone's settings; the Watch mirrors its own choice.",
                 "On, while this device is connected to external power and Android reports charging or full, its selected, armed standby may keep listening " +
                     "with its own screen off or in ambient display, even with screen-off recognition off or after the ordinary five-second screen window. " +
                     "Phone charging never authorizes the Watch, or the other way around.",

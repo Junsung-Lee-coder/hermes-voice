@@ -16,6 +16,7 @@ import com.rumi.hermesvoice.core.notify.ReplyAlertContent
 import com.rumi.hermesvoice.core.notify.ReplyAlertPort
 import com.rumi.hermesvoice.core.notify.ReplyPreview
 import com.rumi.hermesvoice.notify.AndroidReplyNotifications
+import com.rumi.hermesvoice.l10n.tr
 
 /**
  * The Phone's arrival alert for an unspoken final answer: its own channel (default importance, so the system's vibration or
@@ -66,9 +67,11 @@ class ReplyAlertNotifier(private val context: Context) : ReplyAlertPort {
             val channelId = if (quiet) ReplyAlertContent.QUIET_CHANNEL_ID else ReplyAlertContent.CHANNEL_ID
             val id = if (proactive) PROACTIVE_NOTICE_ID else LIVE_NOTICE_ID
             val open = PendingIntent.getActivity(context, id, Intent(context, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP), PendingIntent.FLAG_IMMUTABLE)
-            val publicVersion = NotificationCompat.Builder(context, channelId).setSmallIcon(R.drawable.ic_stat_voice).setContentTitle(ReplyAlertContent.PUBLIC_TITLE).setContentText(ReplyAlertContent.PUBLIC_BODY).build()
-            val builder = NotificationCompat.Builder(context, channelId).setSmallIcon(R.drawable.ic_stat_voice).setContentTitle(if (proactive) "Hermes message" else "Live request").setContentText(text)
-                .setStyle(NotificationCompat.BigTextStyle().bigText(text)).setCategory(NotificationCompat.CATEGORY_MESSAGE)
+            val publicVersion = NotificationCompat.Builder(context, channelId).setSmallIcon(R.drawable.ic_stat_voice).setContentTitle(ReplyAlertContent.PUBLIC_TITLE).setContentText(context.tr(ReplyAlertContent.PUBLIC_BODY)).build()
+            // A proactive message is Hermes' own words; a request notice is the app's.
+            val shown = if (proactive) text else context.tr(text)
+            val builder = NotificationCompat.Builder(context, channelId).setSmallIcon(R.drawable.ic_stat_voice).setContentTitle(context.tr(if (proactive) "Hermes message" else "Live request")).setContentText(shown)
+                .setStyle(NotificationCompat.BigTextStyle().bigText(shown)).setCategory(NotificationCompat.CATEGORY_MESSAGE)
                 .setPriority(if (quiet) NotificationCompat.PRIORITY_LOW else NotificationCompat.PRIORITY_DEFAULT)
                 .setVisibility(NotificationCompat.VISIBILITY_PRIVATE).setPublicVersion(publicVersion).setContentIntent(open)
             if (quiet) builder.setSilent(true).setGroupAlertBehavior(NotificationCompat.GROUP_ALERT_SUMMARY)
@@ -144,12 +147,15 @@ class ReplyAlertNotifier(private val context: Context) : ReplyAlertPort {
         val publicVersion = NotificationCompat.Builder(context, channelId)
             .setSmallIcon(R.drawable.ic_stat_voice)
             .setContentTitle(ReplyAlertContent.PUBLIC_TITLE)
-            .setContentText(ReplyAlertContent.PUBLIC_BODY)
+            .setContentText(context.tr(ReplyAlertContent.PUBLIC_BODY))
             .build()
+        // An answer's preview is Hermes' own words; a notice (it has a title) is the app's text.
+        val title = preview?.title
+        val shown = if (preview == null || title == null) preview else ReplyPreview.notice(context.tr(title), context.tr(preview.expanded)) ?: preview
         val builder = NotificationCompat.Builder(context, channelId)
             .setSmallIcon(R.drawable.ic_stat_voice)
-            .setContentTitle(preview?.title ?: ReplyAlertContent.TITLE)
-            .setContentText(preview?.summary ?: ReplyAlertContent.BODY)
+            .setContentTitle(shown?.title ?: context.tr(ReplyAlertContent.TITLE))
+            .setContentText(shown?.summary ?: context.tr(ReplyAlertContent.BODY))
             .setCategory(NotificationCompat.CATEGORY_MESSAGE)
             .setPriority(if (quiet) NotificationCompat.PRIORITY_LOW else NotificationCompat.PRIORITY_DEFAULT)
             .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
@@ -162,7 +168,7 @@ class ReplyAlertNotifier(private val context: Context) : ReplyAlertPort {
             })
         if (quiet) builder.setSilent(true).setGroupAlertBehavior(NotificationCompat.GROUP_ALERT_SUMMARY)
         if (localOnly) builder.setLocalOnly(true)
-        if (preview != null) builder.setStyle(NotificationCompat.BigTextStyle().bigText(preview.expanded))
+        if (shown != null) builder.setStyle(NotificationCompat.BigTextStyle().bigText(shown.expanded))
         return builder.build()
     }
 
@@ -177,13 +183,13 @@ class ReplyAlertNotifier(private val context: Context) : ReplyAlertPort {
         fun createChannel(context: Context) {
             val manager = context.getSystemService(NotificationManager::class.java)
             manager.createNotificationChannel(
-                NotificationChannel(ReplyAlertContent.CHANNEL_ID, ReplyAlertContent.CHANNEL_NAME, NotificationManager.IMPORTANCE_DEFAULT).apply {
-                    description = "Tells you a reply arrived when it was not spoken"
+                NotificationChannel(ReplyAlertContent.CHANNEL_ID, context.tr(ReplyAlertContent.CHANNEL_NAME), NotificationManager.IMPORTANCE_DEFAULT).apply {
+                    description = context.tr("Tells you a reply arrived when it was not spoken")
                     lockscreenVisibility = Notification.VISIBILITY_PRIVATE
                 })
             manager.createNotificationChannel(
-                NotificationChannel(ReplyAlertContent.QUIET_CHANNEL_ID, ReplyAlertContent.QUIET_CHANNEL_NAME, NotificationManager.IMPORTANCE_LOW).apply {
-                    description = "Tells you a reply arrived while the headset is the only output; makes no sound"
+                NotificationChannel(ReplyAlertContent.QUIET_CHANNEL_ID, context.tr(ReplyAlertContent.QUIET_CHANNEL_NAME), NotificationManager.IMPORTANCE_LOW).apply {
+                    description = context.tr("Tells you a reply arrived while the headset is the only output; makes no sound")
                     lockscreenVisibility = Notification.VISIBILITY_PRIVATE
                     setSound(null, null)
                     enableVibration(false)

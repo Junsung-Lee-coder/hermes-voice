@@ -50,6 +50,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.rumi.hermesvoice.core.attachments.PreviewKind
+import com.rumi.hermesvoice.l10n.tr
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -102,14 +103,14 @@ internal fun AttachmentViewerHost(state: AttachmentViewerState?, model: PhoneVie
         Surface(Modifier.fillMaxSize().testTag("attachment_viewer"), color = MaterialTheme.colorScheme.surface) {
             Column(Modifier.fillMaxSize()) {
                 Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-                    TextButton(onClick = model::closeViewer, modifier = Modifier.heightIn(min = 48.dp).testTag("viewer_close")) { Text("Close") }
+                    TextButton(onClick = model::closeViewer, modifier = Modifier.heightIn(min = 48.dp).testTag("viewer_close")) { Text(tr("Close")) }
                     Text(state.title, Modifier.weight(1f).padding(horizontal = 8.dp).testTag("viewer_title"), maxLines = 1, overflow = TextOverflow.Ellipsis,
                         style = MaterialTheme.typography.titleSmall)
                 }
                 Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
                     when (state.phase) {
                         ViewerPhase.LOADING -> CircularProgressIndicator(Modifier.testTag("viewer_loading"))
-                        ViewerPhase.FAILED -> Text(state.error ?: "This file can't be shown", Modifier.padding(24.dp).testTag("viewer_error"),
+                        ViewerPhase.FAILED -> Text(tr(state.error ?: "This file can't be shown"), Modifier.padding(24.dp).testTag("viewer_error"),
                             color = MaterialTheme.colorScheme.error)
                         ViewerPhase.READY -> state.file?.let { ViewerBody(it) }
                     }
@@ -128,10 +129,10 @@ internal fun AttachmentViewerHost(state: AttachmentViewerState?, model: PhoneVie
                                 } catch (_: SecurityException) {
                                     "No app can open this file"
                                 }
-                            }, modifier = Modifier.heightIn(min = 48.dp).testTag("viewer_open_with")) { Text("Open with") }
-                            OutlinedButton(onClick = { saver.launch(viewed.name) }, modifier = Modifier.heightIn(min = 48.dp).testTag("viewer_save")) { Text("Save") }
+                            }, modifier = Modifier.heightIn(min = 48.dp).testTag("viewer_open_with")) { Text(tr("Open with")) }
+                            OutlinedButton(onClick = { saver.launch(viewed.name) }, modifier = Modifier.heightIn(min = 48.dp).testTag("viewer_save")) { Text(tr("Save")) }
                         }
-                        note?.let { Text(it, Modifier.testTag("viewer_note"), style = MaterialTheme.typography.bodySmall) }
+                        note?.let { Text(tr(it), Modifier.testTag("viewer_note"), style = MaterialTheme.typography.bodySmall) }
                     }
                 }
             }
@@ -156,7 +157,7 @@ private fun FileCard(viewed: ViewedAttachment, reason: String = "This kind of fi
     Column(Modifier.padding(24.dp).testTag("viewer_file_card"), verticalArrangement = Arrangement.spacedBy(6.dp)) {
         Text("📄 ${viewed.name}", style = MaterialTheme.typography.titleMedium)
         Text("${viewed.mimeType} · ${readableSize(viewed.size)}", color = MaterialTheme.colorScheme.onSurfaceVariant)
-        Text(reason, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Text(tr(reason), color = MaterialTheme.colorScheme.onSurfaceVariant)
     }
 }
 
@@ -171,7 +172,7 @@ private fun ImageBody(viewed: ViewedAttachment) {
     var scale by remember { mutableFloatStateOf(1f) }
     var offset by remember { mutableStateOf(Offset.Zero) }
     Image(
-        decoded.asImageBitmap(), contentDescription = "Picture ${viewed.name}", contentScale = ContentScale.Fit,
+        decoded.asImageBitmap(), contentDescription = tr("Picture {0}", viewed.name), contentScale = ContentScale.Fit,
         modifier = Modifier.fillMaxSize().testTag("viewer_image")
             .pointerInput(Unit) { detectTapGestures(onDoubleTap = { scale = 1f; offset = Offset.Zero }) }
             .pointerInput(Unit) {
@@ -210,13 +211,13 @@ private fun PdfBody(viewed: ViewedAttachment) {
             val page by produceState<Bitmap?>(null, opened, index) { value = withContext(Dispatchers.Default) { opened.render(index) } }
             val bitmap = page
             if (bitmap != null) {
-                Image(bitmap.asImageBitmap(), contentDescription = "Page ${index + 1} of ${opened.renderer.pageCount}", contentScale = ContentScale.FillWidth,
+                Image(bitmap.asImageBitmap(), contentDescription = tr("Page {0} of {1}", index + 1, opened.renderer.pageCount), contentScale = ContentScale.FillWidth,
                     modifier = Modifier.fillMaxWidth())
             } else {
                 Box(Modifier.fillMaxWidth().heightIn(min = 200.dp), contentAlignment = Alignment.Center) { CircularProgressIndicator() }
             }
         }
-        if (opened.renderer.pageCount > pages) item { Text("Showing the first $pages of ${opened.renderer.pageCount} pages. Use Open with for the rest.", Modifier.padding(16.dp)) }
+        if (opened.renderer.pageCount > pages) item { Text(tr("Showing the first {0} of {1} pages. Use Open with for the rest.", pages, opened.renderer.pageCount), Modifier.padding(16.dp)) }
     }
 }
 

@@ -8,6 +8,7 @@ import android.os.IBinder
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
+import com.rumi.hermesvoice.l10n.tr
 
 /** On-demand microphone lease only. No idle playback type, sticky restart, or automatic PCM recovery. */
 class PhoneManualService : Service() {
@@ -67,9 +68,9 @@ class PhoneManualService : Service() {
             .setData(android.net.Uri.parse("hermesvoice://capture/$generation")).putExtra(EXTRA_GENERATION, generation)
         val stop = PendingIntent.getService(this, generation.hashCode(), action, PendingIntent.FLAG_IMMUTABLE)
         return NotificationCompat.Builder(this, CHANNEL).setSmallIcon(R.drawable.ic_stat_voice)
-            .setContentTitle("Hermes Voice · Phone recording").setContentText(text).setOngoing(true).setOnlyAlertOnce(true)
+            .setContentTitle(this.tr("Hermes Voice · Phone recording")).setContentText(this.tr(text)).setOngoing(true).setOnlyAlertOnce(true)
             .setCategory(NotificationCompat.CATEGORY_SERVICE).setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
-            .setContentIntent(open).addAction(0, "Stop", stop).build()
+            .setContentIntent(open).addAction(0, this.tr("Stop"), stop).build()
     }
 
     companion object {
@@ -82,7 +83,7 @@ class PhoneManualService : Service() {
             private set
         fun createChannel(context: Context) {
             context.getSystemService(NotificationManager::class.java).createNotificationChannel(
-                NotificationChannel(CHANNEL, "Phone recording", NotificationManager.IMPORTANCE_LOW))
+                NotificationChannel(CHANNEL, context.tr("Phone recording"), NotificationManager.IMPORTANCE_LOW))
         }
         fun admission(context: Context): ManualAdmission = ManualAdmission { token, _ ->
             ContextCompat.startForegroundService(context, Intent(context, PhoneManualService::class.java)

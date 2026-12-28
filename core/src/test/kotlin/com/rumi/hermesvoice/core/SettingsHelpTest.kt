@@ -159,7 +159,7 @@ class SettingsHelpTest {
     @Test
     fun `help names only controls that exist and states when typed answers are spoken`() {
         val diagnostics = SettingsHelp.diagnostics().text
-        assertTrue(diagnostics.contains("\"Clear this phone's log\"") && phoneSource("MainActivity").contains("Text(\"Clear this phone's log\")"))
+        assertTrue(diagnostics.contains("\"Clear this phone's log\"") && phoneSource("MainActivity").contains("Text(tr(\"Clear this phone's log\"))"))
         assertFalse("the Watch has no such control", diagnostics.contains("Clear this watch's log"))
         val headset = SettingsHelp.useHeadset().text
         assertTrue(headset.contains("\"Delete chat messages…\"") && phoneSource("MainActivity").contains("\"Delete chat messages…\""))

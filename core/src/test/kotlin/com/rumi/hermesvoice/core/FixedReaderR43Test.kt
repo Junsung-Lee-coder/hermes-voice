@@ -107,7 +107,7 @@ class FixedReaderR43Test {
         assertEquals(ReaderKind.ROUTING, ReaderRequest.decode(request("routing"))!!.kind)
         val withId = org.json.JSONObject().put("v", 1).put("req_id", "rd-fixed-2").put("kind", "routing").put("session_id", "evil").toString().toByteArray()
         assertNull("the Watch can name no router id", ReaderRequest.decode(withId)!!.sessionId)
-        assertEquals("live", FixedReader.LIVE.wire); assertEquals("라우팅 대화", FixedReader.ROUTING.title); assertEquals("Live 대화", FixedReader.LIVE.title)
+        assertEquals("live", FixedReader.LIVE.wire); assertEquals("Routing", FixedReader.ROUTING.title); assertEquals("Live", FixedReader.LIVE.title)
     }
 
     @Test fun theServiceAnswersRoutingAbsenceTruthfullyAndHidesTheRouterId() = runBlocking {

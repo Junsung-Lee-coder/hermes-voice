@@ -49,6 +49,7 @@ import com.rumi.hermesvoice.core.text.MdAlign
 import com.rumi.hermesvoice.core.text.MdBlock
 import com.rumi.hermesvoice.core.text.MdInline
 import com.rumi.hermesvoice.core.text.MdRun
+import com.rumi.hermesvoice.l10n.tr
 
 private const val MD_URL_TAG = "URL"
 
@@ -162,8 +163,9 @@ internal fun MarkdownText(inlines: List<MdInline>, style: TextStyle, tag: String
         Text(annotated, modifier.testTag(tag), style = full)
         return
     }
-    val actions = remember(links) {
-        links.map { url -> CustomAccessibilityAction("Open link to ${LinkOpener.hostOf(url)}") { onOpenLink(url); true } }
+    val labels = links.map { url -> tr("Open link to {0}", LinkOpener.hostOf(url)) }
+    val actions = remember(links, labels) {
+        links.mapIndexed { index, url -> CustomAccessibilityAction(labels[index]) { onOpenLink(url); true } }
     }
     val layout = remember { mutableStateOf<TextLayoutResult?>(null) }
     Text(

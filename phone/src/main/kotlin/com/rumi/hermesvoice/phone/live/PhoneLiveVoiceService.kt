@@ -11,6 +11,7 @@ import com.rumi.hermesvoice.core.VoiceOrigin
 import com.rumi.hermesvoice.phone.MainActivity
 import com.rumi.hermesvoice.phone.PhoneApp
 import com.rumi.hermesvoice.phone.R
+import com.rumi.hermesvoice.l10n.tr
 
 /** Execution lease, restarted by Android only in its resident role. Ordinary Watch relay uses connectedDevice, not Phone microphone.
  * API 29+ type; API 34+ declared CONNECTED_DEVICE plus existing CHANGE_NETWORK_STATE prerequisite.
@@ -31,10 +32,10 @@ class PhoneLiveVoiceService:Service(){
     @Volatile var microphoneHeld=false;private set
     private fun residentType()=if(!resident)0 else ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE or ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK or (if(microphoneHeld)ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE else 0)
     private fun residentNotification():Notification {
-        getSystemService(NotificationManager::class.java).createNotificationChannel(NotificationChannel("live_call","Live voice call",NotificationManager.IMPORTANCE_LOW))
+        getSystemService(NotificationManager::class.java).createNotificationChannel(NotificationChannel("live_call",this.tr("Live voice call"),NotificationManager.IMPORTANCE_LOW))
         val open=PendingIntent.getActivity(this,48,Intent(this,MainActivity::class.java),PendingIntent.FLAG_IMMUTABLE)
         return NotificationCompat.Builder(this,"live_call").setSmallIcon(R.drawable.ic_stat_voice)
-            .setContentTitle("Hermes Voice · Live on").setContentText("Ready for replies from your conversations · no call or microphone until one is needed")
+            .setContentTitle(this.tr("Hermes Voice · Live on")).setContentText(this.tr("Ready for replies from your conversations · no call or microphone until one is needed"))
             .setOngoing(true).setLocalOnly(true).setOnlyAlertOnce(true).setContentIntent(open).setCategory(NotificationCompat.CATEGORY_SERVICE).build()
     }
     /** What the foreground service last entered with. A resident refresh only adds to it, and keeps the words of a call that is up. */
@@ -52,7 +53,7 @@ class PhoneLiveVoiceService:Service(){
     /** What the notification says and offers while [incoming]'s call is up. */
     private fun callNotification(incoming:Long,relay:Boolean,inputOnly:Boolean,capture:Boolean,outputOnly:Boolean):Notification {
         val live=PhoneApp.from(this).live
-        getSystemService(NotificationManager::class.java).createNotificationChannel(NotificationChannel("live_call","Live voice call",NotificationManager.IMPORTANCE_LOW))
+        getSystemService(NotificationManager::class.java).createNotificationChannel(NotificationChannel("live_call",this.tr("Live voice call"),NotificationManager.IMPORTANCE_LOW))
         val open=PendingIntent.getActivity(this,48,Intent(this,MainActivity::class.java),PendingIntent.FLAG_IMMUTABLE)
         val end=PendingIntent.getService(this,incoming.hashCode(),Intent(this,PhoneLiveVoiceService::class.java).setAction("end")
             .setData(android.net.Uri.parse("hermesvoice://live/$incoming")).putExtra("generation",incoming),PendingIntent.FLAG_IMMUTABLE)
@@ -66,8 +67,8 @@ class PhoneLiveVoiceService:Service(){
             else->"Phone Live microphone and audio · End stops Live, not Hermes work"
         }
         return NotificationCompat.Builder(this,"live_call").setSmallIcon(R.drawable.ic_stat_voice)
-            .setContentTitle("Hermes Voice · Live").setContentText(words)
-            .setOngoing(true).setOnlyAlertOnce(true).setContentIntent(open).addAction(0,"End Live",end).setCategory(NotificationCompat.CATEGORY_SERVICE).build()
+            .setContentTitle(this.tr("Hermes Voice · Live")).setContentText(this.tr(words))
+            .setOngoing(true).setOnlyAlertOnce(true).setContentIntent(open).addAction(0,this.tr("End Live"),end).setCategory(NotificationCompat.CATEGORY_SERVICE).build()
     }
     private fun show(notification:Notification){lastNotification=notification;runCatching{getSystemService(NotificationManager::class.java).notify(48,notification)}}
     /** Stops a start only if nothing here is still valid: a late or refused request says nothing about a resident or a newer call's owner. */
@@ -194,7 +195,7 @@ class PhoneLiveVoiceService:Service(){
         if(!captureOwned||!relayOwned||running!==this||inputMedia!=media||inputRequest!=request)return
         captureOwned=false;inputMedia=null;inputRequest=null
         lastNotification?.let{n->runCatching{
-            val updated=Notification.Builder.recoverBuilder(this,n).setContentText("Watch microphone · Phone relay/private output; no Phone capture").build()
+            val updated=Notification.Builder.recoverBuilder(this,n).setContentText(this.tr("Watch microphone · Phone relay/private output; no Phone capture")).build()
             lastNotification=updated
             val type=residentType() or ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE or (if(outputOwned)ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK else 0)
             ServiceCompat.startForeground(this,48,updated,type);heldTypes=type
