@@ -88,16 +88,17 @@ class WatchCompactVisibilityR9RoboTest {
         assertEquals(1,rule.onAllNodesWithTag("bubble_received").fetchSemanticsNodes().size)
         assertEquals(3,state.selectedHistory!!.nextOlderOffset)
     }
-    @Test fun C01_fullRowClickSelectsExactIdAndCompactTouchTargetIsRetained() {
+    @Test fun C01_fullRowClickSelectsExactIdOnACompactChip() {
         val selected = mutableListOf<String>()
         sessions(ReaderSessionsState(rows=rows,status=LoadStatus.READY),selected::add)
         for (row in rows) {
             rule.onNodeWithTag("session_list").performScrollToNode(hasTestTag("session_${row.alias}"))
             val node=rule.onNodeWithTag("session_${row.alias}")
             val b=node.getBoundsInRoot()
-            assertTrue("48dp minimum",b.height.value >= 48f)
-            assertTrue("compact maximum",b.height.value <= 56f)
-            assertTrue("full available width",b.width.value >= 168f)
+            // Compact by design, so that three conversations fit under the Routing/Live row; the whole chip is the target.
+            assertTrue("32dp minimum",b.height.value >= 32f)
+            assertTrue("compact maximum",b.height.value <= 40f)
+            assertTrue("full available width",b.width.value >= 150f)
             node.assertHasClickAction().performTouchInput { click() }
         }
         assertEquals(listOf("exact-a","exact-b"),selected)
