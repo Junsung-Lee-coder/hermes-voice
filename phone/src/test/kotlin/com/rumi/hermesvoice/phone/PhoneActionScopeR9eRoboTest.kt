@@ -26,10 +26,12 @@ import java.util.concurrent.TimeUnit
 class PhoneActionScopeR9eRoboTest : PhoneNavRoboBase() {
     private val key="session_list_titles_v1"
     private fun listJob(model: PhoneViewModel) = PhoneViewModel::class.java.getDeclaredField("listJob").also { it.isAccessible=true }.get(model) as? Job
+    private fun activityJob(model: PhoneViewModel) = PhoneViewModel::class.java.getDeclaredField("activityJob").also { it.isAccessible=true }.get(model) as? Job
+    /** The action's own job. When the login ended just before it, the action also moves the screen's activity observer to a new job. */
     private fun startJob(model: PhoneViewModel, start: () -> Unit): Job {
         val before=model.viewModelScope.coroutineContext[Job]!!.children.toSet()
         start()
-        return model.viewModelScope.coroutineContext[Job]!!.children.single { it !in before }
+        return model.viewModelScope.coroutineContext[Job]!!.children.single { it !in before && it !== activityJob(model) }
     }
     private fun signInB(model: PhoneViewModel, only: String): HermesBearerSession {
         fake.rows.keys.filter { it!=only }.forEach { fake.setCreatedSource(it,"discord") }
@@ -112,7 +114,7 @@ class PhoneActionScopeR9eRoboTest : PhoneNavRoboBase() {
     @Test fun C07_currentArchiveAuthLossStillInvalidates() {
         val a=titled("Current","r9e-archive");val model=showWith(a);openCard(model,a)
         waitFor("list ends") { listJob(model)?.isCompleted==true }
-        fake.rejectAccessTokens=setOf(fake.accessToken);fake.refreshAccepted=false
+        fake.refreshAccepted=false;fake.rejectAccessTokens=setOf(fake.accessToken)
         val job=startJob(model) { model.setArchived(model.state.value.selected!!,true) }
         waitFor("current archive auth-loss naturally ends") { job.isCompleted }
         check(fake.refreshes==1 && app.tokens.load()==null)
@@ -171,7 +173,7 @@ class PhoneActionScopeR9eRoboTest : PhoneNavRoboBase() {
                 return response
             }
         }
-        fake.rejectAccessTokens=setOf(fake.accessToken);fake.refreshAccepted=false
+        fake.refreshAccepted=false;fake.rejectAccessTokens=setOf(fake.accessToken)
         try {
             val old=startJob(model) { model.open(model.state.value.conversations.single().owned) }
             waitFor("A actual refresh response held") { entered.count==0L }
@@ -186,7 +188,7 @@ class PhoneActionScopeR9eRoboTest : PhoneNavRoboBase() {
         val a=titled("Current","r9e-current");seed(a,2)
         val model=showWith(a);openCard(model,a)
         waitFor("cache committed") { app.localStore.getString(key)?.contains(a)==true && listJob(model)?.isCompleted==true }
-        fake.rejectAccessTokens=setOf(fake.accessToken);fake.refreshAccepted=false
+        fake.refreshAccepted=false;fake.rejectAccessTokens=setOf(fake.accessToken)
         val job=startJob(model) { model.open(model.state.value.selected!!) }
         waitFor("current real auth-loss action ends") { job.isCompleted }
         check(fake.refreshes==1 && app.tokens.load()==null)
@@ -195,6 +197,28 @@ class PhoneActionScopeR9eRoboTest : PhoneNavRoboBase() {
         assertTrue(model.state.value.status.startsWith("Sign in"))
         waitFor("current title invalidation is durable") { app.localStore.getString(key)=="{}" }
     }
+    /** The rejected refresh clears the login on a worker. Whatever asks for the wiring next builds a new one for the signed-out state;
+     * here that happens before the screen is told, because this thread does not run the main looper while it waits. */
+    private fun lossAfterWiringReplaced(start: (PhoneViewModel) -> Unit) {
+        val a=titled("Current","r9e-replaced");seed(a,2)
+        val model=showWith(a);openCard(model,a)
+        waitFor("cache committed") { app.localStore.getString(key)?.contains(a)==true && listJob(model)?.isCompleted==true }
+        waitFor("the opened page is shown") { model.state.value.history.isNotEmpty() }
+        val original=app.wiring()
+        fake.refreshAccepted=false;fake.rejectAccessTokens=setOf(fake.accessToken)
+        val job=startJob(model) { start(model) }
+        val end=System.nanoTime()+20_000_000_000L
+        while(app.tokens.load()!=null && System.nanoTime()<end) Thread.sleep(10)
+        assertNull("the real rejected refresh cleared the login",app.tokens.load())
+        assertNotSame("the signed-out state has a wiring of its own",original,app.wiring())
+        assertTrue("the screen was not told yet",model.state.value.signedIn)
+        waitFor("current real auth-loss action ends") { job.isCompleted }
+        assertFalse("the auth loss reaches the screen",model.state.value.signedIn);assertTrue(shown(model).isEmpty())
+        assertNull(model.state.value.selected);assertTrue(model.state.value.history.isEmpty())
+        assertTrue(model.state.value.status.startsWith("Sign in"))
+    }
+    @Test fun C08_currentOpenAuthLossIsShownAfterTheWiringWasReplaced()=lossAfterWiringReplaced { it.open(it.state.value.selected!!) }
+    @Test fun C09_currentListAuthLossIsShownAfterTheWiringWasReplaced()=lossAfterWiringReplaced { it.refresh() }
     @Test fun C02_ordinarySameAccountTokenRefreshStillOpensHistory() {
         val a=titled("Current","r9e-refresh");seed(a,2,"current")
         val model=showWith(a);waitFor("list ends") { listJob(model)?.isCompleted==true }
@@ -225,7 +249,7 @@ class PhoneActionScopeR9eRoboTest : PhoneNavRoboBase() {
         val a=titled("Current","r9e-older");seed(a,110)
         val model=showWith(a);openCard(model,a)
         waitFor("newest history published") { model.state.value.hasOlder && model.state.value.history.isNotEmpty() }
-        fake.rejectAccessTokens=setOf(fake.accessToken);fake.refreshAccepted=false
+        fake.refreshAccepted=false;fake.rejectAccessTokens=setOf(fake.accessToken)
         model.loadOlder()
         waitFor("older actual auth loss") { app.tokens.load()==null && !model.state.value.olderLoading }
         assertFalse(model.state.value.signedIn);assertNull(model.state.value.selected)

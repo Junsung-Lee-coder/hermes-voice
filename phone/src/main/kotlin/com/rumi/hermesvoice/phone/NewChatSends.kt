@@ -47,7 +47,10 @@ enum class NewChatPhase {
 }
 
 /** One typed request of a New chat; [reply] is the router's question, or what became of the request. */
-data class NewChatTurn(val id: Long, val text: String, val phase: NewChatPhase, val reply: String? = null)
+data class NewChatTurn(val id: Long, val text: String, val phase: NewChatPhase, val reply: String? = null) {
+    /** Hermes did not, or may not, have the words: said and kept also when it ended because its sign-in expired. */
+    val unanswered: Boolean get() = phase == NewChatPhase.NOT_SENT || phase == NewChatPhase.UNRESOLVED
+}
 
 /**
  * A New chat's typed requests, owned by the application like [TextSends] (a screen only observes them). Each request goes to the existing
@@ -241,7 +244,7 @@ class NewChatSends(private val scope: CoroutineScope, private val app: PhoneApp)
         Log.i(TAG, "new chat request=#${turn.id} phase=${turn.phase}")
         app.mainScope.launch {
             // An outcome of another sign-in is neither shown nor kept.
-            if (!app.asyncActionCurrent(origin)) return@launch
+            if (!app.asyncActionCurrent(origin, authLost = turn.unanswered)) return@launch
             val shown = screen
             val deleted = deletedSince(turn.id)
             // R124: every phase is kept with the request (the router's words too), until the user's delete.
@@ -269,7 +272,7 @@ class NewChatSends(private val scope: CoroutineScope, private val app: PhoneApp)
             val durable = withContext(Dispatchers.IO) { app.replyInput.persistBeforeTyped(ns, input) }
             if (!durable) {
                 finished(ns, input, SendDelivery.NOT_SENT)
-                publish(origin, key, turn(NewChatPhase.NOT_SENT, "input-mode custody could not be saved"))
+                publish(origin, key, turn(NewChatPhase.NOT_SENT, if (app.signInExpired(origin)) SIGN_IN_AGAIN else "input-mode custody could not be saved"))
                 return
             }
             origin.wiring.core.routeTyped("typed-" + java.util.UUID.randomUUID(), text, earlier, onAccepted = {
@@ -296,7 +299,7 @@ class NewChatSends(private val scope: CoroutineScope, private val app: PhoneApp)
             finished(ns, input, if (uncertain) SendDelivery.POSSIBLY_SENT else SendDelivery.NOT_SENT)
             Log.w(TAG, "new chat request=#$id routing not accepted type=${error.javaClass.simpleName} uncertain=$uncertain")
             publish(origin, key, if (uncertain) turn(NewChatPhase.UNRESOLVED, MAY_HAVE_RECEIVED)
-                else turn(NewChatPhase.NOT_SENT, if (error is HermesAuthRequiredException) "sign in to Hermes again" else DiagLabels.cause(DiagClassify.of(error).cause)))
+                else turn(NewChatPhase.NOT_SENT, if (error is HermesAuthRequiredException || app.signInExpired(origin)) SIGN_IN_AGAIN else DiagLabels.cause(DiagClassify.of(error).cause)))
             return
         }
         finished(ns, input, SendDelivery.ACCEPTED)
@@ -392,6 +395,7 @@ class NewChatSends(private val scope: CoroutineScope, private val app: PhoneApp)
         }
         /** What a New chat says when more unsent requests are kept than it offers. */
         fun waitingLine(count: Int): String = "$count more unsent request${if (count == 1) "" else "s"} kept for a later New chat."
+        const val SIGN_IN_AGAIN = "sign in to Hermes again"
         const val MAY_HAVE_RECEIVED = "Hermes may have received this message. Check before sending it again; it won't be sent again automatically."
         const val NO_DECISION = "Hermes received this message, but its choice of conversation didn't arrive. Nothing was created or sent, and it won't be sent again."
         const val UNUSABLE_DECISION = "Hermes received this message but couldn't choose a conversation for it. Nothing was created or sent."

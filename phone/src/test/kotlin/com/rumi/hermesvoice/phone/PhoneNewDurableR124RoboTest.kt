@@ -18,6 +18,7 @@ import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import org.json.JSONObject
+import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -88,6 +89,7 @@ class PhoneNewDurableR124RoboTest : PhoneNavRoboBase() {
 
     /** A fresh application object over this app's files that is its own application context: what a new process builds. */
     private fun coldApp(): PhoneApp {
+        storeWritten()
         val fresh = PhoneApp()
         val context = object : ContextWrapper(app.baseContext) { override fun getApplicationContext(): Context = fresh }
         ReflectionHelpers.callInstanceMethod<Void>(fresh, "attach", ReflectionHelpers.ClassParameter.from(Context::class.java, context))
@@ -189,7 +191,7 @@ class PhoneNewDurableR124RoboTest : PhoneNavRoboBase() {
         controller!!.get().viewModelStore.clear()
         release.countDown()
         until("all six reached the router") { routerPrompts().size == 6 }
-        idle(1_000); settle()
+        until("all six outcomes are kept, as no screen said them") { app.messageArchive.unsaidLines().size == 6 }
         val next = coldApp()
         val said = listOfNotNull(next.newChatSends.takeUnsaid { next.asyncActionCurrent(it) }, next.newChatSends.takeUnsaid { next.asyncActionCurrent(it) })
             .joinToString("\n")
@@ -217,6 +219,31 @@ class PhoneNewDurableR124RoboTest : PhoneNavRoboBase() {
         idle(1_000); settle()
         assertFalse("the words typed before the delete are not stored after it", await(3_000) { storeHolds("r124 typed before the delete") })
         fake.turnBehavior = { "start_first" }
+    }
+
+    @Test fun N06_aRequestWhoseSignInExpiresBeforeItLeavesIsSaidAndComesBackToTheSameAccount() {
+        val alpha = titled("Synthetic alpha", "alpha")
+        val model = showWith(alpha)
+        openNew(model)
+        val words = "r124 typed as the sign-in expires"
+        val wiring = app.wiring()
+        // Its own input record waits for this monitor, so the login ends after the tap and before anything of it leaves.
+        synchronized(app.replyInput) {
+            sendTyped(words)
+            fake.refreshAccepted = false; fake.rejectAccessTokens = setOf(fake.accessToken)
+            Thread { runCatching { runBlocking { wiring.core.sessions.listConversations(false) } } }.apply { start(); join(20_000) }
+            if (app.tokens.load() != null) throw R124Setup("the rejected refresh did not clear the login")
+            if (app.wiring() === wiring) throw R124Setup("the signed-out state has no wiring of its own")
+        }
+        assertTrue("the New chat says the request was not sent and why",
+            await(20_000) { model.state.value.newChat?.turns?.any { it.text == words && it.phase == NewChatPhase.NOT_SENT && it.reply == NewChatSends.SIGN_IN_AGAIN } == true })
+        assertTrue("it is kept on this phone's disk as unsent", await(10_000) { app.messageArchive.pendingTurns().any { app.messageArchive.keptTurn(it.id)?.let { t -> t.text == words && t.phase == NewChatPhase.NOT_SENT.name } == true } })
+        fake.rejectAccessTokens = emptySet(); fake.refreshAccepted = true
+        app.tokens.save(HermesBearerSession(fake.accessToken, fake.refreshToken, null, "basic", "jun")); settle()
+        val next = coldApp()
+        val kept = next.newChatSends.takeRetained { next.asyncActionCurrent(it) }
+        assertTrue("the same account signed in again gets it back: $kept", kept.any { it.text == words })
+        assertTrue("nothing was routed", routerPrompts().isEmpty())
     }
 
     @Test fun N05_anotherAccountNeverGetsTheKeptRequests() {

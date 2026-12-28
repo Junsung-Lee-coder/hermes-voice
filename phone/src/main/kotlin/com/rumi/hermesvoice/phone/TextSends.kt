@@ -356,12 +356,20 @@ class TextSends(private val scope: CoroutineScope, private val app: PhoneApp? = 
                 Log.w(TAG, "send failed cause=${classified.cause.wire}")
                 ChatSendResult.Failed("Acceptance uncertain; check the conversation. Do not retry this request", cause = classified.cause,
                     delivery = com.rumi.hermesvoice.core.SendDelivery.POSSIBLY_SENT)
-            }
+            }.let { signInNamed(it, origin) }
             app?.replyInput?.finishedTyped(origin.namespace, input, result)
             app?.let { owner -> owner.mainScope.launch { owner.live.inputModeChanged() } }
             finished(send, result, origin)
         }
     }
+
+    /** An unsent request whose sign-in expired under it says so, also when another request of the app found that out first: this one then
+     *  fails for another reason (its input record belongs to the ended login, or its connection was closed with it). */
+    private fun signInNamed(result: ChatSendResult, origin: PhoneApp.AsyncActionOrigin): ChatSendResult =
+        if (result is ChatSendResult.Failed && !result.authRequired && result.delivery == com.rumi.hermesvoice.core.SendDelivery.NOT_SENT &&
+            app?.signInExpired(origin) == true)
+            result.copy(reason = "Hermes dashboard sign-in required", authRequired = true, cause = com.rumi.hermesvoice.core.diag.DiagCause.AUTH)
+        else result
 
     private fun accepted(send: DispatchedSend, origin: PhoneApp.AsyncActionOrigin) {
         val (listener, pending) = synchronized(lock) {

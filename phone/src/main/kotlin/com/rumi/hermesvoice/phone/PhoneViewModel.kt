@@ -353,7 +353,7 @@ class PhoneViewModel(application: Application) : AndroidViewModel(application), 
     private val newChatScreen = object : NewChatSends.Screen {
         override fun changed(key: String, turn: NewChatTurn, origin: PhoneApp.AsyncActionOrigin): Boolean {
             // Another sign-in's outcome: nothing to show, and nothing for the application to keep either.
-            if (!app.asyncActionCurrent(origin)) return true
+            if (!app.asyncActionCurrent(origin, authLost = turn.unanswered)) return true
             var shown = false
             _state.update { s ->
                 val chat = s.newChat?.takeIf { it.key == key && s.selected == null }
@@ -368,7 +368,7 @@ class PhoneViewModel(application: Application) : AndroidViewModel(application), 
 
         override fun departed(line: String, origin: PhoneApp.AsyncActionOrigin) {
             // Said once on the existing line beside Talk; the screen, its draft and any other conversation are left as they are.
-            if (app.asyncActionCurrent(origin)) _state.update { it.copy(failure = NewChatSends.withSaid(it.failure, line)) }
+            if (app.asyncActionCurrent(origin, authLost = true)) _state.update { it.copy(failure = NewChatSends.withSaid(it.failure, line)) }
         }
 
         override fun bind(key: String, session: OwnedSession, pending: PendingSend, origin: PhoneApp.AsyncActionOrigin): Boolean {
@@ -727,12 +727,15 @@ class PhoneViewModel(application: Application) : AndroidViewModel(application), 
         app.settings.dashboardUrl, app.settings.profile, connectionEpoch.get(), wiring.namespace)
 
     private fun actionCurrent(origin: ActionOrigin, authLost: Boolean = false): Boolean {
-        if (app.existingWiring() !== origin.wiring || app.settings.dashboardUrl != origin.url ||
-            app.settings.profile != origin.profile || connectionEpoch.get() != origin.connection) return false
+        if (app.settings.dashboardUrl != origin.url || app.settings.profile != origin.profile ||
+            connectionEpoch.get() != origin.connection) return false
         val scope = app.sessionListScope()
-        // A current rejected refresh clears its tokens before throwing. The displayed scope is
-        // used only for that null transition, never as the provenance of an independent action.
-        return (scope == origin.scope && app.bodyScope() == origin.namespace) || (authLost && scope == null && displayedListScope == origin.scope)
+        // A current rejected refresh clears its tokens before throwing, and any reader may already have
+        // replaced the wiring for that signed-out state. The displayed scope is used only for that null
+        // transition, never as the provenance of an independent action. An origin taken while the login was
+        // being cleared still names it by its wiring's namespace.
+        if (authLost && scope == null && (displayedListScope == origin.scope || (origin.scope == null && origin.namespace != null))) return true
+        return app.existingWiring() === origin.wiring && scope == origin.scope && app.bodyScope() == origin.namespace
     }
 
     private fun launchGuarded(block: suspend (PhoneApp.Wiring, ActionOrigin) -> Unit) {
@@ -861,9 +864,9 @@ class PhoneViewModel(application: Application) : AndroidViewModel(application), 
         listJob?.cancel()
         val url = app.settings.dashboardUrl
         val profile = app.settings.profile
-        fun requestCurrent() = listing.get() == generation && _state.value.showArchived == archived &&
+        fun requestCurrent(authLost: Boolean = false) = listing.get() == generation && _state.value.showArchived == archived &&
             app.sessionTitlesVersion == cacheVersion && app.isSessionTitlesRefreshCurrent(archived, cacheRequest) &&
-            app.settings.dashboardUrl == url && app.settings.profile == profile && app.existingWiring() === wiring &&
+            app.settings.dashboardUrl == url && app.settings.profile == profile && (authLost || app.existingWiring() === wiring) &&
             viewModelScope.coroutineContext[Job]?.isActive != false
         fun current() = requestCurrent() && app.sessionListScope() == scope
         _state.update { it.copy(status = "Reading the dashboard's sessions…") }
@@ -901,7 +904,8 @@ class PhoneViewModel(application: Application) : AndroidViewModel(application), 
             } catch (error: HermesAuthRequiredException) {
                 // Rejected refresh clears credentials before throwing. Null is observed auth loss,
                 // not permission to discard this current request's sign-in-required result.
-                if (requestCurrent() && (app.sessionListScope() == scope || app.sessionListScope() == null)) {
+                val now = app.sessionListScope()
+                if (requestCurrent(authLost = now == null) && (now == scope || now == null)) {
                     reportActionFailure(error, origin)
                 }
             } catch (error: Exception) {
@@ -1622,7 +1626,7 @@ class PhoneViewModel(application: Application) : AndroidViewModel(application), 
     }
 
     private fun onSendFinished(send: DispatchedSend, result: ChatSendResult, origin: PhoneApp.AsyncActionOrigin) {
-        if (!app.asyncActionCurrent(origin, authLost = result is ChatSendResult.Failed && result.authRequired)) {
+        if (!app.asyncActionCurrent(origin, authLost = result is ChatSendResult.Failed)) {
             // The app still owns the original outcome/custody. Retire only this screen's old
             // pending projection; do not publish its status, auth loss or history into a new account.
             _state.update { current ->

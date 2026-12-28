@@ -1012,13 +1012,20 @@ class PhoneApp : Application() {
         settings.dashboardUrl, settings.profile, asyncConnection.get(), wiring.namespace)
 
     internal fun asyncActionCurrent(origin: AsyncActionOrigin, authLost: Boolean = false): Boolean {
-        if (wiring !== origin.wiring || asyncConnection.get() != origin.connection ||
+        if (asyncConnection.get() != origin.connection ||
             settings.dashboardUrl != origin.url || settings.profile != origin.profile) return false
         val scope = sessionListScope()
-        // The current client's rejected refresh clears tokens before reporting auth loss. An
-        // explicit sign-out/connection replacement has already changed this application epoch.
-        return (scope == origin.scope && bodyScope() == origin.namespace) || (authLost && scope == null && origin.scope != null)
+        // The current client's rejected refresh clears tokens before reporting auth loss, and any reader
+        // may already have replaced the wiring for that signed-out state. An explicit sign-out/connection
+        // replacement has already changed this application epoch. An origin taken while the login was being
+        // cleared still names it by its wiring's namespace.
+        if (authLost && scope == null && (origin.scope != null || origin.namespace != null)) return true
+        return wiring === origin.wiring && scope == origin.scope && bodyScope() == origin.namespace
     }
+
+    /** The sign-in of [origin] expired, whichever request of the app found that out; never a sign-out or another sign-in. */
+    internal fun signInExpired(origin: AsyncActionOrigin): Boolean =
+        sessionListScope() == null && asyncActionCurrent(origin, authLost = true)
 
     /** The exchange has not touched live credentials yet. Commit only to its original login. */
     @Synchronized
