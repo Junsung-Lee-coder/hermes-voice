@@ -69,7 +69,6 @@ class PhoneSendCustodyR9iRoboTest : PhoneNavRoboBase() {
         attach(old)
         val original=fake.server.dispatcher
         val entered=CountDownLatch(1);val release=CountDownLatch(1)
-        fake.rejectAccessTokens=setOf(fake.accessToken);fake.refreshAccepted=false
         fake.server.dispatcher=object: Dispatcher() {
             override fun dispatch(request: RecordedRequest): MockResponse {
                 val response=original.dispatch(request)
@@ -79,6 +78,8 @@ class PhoneSendCustodyR9iRoboTest : PhoneNavRoboBase() {
                 return response
             }
         }
+        // Only once the refresh is held: any other request of the app may be the one that asks for it.
+        fake.refreshAccepted=false;fake.rejectAccessTokens=setOf(fake.accessToken)
         val store=ViewModelStore();var job: ExactSendObservation?=null
         try {
             val started=begin(old);job=started.first;val pending=started.second

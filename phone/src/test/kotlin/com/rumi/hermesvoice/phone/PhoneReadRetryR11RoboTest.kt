@@ -54,6 +54,7 @@ class PhoneReadRetryR11RoboTest : PhoneNavRoboBase() {
     @Test fun R02_aListThatKeepsFailingIsTriedThreeTimesAndKeepsWhatIsShownWithOneTruthfulError() {
         val alpha = titled("Synthetic alpha", "alpha")
         val model = showWith(alpha)
+        readsSettled() // the application's own recovery reads the same list
         val before = arrivals("list").size
         fake.readFault = { kind, _ -> if (kind == "list") answer(503) else null }
         val seen = mutableListOf<Pair<Int, String>>()
@@ -75,6 +76,7 @@ class PhoneReadRetryR11RoboTest : PhoneNavRoboBase() {
     @Test fun R03_aTerminalListRejectionIsNotRetried() {
         val alpha = titled("Synthetic alpha", "alpha")
         val model = showWith(alpha)
+        readsSettled() // the application's own recovery reads the same list
         val before = arrivals("list").size
         fake.readFault = { kind, _ -> if (kind == "list") answer(403) else null }
         model.refresh()

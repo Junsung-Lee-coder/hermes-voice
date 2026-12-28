@@ -106,6 +106,7 @@ class PhoneFontScaleRoboTest : PhoneNavRoboBase() {
     @Test fun F04_theStoredValueIsPhoneLocalAndNothingElseIsWritten() {
         val alpha = titled("Synthetic alpha", "alpha")
         showWith(alpha)
+        readsSettled() // the list's own titles are kept in the same file
         val settingsBefore = settingsFile().all.toMap()
         val localBefore = local().all.toMap()
         openSettings()

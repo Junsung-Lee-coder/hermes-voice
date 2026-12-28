@@ -168,7 +168,7 @@ class PhoneAlertDismissRoboTest : PhoneRoboBase() {
         val work = conversation("work")
         showing(replyTap(work))
         val model = model()
-        assertTrue(await { model.state.value.selected?.storedSessionId == work })
+        assertTrue(await { model.state.value.selected?.storedSessionId == work && !model.state.value.opening })
         assertTrue("only the hidden creation seed exists", model.state.value.history.isEmpty())
         val realDisplay = app.conversationDisplay!!
         val captured = java.util.concurrent.CountDownLatch(1)

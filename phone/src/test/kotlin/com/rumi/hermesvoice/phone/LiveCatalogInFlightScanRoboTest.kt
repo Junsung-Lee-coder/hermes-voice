@@ -129,6 +129,7 @@ class LiveCatalogInFlightScanRoboTest : PhoneRoboBase() {
         catalogue(); holdFrom(100)
         val model = phoneListReading()
         startWhileListIsHeld()
+        assertTrue("Live's own read has reached its held page", await(20_000) { ListRead("created", 100) in listReads() })
         app.live.end(); assertFalse(app.live.active)
         release.countDown()
         assertTrue("the Phone list's scan completes for the list", await(20_000) { shown(model) == setOf(alpha, cleared, "late") })
@@ -213,6 +214,8 @@ class LiveCatalogInFlightScanRoboTest : PhoneRoboBase() {
         assertTrue("nothing is submitted before the complete catalog", fake.prompts.isEmpty())
         release.countDown()
         assertTrue("the validated spoken choice is submitted once", await(20_000) { fake.prompts.size == 1 })
+        // The dashboard records the prompt before invoking the submit-reply hook on its WebSocket thread.
+        assertTrue("the catalog snapshot at submit was recorded", await(20_000) { atSubmit.isNotEmpty() })
         assertEquals(alpha, fake.prompts.single().first)
         assertEquals("alpha 대화에 회의록 요약을 부탁해", fake.prompts.single().second)
         assertEquals("the spoken choice was checked against a fresh complete creation-order catalog before the one submit",

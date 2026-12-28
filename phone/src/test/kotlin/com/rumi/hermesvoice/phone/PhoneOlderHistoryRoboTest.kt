@@ -263,9 +263,10 @@ class PhoneOlderHistoryRoboTest : PhoneNavRoboBase() {
 
     private fun visibleIds(stored: String) = visibleRows(stored).map { it.getLong("id") }
 
-    /** New rows after the open: [visible] shown messages with [hidden] tool and hidden-kind rows mixed in (ids keep counting every raw row). */
-    private fun nextId(stored: String, step: Int): Long? = if (step == 1) null else rowsOf(stored).last().getLong("id") + step
+    /** The id of the next row when ids are not contiguous. A new conversation has no rows, so its first id is [step]. */
+    private fun nextId(stored: String, step: Int): Long? = if (step == 1) null else (rowsOf(stored).lastOrNull()?.getLong("id") ?: 0L) + step
 
+    /** New rows after the open: [visible] shown messages with [hidden] tool and hidden-kind rows mixed in (ids keep counting every raw row). */
     private fun arrive(stored: String, visible: Int, hidden: Int, prefix: String = "new", idStep: Int = 1) {
         // The rows arrive together: a page read concurrently (the open's own read can still be in flight here) sees all of them or none.
         synchronized(fake.rows.getValue(stored).messages) {

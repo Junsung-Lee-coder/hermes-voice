@@ -158,6 +158,25 @@ open class PhoneRoboBase {
 
     fun settle() = repeat(8) { pump(); Thread.sleep(25) }
 
+    /** The dashboard reads that follow a start or an opened conversation (the screen's own, and the recovery that reads beside it) are over:
+     * the recovery is not in a run and nothing was asked for a second. What a test counts from here on is its own. */
+    fun readsSettled() {
+        val run = FinalRecovery::class.java.getDeclaredField("requestedRecovery").also { it.isAccessible = true }
+        var seen = -1; var since = System.nanoTime()
+        assertTrue("the reads of the start are over", await(30_000) {
+            val now = fake.restLog.size
+            if (now != seen || (run.get(app.finalRecovery) as? kotlinx.coroutines.Job)?.isCompleted == false) { seen = now; since = System.nanoTime() }
+            System.nanoTime() - since > 1_000_000_000L
+        })
+    }
+
+    /** Everything [owner] has handed to its message store so far is on disk: what a new process over the same files may be built on. */
+    internal fun storeWritten(owner: PhoneApp = app) {
+        val written = java.util.concurrent.CountDownLatch(1)
+        owner.storeWriter.run { written.countDown() }
+        assertTrue("the message store finished its writes", written.await(30, java.util.concurrent.TimeUnit.SECONDS))
+    }
+
     fun baseSetUp(authenticated: Boolean = true) {
         ComposeDispatcherIsolation.reset()
         ViewModelProvider.AndroidViewModelFactory::class.java.declaredFields

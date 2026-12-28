@@ -132,9 +132,16 @@ class FakeHermesDashboard : AutoCloseable {
         open.forEach { it.close(1011, "dropped by fixture") }
     }
 
+    /** Waits for the held turn: a submit is answered just before its turn is registered here, so a test can ask first. */
+    private fun takeHeldTurn(stored: String): HeldTurn {
+        val end = System.nanoTime() + 10_000_000_000L
+        while (!heldTurns.containsKey(stored) && System.nanoTime() < end) Thread.sleep(5)
+        return heldTurns.remove(stored) ?: error("no held turn for $stored")
+    }
+
     /** The held turn of [stored] finishes: its events are stamped and ringed, and sent to the socket the session last used (a dead one loses them). */
     fun finishHeldTurn(stored: String, finalUid: String? = null, finalTimestamp: Double? = null) {
-        val held = heldTurns.remove(stored) ?: error("no held turn for $stored")
+        val held = takeHeldTurn(stored)
         val next = synchronized(heldNext) { heldNext[stored]?.removeFirstOrNull()?.also { heldTurns[stored] = it } }
         held.events.forEach { (type, payload) ->
             if (type == "message.complete") addMessage(stored, "assistant", payload!!.optString("text"), finalUid = finalUid, timestamp = finalTimestamp)
@@ -147,7 +154,7 @@ class FakeHermesDashboard : AutoCloseable {
 
     /** The canonical row has already been committed independently; emit only this held turn's wire events. */
     fun finishHeldTurnWithoutCommit(stored: String) {
-        val held = heldTurns.remove(stored) ?: error("no held turn for $stored")
+        val held = takeHeldTurn(stored)
         held.events.forEach { (type, payload) -> sessionSockets[stored]?.first?.send(event(type, held.runtime, payload)) }
     }
 

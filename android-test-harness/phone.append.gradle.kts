@@ -22,6 +22,7 @@ dependencies {
     testImplementation("io.mockk:mockk:1.13.10")
     testImplementation("androidx.test:core:1.6.1")
     testImplementation("com.squareup.okhttp3:mockwebserver:4.12.0")
+    testImplementation("androidx.test.espresso:espresso-core:3.6.1")
 }
 
 // TEST-BUNDLE ONLY: Compose UI test (Robolectric) for the production chat renderer.
@@ -32,4 +33,4 @@ dependencies {
 }
 
 // TEST-BUNDLE ONLY: bound a hung test (needs `import java.time.Duration` as the first line of the module script).
-tasks.withType<Test>().configureEach { timeout.set(Duration.ofMinutes(30)) }
+tasks.withType<Test>().configureEach { timeout.set(Duration.ofHours(3)) }

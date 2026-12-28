@@ -296,6 +296,7 @@ class WatchStorageDeleteR111RoboTest {
             app.reader.value.selectedHistory?.messages.orEmpty().isEmpty())
         answering = true; idle(300)
         assertTrue("messages received again are stored again", await { onDisk("answer of ${rows[0].id}") })
+        until("their store has finished writing: the recent pages are written last") { recentPages().contains("answer of ${rows[0].id}") }
         assertEquals("the same request again is answered as before", StorageDeleteResult(id, true), phoneAsks(id))
         assertTrue("and deletes nothing more", onDisk("answer of ${rows[0].id}"))
     }

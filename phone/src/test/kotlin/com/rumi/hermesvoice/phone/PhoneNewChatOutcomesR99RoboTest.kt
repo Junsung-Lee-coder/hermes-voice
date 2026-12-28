@@ -180,7 +180,7 @@ class PhoneNewChatOutcomesR99RoboTest : PhoneNavRoboBase() {
         fake.turnBehavior = { stored -> if (isRouter(stored)) "not_owned" else "start_first" }
         release.countDown()
         until("the router refused it before acceptance") { fake.notOwnedRefusals.isNotEmpty() }
-        idle(1_000); settle()
+        until("its outcome is kept, as no screen said it") { app.messageArchive.unsaidLines().isNotEmpty() }
         fake.turnBehavior = { "start_first" }
         val next = coldApp()
         val kept = next.newChatSends.takeRetained { next.asyncActionCurrent(it) }

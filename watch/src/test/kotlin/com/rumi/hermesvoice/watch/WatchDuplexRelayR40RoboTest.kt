@@ -33,10 +33,12 @@ import java.util.concurrent.atomic.AtomicLong
 /**
  * R40: the real default Watch media (WatchChannelMedia: AudioRecord -> bounded queue -> the R39 whole-frame writer -> Wear stream;
  * Wear stream -> downlink reader -> AudioTrack) in sustained full duplex with the Phone over ONE shared link ([R40Link], a prospective
- * envelope, not a measured link speed). Platform doubles only: the recorder produces 2 * rate bytes a second of real time at the rate
+ * envelope, not a measured link speed). Platform doubles only, all on the link's own clock ([R40Link.time], real time without the pauses
+ * of the test machine): the recorder produces 2 * rate bytes a second at the rate
  * the production asked for (READ_BLOCKING returns when the bytes exist); the player drains 2 * rate bytes a second from the buffer it
- * was built with and, like a WRITE_NON_BLOCKING AudioTrack, accepts no more than its free space. The Phone side decodes every uplink
- * byte with the real codec and writes 48 kHz mono 10 ms provider frames in real time through its own 32-frame bounded queue with the
+ * was built with and, like a WRITE_NON_BLOCKING AudioTrack, accepts no more than its free space. Its fill counts each frame from its
+ * crossing of the link; how soon the Watch then hands it over is measured apart ([handover]). The Phone side decodes every uplink
+ * byte with the real codec and writes 48 kHz mono 10 ms provider frames, each when due, through its own 32-frame bounded queue with the
  * field-by-field codec writer (WatchLiveTransport); an overflow there is the Phone's "Watch output congested" end.
  */
 @RunWith(RobolectricTestRunner::class)
@@ -58,12 +60,17 @@ class WatchDuplexRelayR40RoboTest {
     private val recorded = AtomicLong()
     @Volatile private var playerFormat: AudioFormat? = null; @Volatile private var playerBuffer = 0
     private val rendered = ByteArrayOutputStream(); private var level = 0L; private var levelAt = 0L // guarded by rendered
+    /** From each frame's crossing of the link to its write to the player, guarded by rendered. */
+    private val handover = ArrayList<Long>()
 
     private fun idle() = shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(50))
     private fun await(seconds: Long = 5, done: () -> Boolean): Boolean { val end = System.nanoTime() + seconds * 1_000_000_000; while (System.nanoTime() < end) { idle(); if (done()) return true; Thread.sleep(10) }; return done() }
-    private fun elapse(ms: Long, stopEarly: () -> Boolean) { val end = System.nanoTime() + ms * 1_000_000; while (System.nanoTime() < end && !stopEarly()) { idle(); Thread.sleep(10) } }
+    private fun now() = link!!.time
+    private fun elapse(ms: Long, stopEarly: () -> Boolean) {
+        val end = now() + ms * 1_000_000; val stuck = System.nanoTime() + 120_000_000_000
+        while (now() < end && !stopEarly()) { if (System.nanoTime() > stuck) throw Setup("the link's clock stands still"); idle(); Thread.sleep(10) }
+    }
     private fun thread(name: String, body: () -> Unit) = Thread({ try { body() } catch (e: Throwable) { errors += e } }, name).apply { isDaemon = true; start() }
-    private fun until(due: Long, running: () -> Boolean) { while (running()) { val left = due - System.nanoTime(); if (left <= 0) return; if (left > 2_500_000) Thread.sleep(1) else Thread.onSpinWait() } }
     /** A distinct, never-zero PCM16 sample per (stream, index): a hole, repeat or reorder cannot match. */
     private fun sample(stream: Int, s: Long): Int = ((((s + stream * 1_000_003L) * -7046029254386353131L) ushr 49).toInt() and 0x7fff).coerceAtLeast(1)
     private fun pcm(stream: Int, first: Long, bytes: Int) = ByteArray(bytes).also { b -> for (i in 0 until bytes / 2) { val v = sample(stream, first + i); b[2 * i] = v.toByte(); b[2 * i + 1] = (v ushr 8).toByte() } }
@@ -71,6 +78,7 @@ class WatchDuplexRelayR40RoboTest {
     private fun downFrame(j: Int) = ByteArrayOutputStream().also { WatchRelayAudio.write(DataOutputStream(it), WatchRelayAudio.DOWNLINK, LivePcmFrame(j + 1L, 48000, 1, downPcm(j))) }.toByteArray()
     private fun concat(parts: List<ByteArray>) = ByteArrayOutputStream().also { o -> parts.forEach { o.write(it) } }.toByteArray()
     private fun played() = synchronized(rendered) { rendered.toByteArray() }
+    private fun lateHandovers() = synchronized(rendered) { handover.count { it > 80_000_000L } }
     private fun account(name: String, vararg pairs: Pair<String, Any?>) = println("R40-ACCOUNT " + JSONObject().put("test", name).apply { pairs.forEach { (k, v) -> put(k, v) } })
     private fun rate() = captureFormat!!.sampleRate
     private fun packetNs() = WatchRelayAudio.FRAME_BYTES / 2 * 1_000_000_000L / rate()
@@ -97,12 +105,12 @@ class WatchDuplexRelayR40RoboTest {
         every { record.state } returns AudioRecord.STATE_INITIALIZED
         every { record.recordingState } returns AudioRecord.RECORDSTATE_RECORDING
         every { record.audioSessionId } returns 40
-        every { record.startRecording() } answers { stopped = false; recordings++; recordBase = recorded.get(); recordStart = System.nanoTime(); Unit }
+        every { record.startRecording() } answers { stopped = false; recordings++; recordBase = recorded.get(); recordStart = now(); Unit }
         every { record.read(any<ByteArray>(), any(), any(), any()) } answers {
             if (stopped) return@answers AudioRecord.ERROR_INVALID_OPERATION
             val off = secondArg<Int>(); val want = thirdArg<Int>(); val from = recorded.get() - recordBase
             val due = recordStart + (from + want) * 1_000_000_000L / (2L * rate())
-            while (!stopped && System.nanoTime() < due) Thread.sleep(1)
+            while (!stopped && now() < due) Thread.sleep(1)
             if (stopped) return@answers AudioRecord.ERROR_INVALID_OPERATION
             pcm(10 + recordings, from / 2, want).copyInto(firstArg<ByteArray>(), off); recorded.addAndGet(want.toLong()); want
         }
@@ -116,10 +124,12 @@ class WatchDuplexRelayR40RoboTest {
         every { anyConstructed<AudioTrack.Builder>().setBufferSizeInBytes(any()) } answers { playerBuffer = firstArg(); self as AudioTrack.Builder }
         every { anyConstructed<AudioTrack.Builder>().build() } returns player
         every { player.state } returns AudioTrack.STATE_INITIALIZED
-        every { player.play() } answers { synchronized(rendered) { level = 0; levelAt = System.nanoTime() }; Unit }
+        every { player.play() } answers { synchronized(rendered) { level = 0 }; Unit }
         every { player.write(any<ByteArray>(), any(), any(), any()) } answers {
             synchronized(rendered) {
-                val now = System.nanoTime(); val perSecond = 2L * playerFormat!!.sampleRate; val drained = (now - levelAt) * perSecond / 1_000_000_000L
+                val now = link!!.down.crossedAt((handover.size + 1L) * downFrame(0).size); handover += now() - now
+                if (level == 0L) levelAt = now
+                val perSecond = 2L * playerFormat!!.sampleRate; val drained = (now - levelAt) * perSecond / 1_000_000_000L
                 if (drained >= level) { level = 0; levelAt = now } else { level -= drained; levelAt += drained * 1_000_000_000L / perSecond }
                 val n = minOf(thirdArg<Int>().toLong(), playerBuffer - level).toInt().coerceAtLeast(0)
                 rendered.write(firstArg<ByteArray>(), secondArg<Int>(), n); level += n; n
@@ -146,9 +156,10 @@ class WatchDuplexRelayR40RoboTest {
             stops += { running = false }
             thread("r40-phone-up") { val input = DataInputStream(link!!.up.input); try { while (running) uplink += WatchRelayAudio.read(input, WatchRelayAudio.UPLINK) } catch (_: IOException) {} }
             if (!provider) return this
-            val t0 = System.nanoTime()
-            thread("r40-phone-provider") { var j = 0; while (running) { until(t0 + j * 10_000_000L) { running }; if (!running) break
-                if (!queue.offer(LivePcmFrame(j + 1L, 48000, 1, downPcm(j)))) { congested = true; break }; fed.incrementAndGet(); j++ } }
+            val t0 = now()
+            link!!.behind = { running && queue.isNotEmpty() && link!!.down.hasSpace() }
+            link!!.tick = { time -> while (running && !congested && t0 + fed.get() * 10_000_000L <= time) { val j = fed.get()
+                if (queue.offer(LivePcmFrame(j + 1L, 48000, 1, downPcm(j)))) fed.incrementAndGet() else congested = true } }
             thread("r40-phone-down") { val out = DataOutputStream(link!!.down.output)
                 try { while (running) { val f = queue.poll(20, TimeUnit.MILLISECONDS) ?: continue; WatchRelayAudio.write(out, WatchRelayAudio.DOWNLINK, f); sent.incrementAndGet() } } catch (_: IOException) {} }
             return this
@@ -164,16 +175,16 @@ class WatchDuplexRelayR40RoboTest {
     }
     private fun assertExactRendered(bytes: ByteArray) = assertArrayEquals("exact provider PCM rendered in order", concat((0..bytes.size / 960).map { downPcm(it) }).copyOf(bytes.size), bytes)
     private fun duplex(name: String, bytesPerSecond: Long): Triple<Long, Phone, Boolean> {
-        connect(bytesPerSecond); val phone = Phone().run(); val began = System.nanoTime()
+        connect(bytesPerSecond); val phone = Phone().run(); val began = now()
         elapse(RUN_MS) { failures.get() > 0 || phone.congested }
-        val ranMs = (System.nanoTime() - began) / 1_000_000; val congested = phone.congested; val loss = media.lossStep
+        val ranMs = (now() - began) / 1_000_000; val congested = phone.congested; val loss = media.lossStep
         phone.running = false; media.close(); idle()
         val l = link!!; val read = (recorded.get() - recordBase)
         account(name, "envelope_bytes_per_s" to bytesPerSecond, "ran_ms" to ranMs, "capture_rate" to rate(), "packet_bytes" to WatchRelayAudio.FRAME_BYTES,
             "recorded_bytes" to read, "up_write_calls" to l.up.calls.get(), "up_bytes_written" to l.up.written.get(), "up_bytes_crossed" to l.up.crossed.get(),
             "up_packets_decoded" to phone.uplink.size, "provider_frames" to phone.fed.get(), "down_frames_written" to phone.sent.get(),
             "down_write_calls" to l.down.calls.get(), "down_bytes_crossed" to l.down.crossed.get(), "rendered_bytes" to played().size,
-            "watch_loss" to loss?.name, "phone_downlink_congested" to congested)
+            "handover_over_80ms" to lateHandovers(), "watch_loss" to loss?.name, "phone_downlink_congested" to congested)
         return Triple(ranMs, phone, congested)
     }
 
@@ -188,6 +199,7 @@ class WatchDuplexRelayR40RoboTest {
         assertTrue("sustained uplink: ${frames.size} packets in $ranMs ms", frames.size >= ranMs * 1_000_000 / packetNs() * 85 / 100)
         val bytes = played(); assertExactRendered(bytes)
         assertTrue("sustained downlink: ${bytes.size / 960} frames rendered in $ranMs ms", bytes.size / 960 >= ranMs / 10 * 85 / 100)
+        assertTrue("the Watch hands frames over within the player's 80 ms: ${lateHandovers()} of ${bytes.size / 960} were later", lateHandovers() <= bytes.size / 960 / 10)
         assertTrue("only the bounded queue is in flight: ${phone.fed.get()} fed, ${bytes.size / 960} rendered", phone.fed.get() - bytes.size / 960 <= 34)
     }
 
@@ -231,7 +243,7 @@ class WatchDuplexRelayR40RoboTest {
         connect(FAST); Phone(provider = false).run(); val out = link!!.down.output
         out.write(concat((0 until 6).map { downFrame(it) })); out.flush() // 60 ms at once, inside the 80 ms player buffer
         assertTrue("the burst rendered", await { played().size >= 6 * 960 })
-        Thread.sleep(80)
+        elapse(80) { false }
         val split = concat((6 until 12).map { downFrame(it) }); var at = 0
         while (at < split.size) { val len = minOf(5, split.size - at); out.write(split, at, len); at += len }
         out.flush()
@@ -262,6 +274,7 @@ class WatchDuplexRelayR40RoboTest {
     @Test fun W08_stopDuringSustainedDuplexWritesAndRendersNothingMoreAndReleasesTheDevices() {
         connect(ENVELOPE); val phone = Phone().run(); elapse(1_000) { failures.get() > 0 }
         assertTrue("duplex flowed", phone.uplink.isNotEmpty() && played().isNotEmpty())
+        assertEquals("the call is still up when Stop comes", null, media.lossStep)
         media.close(); idle(); Thread.sleep(50)
         val calls = link!!.up.calls.get(); val bytes = played().size
         Thread.sleep(300); idle()

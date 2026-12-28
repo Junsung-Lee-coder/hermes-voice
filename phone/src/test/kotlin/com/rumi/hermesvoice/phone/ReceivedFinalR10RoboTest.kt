@@ -24,33 +24,35 @@ import org.robolectric.annotation.*
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 @Config(sdk=[34],qualifiers="w411dp-h1280dp")
 class ReceivedFinalR10RoboTest : PhoneNavRoboBase() {
-    private val ownedNativeTemp = Regex("""\\rvdev\\runs\\mr-r(?:10-20261019-r10(?:c1|b)|11-20261020-r11|12-20261021-r12|9-20261012-hv(?:21|22|23-live|24-pint|25-pint))-""")
+    /** The export stays inside the checkout under test: TEMP is a folder below it, so no shared folder and no other run is written to. */
+    private fun ownedTemp(temp: java.io.File, checkout: java.io.File = R146ProducerScope.root()): Boolean {
+        val folder = temp.canonicalFile.toPath(); val root = checkout.canonicalFile.toPath()
+        return folder != root && folder.startsWith(root)
+    }
 
     @Test fun ownedNativeTempRejectsUnrelatedRootAndLineage() {
-        val root = "C:\\Users\\dkkim\\rvdev\\runs\\"
-        val current = root + "mr-r9-20261012-hv25-pint-tgate181440-greenp01\\tmp"
-        assertTrue(ownedNativeTemp.containsMatchIn(current.lowercase()))
-        for (legacy in listOf("mr-r10-20261019-r10c1-", "mr-r10-20261019-r10b-",
-                "mr-r11-20261020-r11-", "mr-r12-20261021-r12-",
-                "mr-r9-20261012-hv21-", "mr-r9-20261012-hv22-",
-                "mr-r9-20261012-hv23-live-", "mr-r9-20261012-hv24-pint-")) {
-            assertTrue(legacy, ownedNativeTemp.containsMatchIn(root + legacy + "control\\tmp"))
-        }
+        val checkout = R146ProducerScope.root().canonicalFile
+        for (owned in listOf("r146-temp", "build/paired-wires/phone-temp", "build/../build/paired-wires/phone-temp"))
+            assertTrue(owned, ownedTemp(java.io.File(checkout, owned)))
         val refused = listOf(
-            current.replace("\\rvdev\\runs\\", "\\unowned\\runs\\"),
-            current.replace("\\runs\\", "\\other\\"),
-            current.replace("mr-r9-20261012-", "mr-r9-20261013-"),
-            current.replace("hv25-pint-", "hv25-unowned-"),
-            current.replace("hv25-pint-", "hv25-pintother-"),
-            "C:\\Windows\\Temp\\hv25-pint-tgate181440-greenp01\\tmp",
+            checkout, checkout.parentFile, java.io.File(checkout.parentFile, "temp"),
+            java.io.File(checkout.parentFile, checkout.name + "-other/temp"),
+            java.io.File(checkout, "../" + checkout.name + "2/temp"),
+            java.io.File(checkout, "build/../../temp"),
+            java.io.File(System.getProperty("user.home"), "unowned/temp"),
         )
-        for (path in refused) assertFalse(path, ownedNativeTemp.containsMatchIn(path.lowercase()))
-        println("TGATE_OWNED_TEMP_NEGATIVES=${refused.size}")
+        for (path in refused) assertFalse(path.path, ownedTemp(path))
+        println("OWNED_TEMP_NEGATIVES=${refused.size}")
     }
 
     private fun received(id: String,text: String,time: Double,uid: String) {
         fake.injectFinalRow(id,text,time,uid)
     }
+    /** The kept read mark of [uid]. The app keeps one only while the conversation is still open, so a test that goes back at once waits for it first. */
+    private fun readKept(session: String, uid: String): Boolean = runCatching {
+        val rows=JSONObject(app.localStore.getString("received_conversations_v1")!!).getJSONObject("sessions").getJSONObject(session).getJSONObject("rows")
+        rows.keys().asSequence().map { rows.getJSONObject(it) }.first { it.optString("uid")==uid }.optBoolean("read")
+    }.getOrDefault(false)
     private fun weight(title: String): FontWeight? {
         val node=rule.onNodeWithText(title,useUnmergedTree=true).fetchSemanticsNode()
         val layouts=mutableListOf<TextLayoutResult>()
@@ -88,6 +90,7 @@ class ReceivedFinalR10RoboTest : PhoneNavRoboBase() {
         val a=titled("First","first");val b=titled("Second","second")
         received(a,"older",100.0,"a-old");received(b,"newer",200.0,"b-new")
         val vm=showing()
+        readsSettled() // until both are received the rows tie, and one received before the other leads for a moment
         waitFor("received timestamp controls compact list order") { shown(vm)==listOf(b,a) }
         fake.injectRow(a,"user","outgoing must not reorder")
         vm.refresh();waitFor("refresh finishes") { vm.state.value.status.isEmpty() }
@@ -109,6 +112,7 @@ class ReceivedFinalR10RoboTest : PhoneNavRoboBase() {
         assertEquals(FontWeight.Bold,weight("Unread target"))
         openCard(vm,a)
         waitFor("applicable incoming body mounted") { vm.state.value.history.any { it.text=="unread answer" } }
+        waitFor("its display is kept") { readKept(a,"unread-new") }
         systemBack()
         waitFor("only actual foreground display clears bold") { weight("Unread target")!=FontWeight.Bold }
         assertTrue(fake.prompts.isEmpty())
@@ -134,6 +138,7 @@ class ReceivedFinalR10RoboTest : PhoneNavRoboBase() {
         shadowOf(app).grantPermissions(Manifest.permission.POST_NOTIFICATIONS)
         val a=titled("Recovery","recovery");val other=titled("Other","other")
         val vm=showWith(a,other);openCard(vm,other);systemBack();openCard(vm,a)
+        waitFor("its first page landed: a send is refused until then") { !vm.state.value.opening }
         fake.scripts[a]={listOf(FakeHermesDashboard.complete("retained later final"))}
         fake.turnBehavior={"hold"}
         val beforeSend = vm.state.value  // passive snapshot reference (diagnostic)
@@ -217,7 +222,7 @@ class ReceivedFinalR10RoboTest : PhoneNavRoboBase() {
             assertFalse("sendMessage success is not a Watch post receipt",durableRow()!!.getBoolean("watch_done"))
             assertTrue("no prompt is submitted by discovery or reconnect",fake.prompts.isEmpty())
             val temp=java.io.File(System.getenv("TEMP")?:error("owned native TEMP missing"))
-            assertTrue("task-owned serial native slot only",ownedNativeTemp.containsMatchIn(temp.canonicalPath.lowercase()))
+            assertTrue("TEMP is inside the checkout under test: $temp",ownedTemp(temp))
             java.nio.file.Files.write(java.io.File(temp,"r10-phone-watch-wire.json").toPath(),bytes,
                 java.nio.file.StandardOpenOption.CREATE_NEW,java.nio.file.StandardOpenOption.WRITE)
             println("R10_PHONE_WATCH_WIRE_BASE64="+java.util.Base64.getEncoder().encodeToString(bytes))
@@ -330,6 +335,7 @@ class ReceivedFinalR10RoboTest : PhoneNavRoboBase() {
         vm.refresh();waitFor("incoming unknown-finality content is unread") { weight("Already read content")==FontWeight.Bold }
         openCard(vm,a)
         waitFor("the opened conversation shows the canonical body") { vm.state.value.history.any { it.text=="same canonical content already read" } }
+        waitFor("its display is kept") { readKept(a,"read-before-finality") }
         systemBack()
         waitFor("actual foreground placement really read this canonical body") { stored()?.optBoolean("read")==true && weight("Already read content")!=FontWeight.Bold }
         synchronized(fake.rows[a]!!.messages) { fake.rows[a]!!.messages.last().put("finish_reason","stop") }
@@ -367,6 +373,7 @@ class ReceivedFinalR10RoboTest : PhoneNavRoboBase() {
         shadowOf(app).grantPermissions(Manifest.permission.POST_NOTIFICATIONS)
         val a=titled("Canonical", "canonical")
         val vm=showWith(a);openCard(vm,a)
+        waitFor("its first page landed: a send is refused until then") { !vm.state.value.opening }
         fake.scripts[a]={
             listOf(FakeHermesDashboard.complete("one canonical live final").let { (kind,payload) ->
                 kind to payload!!.put("message_uid","live-canonical-1").put("persisted_turn",org.json.JSONObject()
@@ -396,6 +403,7 @@ class ReceivedFinalR10RoboTest : PhoneNavRoboBase() {
         controller!!.pause().stop().destroy();controller=null
         val next=showing();waitFor("recreated list stays unread") { weight("Persistent unread")==FontWeight.Bold }
         openCard(next,a);waitFor("foreground mounting clears only actual content") { next.state.value.history.any { it.text=="unread across recreation" } }
+        waitFor("its display is kept") { readKept(a,"persistent-new") }
         systemBack();waitFor("display acknowledgment persists") { weight("Persistent unread")!=FontWeight.Bold }
         assertTrue(fake.prompts.isEmpty())
     }

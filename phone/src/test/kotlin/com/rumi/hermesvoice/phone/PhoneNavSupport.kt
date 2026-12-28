@@ -155,11 +155,17 @@ open class PhoneNavRoboBase : PhoneRoboBase() {
     /** One real upward scroll gesture (a finger drag downward) on the chat list. */
     fun scrollUp() = rule.onNodeWithTag("chat_list").performTouchInput { swipeDown(durationMillis = 250) }
 
+    /**
+     * Scrolls up until [done], at most [max] gestures. An older page that a gesture asked for is waited for before the next one:
+     * otherwise a slow read outlasts every gesture, or its page lands during the next one, which then asks for a second page.
+     */
     fun scrollUpUntil(max: Int = 40, done: () -> Boolean): Boolean {
+        val model = ViewModelProvider(controller!!.get())[PhoneViewModel::class.java]
         repeat(max) {
             if (done()) return true
             scrollUp()
             pump()
+            if (model.state.value.olderLoading) await(20_000) { done() || !model.state.value.olderLoading }
         }
         return done()
     }

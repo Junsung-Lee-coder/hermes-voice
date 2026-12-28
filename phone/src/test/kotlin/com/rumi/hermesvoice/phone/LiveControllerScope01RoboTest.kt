@@ -54,6 +54,10 @@ class LiveControllerScope01RoboTest : PhoneRoboBase() {
     @Test fun liveEventsConfirmExactEligibleTargetAndBypassHiddenRouterUsingRealSubmit() {
         val target = conversation("alpha")
         enabled(true, false); ready()
+        // A notice is also put to the hidden routing agent at once. The manual choice comes first here, so the agent's turn is held until it is checked.
+        val routerTurn = com.rumi.hermesvoice.core.HermesVoiceCore::class.java.getDeclaredField("routerLock").also { it.isAccessible = true }
+            .get(app.wiring().core) as kotlinx.coroutines.sync.Mutex
+        assertTrue(routerTurn.tryLock())
         val m = media.last(); m.input("파일을 확인해 주세요"); m.delegate()
         assertTrue(await { app.live.state.value.pending != null })
         assertTrue(fake.prompts.isEmpty())
@@ -66,6 +70,7 @@ class LiveControllerScope01RoboTest : PhoneRoboBase() {
         val submit = fake.rpcLog.single { it.optString("method") == "prompt.submit" }.getJSONObject("params")
         assertEquals("voice-live", submit.getString("surface")); assertTrue(submit.getString("voice_context").contains("파일"))
         assertNull(app.wiring().core.sessions.registry.router())
+        routerTurn.unlock()
         assertTrue(m.sends.any { JSONObject(it).optString("type") == "session.commentary.append" })
         m.delegate(); app.live.confirm("d1", target, "파일을 확인해 주세요"); settle()
         assertEquals(1, fake.prompts.size)

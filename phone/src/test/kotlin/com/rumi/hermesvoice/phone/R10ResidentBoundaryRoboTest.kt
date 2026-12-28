@@ -435,7 +435,8 @@ class R10ResidentBoundaryRoboTest : PhoneRoboBase() {
         fake.finishHeldTurn(alpha,"own-final",finalTimestamp=1_800_000_000.0)
         assertTrue(await(15_000){media.last().told("오래-기다린-행")==1});polled()
         repeat(70){fake.injectFinalRow(alpha,"이후-행-$it-끝",1_800_000_001.0+it,"later-$it")}
-        assertTrue("all later exact rows acknowledged",await(20_000){(0 until 70).all{media.last().told("이후-행-$it-끝")==1}})
+        // 70 rows, one acknowledged after another: about 18 s on the build machine.
+        assertTrue("all later exact rows acknowledged",await(60_000){(0 until 70).all{media.last().told("이후-행-$it-끝")==1}})
         polled();hangUp();fake.refuseGatewayUpgrades=false
         assertTrue("reconciled",await(15_000){app.onActivityStarted();com.rumi.hermesvoice.core.net.AcceptedTurnStore(app.localStore).pending().isEmpty()})
         polled()

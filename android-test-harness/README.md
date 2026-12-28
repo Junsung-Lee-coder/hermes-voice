@@ -13,6 +13,9 @@ gradle :core:test
 
 runs the whole core test tree (pure JVM: orchestrator, clients over MockWebServer, Live logic, Markdown, diagnostics, ...).
 
+`core/src/test/resources/j78-stock` holds six response bodies that a stock Hermes dashboard gave for a throwaway profile. Set
+`J78_STOCK_FIXTURES` to a folder with the same file names to replay another capture.
+
 Some core tests read the guides (`README.md`, `README.ko.md` and `LIVE.ko.md`) and app source files, so run them from a complete checkout.
 
 ## What needs this directory (Phone and Watch Robolectric tests)
@@ -27,13 +30,16 @@ cat android-test-harness/phone.append.gradle.kts >> phone/build.gradle.kts
 cat android-test-harness/watch.append.gradle.kts >> watch/build.gradle.kts
 sed -i '1i import java.time.Duration' phone/build.gradle.kts watch/build.gradle.kts
 mkdir -p ../robo-home         # Robolectric's android-all jars are fetched here (user.home is redirected to it)
-gradle :phone:testDebugUnitTest :watch:testDebugUnitTest
+gradle -I android-test-harness/paired-wires.init.gradle :phone:testDebugUnitTest :watch:testDebugUnitTest
 ```
 
 * `sed -i` is the GNU form; with BSD/macOS `sed`, add the import line by hand.
 * A scratch `local.properties` with `sdk.dir=` is needed (Android SDK platform 35, build-tools 35.0.0).
 * The appended blocks only add test dependencies, `unitTests` options (resources, a 1 GB heap, the redirected `user.home`), a
-  `ui-test-manifest` debug dependency and a 30-minute timeout for each test task. `core` needs no append. They change no assertion, filter or product code.
+  `ui-test-manifest` debug dependency and a timeout for each test task (3 hours for the Phone, 30 minutes for the Watch). `core` needs no append. They change no assertion, filter or product code.
+* `paired-wires.init.gradle` gives each suite the bytes that the other app's real sender produced in the same run. It first runs the
+  sending classes (`:watch:exportWires`, `:phone:exportWires`), saves the bytes under `build/paired-wires` and points `TEMP` of the test
+  tasks at a fresh folder there. Without it, the tests that read those bytes fail.
 * Build the APKs from a checkout without the appends.
 
 ## Instrumentation tests

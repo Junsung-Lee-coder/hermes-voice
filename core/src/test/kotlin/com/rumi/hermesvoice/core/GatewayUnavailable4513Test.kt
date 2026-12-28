@@ -24,7 +24,7 @@ class GatewayUnavailable4513Test {
         CoreHarness(voiceListener = DiagVoiceListener(object : VoiceTurnListener {}, log)).use { h ->
             val id = session(h)
             h.fake.socketRefusal = refusal
-            h.fake.dropGateway()
+            h.fake.dropGatewayAndWait() // the next request must meet the refusal, not this drop
             val outcome = h.core.orchestrator.run(phone("t4513-phone-01", id))
             assertTrue("$outcome", outcome is VoiceTurnOutcome.NotDelivered && !outcome.possiblySent && !outcome.authRequired)
             outcome as VoiceTurnOutcome.NotDelivered
@@ -55,7 +55,7 @@ class GatewayUnavailable4513Test {
             val reached = h.fake.rawPrompts.size
             assertEquals("the router, then the destination", 2, reached)
             h.fake.socketRefusal = refusal
-            h.fake.dropGateway()
+            h.fake.dropGatewayAndWait() // the next request must meet the refusal, not this drop
             val states = mutableListOf<TurnStateMessage>()
             val watch = object : WatchTransport {
                 override val nodeId = "watch-4513"

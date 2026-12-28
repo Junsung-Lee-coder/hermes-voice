@@ -41,7 +41,7 @@ internal fun anyStoreHolds(files: List<File>, text: String, read: (File) -> Byte
     anyStoreHolds({ files }, text, read, rescans = 1)
 
 /**
- * C136 (A08): as above over a store that is listed afresh by [list]: a scan in which some listed file vanished while it was read decides
+ * C136 (A08): as above over a store that is listed afresh by [list]: a scan in which some listed file vanished since the listing decides
  * nothing; the store is listed and scanned again, a bounded [rescans] times, and a store that keeps changing under every scan fails the
  * check (its content is unknown) rather than counting as absence.
  */
@@ -49,7 +49,8 @@ internal fun anyStoreHolds(list: () -> List<File>, text: String, read: (File) ->
     repeat(rescans) { attempt ->
         var present = false
         var vanished: String? = null
-        for (f in list()) when (observeStore(f, text, read = read)) {
+        // A listed file that is already gone at its first look was moved or removed since the listing: that is no absence either.
+        for (f in list()) when (if (f.exists()) observeStore(f, text, read = read) else StoreObservation.VANISHED) {
             StoreObservation.PRESENT -> present = true
             StoreObservation.ABSENT -> {}
             StoreObservation.VANISHED -> vanished = f.name
@@ -111,5 +112,21 @@ class WatchAbsenceOracleR124Test {
             anyStoreHolds(list, "r136 moved words", read = moving))
         assertTrue("the store was actually listed again", listed.get() >= 2)
         assertEquals(StoreObservation.ABSENT, observeStore(File(dir, "never.json"), "r136 moved words"))
+    }
+
+    /** The same move between the listing and the first look at the temporary file: the listing names no file that holds the words any more. */
+    @Test fun O06_aListedFileMovedAwayBeforeItsFirstLookIsListedAgainNotCountedAbsent() {
+        val target = File(dir, "meta.json")
+        val temp = File(dir, "meta.json.tmp").apply { writeText("{\"text\":\"moved before the look\"}") }
+        val listed = AtomicInteger()
+        val list: () -> List<File> = {
+            val files = dir.listFiles().orEmpty().filter { it.isFile }
+            if (listed.incrementAndGet() == 1) Files.move(temp.toPath(), target.toPath())
+            files
+        }
+        assertTrue("the words are found where they went", anyStoreHolds(list, "moved before the look"))
+        assertEquals("the store was listed again", 2, listed.get())
+        assertTrue(target.delete())
+        assertEquals("a store that is really empty still says so", false, anyStoreHolds(list, "moved before the look"))
     }
 }

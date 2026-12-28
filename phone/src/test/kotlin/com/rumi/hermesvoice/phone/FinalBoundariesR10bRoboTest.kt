@@ -71,9 +71,12 @@ class FinalBoundariesR10bRoboTest : PhoneRoboBase() {
         assertNull(app.tokens.load());assertNull(app.existingWiring())
         val id=fake.addStoredSession(AppSources.CONVERSATION,"Existing auth gap",false) { emptyList() }
         fake.injectFinalRow(id,"historical",1_700_000_090.0,"auth-old")
-        fake.messagesHook={_,_,_->503};fake.reconciliationMessagesHook=fake.messagesHook
+        val refused=java.util.concurrent.atomic.AtomicInteger()
+        fake.messagesHook={ read,_,_ -> if(read==id) refused.incrementAndGet();503 };fake.reconciliationMessagesHook=fake.messagesHook
         val vm=model();signIn(vm)
         waitFor("authenticated marked session registered despite failed first body") { app.wiring().core.sessions.registry.find(id)!=null }
+        // The application's own recovery makes that first read, some time after the list the screen waited for.
+        waitFor("its first history read failed",20_000) { refused.get()>0 }
         val created=runBlocking { withTimeout(8_000) { app.wiring().core.sessions.createConversation("New voice target","new-auth","synthetic") } }
         val root=app.localStore.getString(ReceivedConversations.KEY)?.let(::JSONObject)
         val sessions=root?.optJSONObject("sessions")

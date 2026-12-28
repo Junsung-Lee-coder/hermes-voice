@@ -82,8 +82,8 @@ class PhoneLiveSafetyR144RoboTest {
         // hook. A third page exercises a real post-revocation 401 and refresh rejection.
         for (i in 121..240) w.fake.addForeignRow("r144-auth-noise-$i", "cron")
         phone(true)
-        w.fake.rejectAccessTokens = setOf(w.fake.accessToken)
         w.fake.refreshAccepted = false // otherwise this fixture issues AT-2 and legitimately recovers
+        w.fake.rejectAccessTokens = setOf(w.fake.accessToken)
         field<CountDownLatch>(f, "release").countDown()
         assertTrue("real catalogue 401/refreshed rejection remains terminal", w.await { !w.app.live.active })
         assertTrue(input().all { it == 0.toByte() }); assertFalse(w.app.phoneMic.occupied)

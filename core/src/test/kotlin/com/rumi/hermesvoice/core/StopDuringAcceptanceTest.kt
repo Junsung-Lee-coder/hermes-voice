@@ -159,9 +159,9 @@ class StopDuringAcceptanceTest {
     }
 
     /** The reply Hermes still finishes reaches the user once, in this same process, and the prompt is not sent again. */
-    private fun replyArrivesOnce(app: App, work: String) {
+    private fun replyArrivesOnce(app: App, work: String, answered: Boolean = false) {
         assertEquals("the reply is still owed", listOf(work), owed())
-        if (fake.heldTurns.containsKey(work)) fake.finishHeldTurn(work)
+        if (!answered) fake.finishHeldTurn(work)
         app.core.reconcileAccepted()
         waitFor("the reply of the stopped request") { shown.isNotEmpty() }
         waitFor("the record to end") { owed().isEmpty() }
@@ -185,7 +185,7 @@ class StopDuringAcceptanceTest {
         ended(send)
         assertTrue("the send ended as stopped", send.isCancelled)
         stopIsComplete(app)
-        replyArrivesOnce(app, work)
+        replyArrivesOnce(app, work, answered)
     }
 
     @Test

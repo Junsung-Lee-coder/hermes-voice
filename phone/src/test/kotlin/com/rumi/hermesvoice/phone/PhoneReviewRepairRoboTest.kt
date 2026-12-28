@@ -75,6 +75,7 @@ class PhoneReviewRepairRoboTest : PhoneRoboBase() {
         showing(replyTap(work))
         val model = model()
         assertTrue("the conversation is shown", await { model.state.value.selected?.storedSessionId == work })
+        assertTrue("its newest page has landed: a send is refused until then", await { !model.state.value.opening })
         return model
     }
 

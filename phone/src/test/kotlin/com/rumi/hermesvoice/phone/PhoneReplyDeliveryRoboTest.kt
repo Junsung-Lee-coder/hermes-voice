@@ -75,6 +75,7 @@ class PhoneReplyDeliveryRoboTest : PhoneRoboBase() {
         showing(replyTap(work))
         val model = model()
         assertTrue("the conversation is shown", await { model.state.value.selected?.storedSessionId == work })
+        assertTrue("its newest page has landed: a send is refused until then", await { !model.state.value.opening })
         return model
     }
 
@@ -290,7 +291,7 @@ class PhoneReplyDeliveryRoboTest : PhoneRoboBase() {
         val work = conversation("work")
         val home = conversation("home")
         shownWork(work)
-        settle()
+        readsSettled()
         val reads = messageReads(work)
         fake.injectRow(home, "assistant", "Elsewhere.")
         val identity = arrive(home, "Elsewhere.")

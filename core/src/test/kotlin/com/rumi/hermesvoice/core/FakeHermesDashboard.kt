@@ -154,9 +154,16 @@ class FakeHermesDashboard : AutoCloseable {
         }
     }
 
+    /** Waits for the held turn: a submit is answered just before its turn is registered here, so a test can ask first. */
+    private fun takeHeldTurn(stored: String): HeldTurn {
+        val end = System.nanoTime() + 10_000_000_000L
+        while (!heldTurns.containsKey(stored) && System.nanoTime() < end) Thread.sleep(5)
+        return heldTurns.remove(stored) ?: error("no held turn for $stored")
+    }
+
     /** The held turn of [stored] finishes: its events are stamped and ringed, and sent to the socket the session last used (a dead one loses them). */
     fun finishHeldTurn(stored: String, finalUid: String? = null) {
-        val held = heldTurns.remove(stored) ?: error("no held turn for $stored")
+        val held = takeHeldTurn(stored)
         held.events.forEach { (type, payload) ->
             if (type == "message.complete") addMessage(stored, "assistant", payload!!.optString("text"), finalUid = finalUid)
             val frame = event(type, held.runtime, payload)

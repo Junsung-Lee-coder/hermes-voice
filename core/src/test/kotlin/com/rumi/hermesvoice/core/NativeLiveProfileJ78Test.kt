@@ -30,6 +30,7 @@ import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.Call
 import okhttp3.CipherSuite
+import okhttp3.Dispatcher
 import okhttp3.Handshake
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -51,6 +52,7 @@ class NativeLiveProfileJ78Test {
         liveProfileLogin = "$endpoint\nj78")
     private val tokens = InMemoryHermesTokenStore(login)
     private val requests = CopyOnWriteArrayList<Request>()
+    private val dispatchers = CopyOnWriteArrayList<Dispatcher>()
     private val bytes = ConcurrentHashMap<String, ByteArray>()
     private val status = ConcurrentHashMap<String, Int>()
     private var home = "/tmp/public + sample/profiles/j78"
@@ -126,7 +128,14 @@ class NativeLiveProfileJ78Test {
             } else bytes[key] ?: byteArrayOf()
             response.apply { responseOverrides(key, request) }.body(data.toResponseBody("application/json".toMediaType())).build()
         }.build()
+        dispatchers.add(http.dispatcher)
         return HermesDashboardClient(target, http, store, selector, liveProfileEnabled = enabled)
+    }
+
+    /** A rejected warm-up cancels its sibling reads, but OkHttp can still record them after the warm-up returns. */
+    private suspend fun clearSettledRequests() {
+        withTimeout(5_000) { while (dispatchers.any { it.runningCallsCount() + it.queuedCallsCount() > 0 }) delay(10) }
+        requests.clear()
     }
 
     private val client = dashboard("j78", tokens)
@@ -455,7 +464,7 @@ class NativeLiveProfileJ78Test {
         assertTrue(requests.any { it.url == endpoint.route("api/profiles/active") })
         assertFalse(requests.any { it.url == endpoint.route("auth/native/refresh") })
 
-        requests.clear()
+        clearSettledRequests()
         val result = client.readLiveStartupProfileForCall(defaultOnly = true, onRemembered = {}) {}
         assertEquals(StartupContextReason.UNAUTHORIZED, result.profileReason)
         assertNull(result.profile)
@@ -557,7 +566,7 @@ class NativeLiveProfileJ78Test {
         client.warmLiveStartupProfile()
         assertFalse(requests.any { it.url == httpEndpoint.route("auth/native/refresh") })
         assertEquals("synthetic", tokens.load()?.accessToken)
-        requests.clear()
+        clearSettledRequests()
 
         val result = client.readLiveStartupProfileForCall(defaultOnly = true, onRemembered = { error("Cold call") }) {}
         assertBareWatchWake(client, result, "ok")
@@ -720,9 +729,10 @@ class NativeLiveProfileJ78Test {
     @Test fun stockWithoutPlugin() = runBlocking { allDocuments() }
 
     @Test fun isolatedStockDashboardBytes() = runBlocking {
-        val dir = System.getenv("J78_STOCK_FIXTURES")
-        assumeTrue("Supply isolated dashboard bodies per verification/J78.md", !dir.isNullOrBlank())
-        for (key in fixtures) bytes[key] = File(checkNotNull(dir), "$key.json").readBytes()
+        // Bodies of a stock Hermes dashboard (commit 4f19896848) that served a throwaway home. The variable replays another capture.
+        val dir = System.getenv("J78_STOCK_FIXTURES")?.takeIf { it.isNotBlank() }
+        for (key in fixtures) bytes[key] = if (dir != null) File(dir, "$key.json").readBytes()
+            else checkNotNull(javaClass.getResourceAsStream("/j78-stock/$key.json")) { "missing stock body $key" }.use { it.readBytes() }
         val profiles = JSONObject(bytes.getValue("profiles").decodeToString()).getJSONArray("profiles")
         home = (0 until profiles.length()).map { profiles.getJSONObject(it) }
             .single { it.getString("name") == "j78" }.getString("path")
@@ -1186,7 +1196,7 @@ class NativeLiveProfileJ78Test {
         assertTrue(requests.any { it.url.encodedPath.endsWith("/soul") })
         assertTrue(requests.all { it.method == "GET" })
         assertEquals(original, tokens.load())
-        requests.clear()
+        clearSettledRequests()
         dashboard("j78", tokens, httpEndpoint, enabled = false).warmLiveStartupProfile()
         assertTrue(requests.isEmpty())
     }

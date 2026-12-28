@@ -74,6 +74,7 @@ class PhoneTypedDurableR124RoboTest : PhoneNavRoboBase() {
 
     /** A fresh application object over this app's files that is its own application context: what a new process builds. */
     private fun coldApp(): PhoneApp {
+        storeWritten()
         val fresh = PhoneApp()
         val context = object : ContextWrapper(app.baseContext) { override fun getApplicationContext(): Context = fresh }
         ReflectionHelpers.callInstanceMethod<Void>(fresh, "attach", ReflectionHelpers.ClassParameter.from(Context::class.java, context))

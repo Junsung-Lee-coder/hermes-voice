@@ -223,7 +223,10 @@ class LaterReplyWindowFollowTest {
         }
         val core = orchestrator(enabled = { false }, output = output, finalReply = { finals += it })
         deliver(core, "live-only-later")
-        val follow = scope.coroutineContext[kotlinx.coroutines.Job]!!.children.single()
+        val jobs = scope.coroutineContext[kotlinx.coroutines.Job]!!.children
+        // The connection warm-up of the turn shares this scope and can end after the turn. The follow waits for the arrival below.
+        withTimeout(5_000) { while (jobs.count() > 1) delay(5) }
+        val follow = jobs.single()
         arrivals.send(RecipientEvent.Complete("late", "complete", 22))
         assertTrue(withTimeout(5_000) { attempted.await() }.later)
         withTimeout(5_000) { follow.join() }

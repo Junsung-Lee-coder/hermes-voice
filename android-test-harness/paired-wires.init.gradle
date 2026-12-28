@@ -1,0 +1,58 @@
+// Test only. The Phone and Watch suites each read bytes that the other app's real sender produced. The senders print them as
+// "NAME_BASE64=...". In each app an extra task, exportWires, runs just the sending classes and saves what they print, and
+// testDebugUnitTest of the other app runs after it. TEMP is a fresh folder inside this checkout, and the saved files are in its parent.
+import org.gradle.api.tasks.testing.Test
+import org.gradle.api.tasks.testing.TestOutputEvent
+import org.gradle.api.tasks.testing.TestOutputListener
+
+def senders = [
+    ':phone': ['com.rumi.hermesvoice.phone.Policy600PhoneRoboTest'],
+    ':watch': ['com.rumi.hermesvoice.watch.WatchRelayResumeWireR146RoboTest', 'com.rumi.hermesvoice.watch.WatchStopAndWakeR146RoboTest']
+]
+def wires = [
+    ':phone': ['policy600-later-wire.json'],
+    ':watch': ['r146-resume-wire-m2.json', 'r146-resume-wire-m3.json', 'r146-resume-wire-dup.json', 'r146-resume-wire-mute.json',
+               'r146-watch-controls-stop.json', 'r146-watch-controls-off.json']
+]
+
+gradle.projectsEvaluated {
+    def root = gradle.rootProject
+    def folder = new File(root.projectDir, 'build/paired-wires')
+    senders.each { path, classes ->
+        def project = root.project(path)
+        def temp = new File(folder, path.substring(1) + '-temp')
+        project.tasks.withType(Test).configureEach { test ->
+            test.environment('TEMP', temp.path)
+            test.doFirst { project.delete(temp); temp.mkdirs() }
+        }
+        project.tasks.register('exportWires', Test) { task ->
+            def suite = project.tasks.named('testDebugUnitTest', Test).get()
+            task.description = 'Runs the ' + path + ' tests that send bytes to the other app and saves those bytes.'
+            task.testClassesDirs = suite.testClassesDirs
+            task.classpath = suite.classpath
+            suite.systemProperties.each { key, value -> if (!task.systemProperties.containsKey(key)) task.systemProperty(key, value) }
+            task.jvmArgs(suite.jvmArgs)
+            task.maxHeapSize = suite.maxHeapSize
+            classes.each { task.filter.includeTestsMatching(it) }
+            task.outputs.upToDateWhen { false }
+            def printed = new StringBuffer()
+            task.addTestOutputListener({ descriptor, event ->
+                if (event.destination == TestOutputEvent.Destination.StdOut) printed.append(event.message)
+            } as TestOutputListener)
+            task.doFirst { printed.setLength(0); wires[path].each { new File(folder, it).delete() } }
+            task.doLast {
+                def found = [:].withDefault { new LinkedHashSet<String>() }
+                (printed.toString() =~ /(?m)([A-Z0-9_]+)_BASE64=([A-Za-z0-9+\/]+={0,2})\r?$/).each { all, name, data ->
+                    found[name.toLowerCase(Locale.ROOT).replace('_', '-') + '.json'] << data
+                }
+                wires[path].each { name ->
+                    if (found[name].size() != 1) throw new GradleException("$path printed ${found[name].size()} versions of $name, expected 1")
+                    new File(folder, name).bytes = found[name].first().decodeBase64()
+                }
+                task.logger.lifecycle("$path exported ${wires[path].join(', ')}")
+            }
+        }
+    }
+    root.project(':phone').tasks.named('testDebugUnitTest') { it.dependsOn(':watch:exportWires') }
+    root.project(':watch').tasks.named('testDebugUnitTest') { it.dependsOn(':phone:exportWires') }
+}

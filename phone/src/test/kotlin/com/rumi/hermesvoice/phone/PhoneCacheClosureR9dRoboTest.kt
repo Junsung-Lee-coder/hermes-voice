@@ -1,6 +1,7 @@
 package com.rumi.hermesvoice.phone
 
 import androidx.lifecycle.ViewModelStore
+import androidx.lifecycle.viewModelScope
 import com.google.android.gms.tasks.Tasks
 import com.google.android.gms.wearable.MessageEvent
 import com.google.android.gms.wearable.Wearable
@@ -9,6 +10,7 @@ import com.rumi.hermesvoice.core.auth.HermesBearerSession
 import com.rumi.hermesvoice.core.sessions.OwnedSessionRegistry
 import com.rumi.hermesvoice.core.watchlink.*
 import io.mockk.*
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.runBlocking
 import okhttp3.mockwebserver.Dispatcher
 import okhttp3.mockwebserver.MockResponse
@@ -39,7 +41,7 @@ class PhoneCacheClosureR9dRoboTest : PhoneNavRoboBase() {
         val data=JSONArray().apply { rows.forEach { (id,title) -> put(JSONObject().put("id",id).put("title",title).put("last_active",1.0)) } }
         check(app.localStore.commitString(key,JSONObject().put("v",1).put("scope",app.sessionListScope()).put("active",data).put("archived",JSONArray()).toString()))
     }
-    private fun reject() { fake.rejectAccessTokens=setOf(fake.accessToken);fake.refreshAccepted=false }
+    private fun reject() { fake.refreshAccepted=false;fake.rejectAccessTokens=setOf(fake.accessToken) }
     private fun finished(model: PhoneViewModel) = PhoneViewModel::class.java.getDeclaredField("listJob").also { it.isAccessible=true }.get(model).let { it as? kotlinx.coroutines.Job }?.isCompleted==true
     private fun reader(sent: ConcurrentLinkedQueue<ByteArray>): org.robolectric.android.controller.ServiceController<PhoneWatchListenerService> {
         val messages=Wearable.getMessageClient(app)
@@ -153,7 +155,7 @@ class PhoneCacheClosureR9dRoboTest : PhoneNavRoboBase() {
                 return response
             }
         }
-        fake.rejectAccessTokens=setOf(fake.accessToken);fake.refreshAccepted=success
+        fake.refreshAccepted=success;fake.rejectAccessTokens=setOf(fake.accessToken)
         try {
             model.refresh();waitFor("real refresh answer is held") { entered.count==0L }
             action(model,release)
@@ -190,8 +192,13 @@ class PhoneCacheClosureR9dRoboTest : PhoneNavRoboBase() {
             val rows=model.state.value.conversations
             check(rows.any { it.stored.id==owned })
             rows.forEach { row ->
+                // This row's own open is waited for: the line may still say what the row before it was refused with.
+                val scope=model.viewModelScope.coroutineContext[Job]!!
+                val before=scope.children.toSet()
                 model.open(row.owned)
-                waitFor("real history guard refuses ${row.stored.id}") { model.state.value.status.startsWith("Couldn't") }
+                val opening=scope.children.single { it !in before }
+                waitFor("the open of ${row.stored.id} ends") { opening.isCompleted }
+                assertTrue("real history guard refuses ${row.stored.id}",model.state.value.status.startsWith("Couldn't"))
                 assertNull(model.state.value.selected)
                 var refused=0
                 runBlocking {

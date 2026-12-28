@@ -630,6 +630,8 @@ class PhoneOutputHandoffRoboTest : PhoneRoboBase() {
         assertEquals("explicit", app.live.state.value.endReason)
         answer(key, "Unrelated final after Live OFF", "unrelated-after-mode")
         settle()
+        assertTrue(await { app.live.follow.rowsOwed(key).isEmpty() })
+        settle()
         assertTrue(app.live.follow.rowsOwed(key).isEmpty())
         assertEquals(1, media.size)
     }
@@ -649,6 +651,8 @@ class PhoneOutputHandoffRoboTest : PhoneRoboBase() {
         assertEquals("idle", app.live.state.value.endReason)
         PhoneViewModel(app).setLiveMode(phone, false)
         answer(key, "Unrelated final after idle and OFF", "unrelated-after-idle")
+        settle()
+        assertTrue(await { app.live.follow.rowsOwed(key).isEmpty() })
         settle()
         assertTrue(app.live.follow.rowsOwed(key).isEmpty())
         assertEquals(1, media.size)
@@ -779,6 +783,7 @@ class PhoneOutputHandoffRoboTest : PhoneRoboBase() {
         }
         modes(consent = false)
         assertTrue(await { !app.live.active })
+        assertTrue(await { app.live.follow.noticesFor(scope, phone, null, "unused", true).isEmpty() })
         settle()
         assertTrue(liveAlerts().isEmpty())
         assertTrue(app.live.follow.noticesFor(scope, phone, null, "unused", true).isEmpty())

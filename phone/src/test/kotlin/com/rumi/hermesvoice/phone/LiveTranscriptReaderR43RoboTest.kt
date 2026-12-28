@@ -317,6 +317,7 @@ class LiveTranscriptReaderR43RoboTest : PhoneRoboBase() {
         controller!!.pause().stop().destroy(); controller = null
         idle(100)
         showing()
+        readsSettled()
         val reads = fake.restLog.size
         tap("reader_live")
         assertTrue("reloaded", await { shows("saved-words") && shows("answer-words") })

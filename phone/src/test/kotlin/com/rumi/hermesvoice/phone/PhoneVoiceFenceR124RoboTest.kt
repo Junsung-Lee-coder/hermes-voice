@@ -57,8 +57,6 @@ class PhoneVoiceFenceR124RoboTest : PhoneNavRoboBase() {
         waitFor("A initial list closes") { listJob(m)?.isCompleted == true }
         val original = fake.server.dispatcher
         val entered = CountDownLatch(1); val release = CountDownLatch(1)
-        fake.refreshAccepted = status == 200
-        fake.rejectAccessTokens = setOf(fake.accessToken)
         fake.server.dispatcher = object : Dispatcher() {
             override fun dispatch(request: RecordedRequest): MockResponse {
                 val response = original.dispatch(request)
@@ -69,6 +67,9 @@ class PhoneVoiceFenceR124RoboTest : PhoneNavRoboBase() {
                 return response
             }
         }
+        // Only once the refresh is held: any other request of the app may be the one that asks for it.
+        fake.refreshAccepted = status == 200
+        fake.rejectAccessTokens = setOf(fake.accessToken)
         try {
             m.submitQaWav(TestAudio.speechWav())
             waitFor("A's voice request is held at its real refresh") { entered.count == 0L }

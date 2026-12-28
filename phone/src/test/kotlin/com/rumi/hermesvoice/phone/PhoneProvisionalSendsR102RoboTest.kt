@@ -73,6 +73,7 @@ class PhoneProvisionalSendsR102RoboTest : PhoneNavRoboBase() {
     /** A fresh application object over this app's files that is its own application context (R29's construction): what a new process
      *  builds, so a screen model made from it ([PhoneApp.from]) uses only it and what it reads from disk, never the first object's memory. */
     private fun coldApp(): PhoneApp {
+        storeWritten()
         val fresh = PhoneApp()
         val context = object : ContextWrapper(app.baseContext) { override fun getApplicationContext(): Context = fresh }
         ReflectionHelpers.callInstanceMethod<Void>(fresh, "attach", ReflectionHelpers.ClassParameter.from(Context::class.java, context))

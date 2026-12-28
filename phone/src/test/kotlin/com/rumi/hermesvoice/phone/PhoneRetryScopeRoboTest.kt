@@ -52,6 +52,7 @@ class PhoneRetryScopeRoboTest : PhoneRoboBase() {
         settle()
         val model = ViewModelProvider(controller!!.get())[PhoneViewModel::class.java]
         assertTrue("the conversation is selected", await { model.state.value.selected?.storedSessionId == session })
+        assertTrue("its newest page has landed: a send is refused until then", await { !model.state.value.opening })
         return model
     }
 

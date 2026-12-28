@@ -230,11 +230,16 @@ class RecoveryOwedWakeC138RoboTest : PhoneRoboBase() {
         until("the request is accepted and its turn is still running") { fake.heldTurns.containsKey(target) }
         // In front of the user, nothing new arrives: the runs count themselves idle.
         realInterval(40_000)
-        app.onActivityStopped(); settle()
+        // Counted from the stop itself: the loop's next run is due within a tick of it, and that can be while the app settles.
+        app.onActivityStopped(); var lists = served.count { it.route == "list" }; settle()
         if (resident?.resident != true || app.activityVisible) throw C138Setup("not a resident-only background interval")
-        val lists = served.count { it.route == "list" }
         until("the first background run", 20_000) { served.count { it.route == "list" } > lists }
-        realInterval(3_000)
+        // A whole tick without a run: the loop is in its idle wait, and the run seen above was not a last one from the foreground.
+        val quietBy = System.nanoTime() + 30_000 * 1_000_000L
+        do {
+            if (System.nanoTime() > quietBy) throw C138Setup("the background loop still runs every tick")
+            lists = served.count { it.route == "list" }; realInterval(FinalRecovery.TICK_MS + 1_000)
+        } while (served.count { it.route == "list" } > lists)
         if (idleRuns() < 6) throw C138Setup("the background loop is not in its long idle wait: idleRuns=${idleRuns()}")
         // The adversary: when the request's own reattach resumes the session, the turn finishes on the server (its row is committed) while
         // the new socket has no subscriber yet, and the server's replay no longer holds those events.

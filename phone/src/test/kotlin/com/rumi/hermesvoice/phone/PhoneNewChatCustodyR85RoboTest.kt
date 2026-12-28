@@ -446,10 +446,11 @@ class PhoneNewChatCustodyR85RoboTest : PhoneNavRoboBase() {
         rule.onNodeWithTag("send").performClick()
         runCatching { rule.onNodeWithTag("send").performClick() }
         waitFor("created and open") { model.state.value.selected?.alias == "garden" }
+        val garden = model.state.value.selected!!.storedSessionId
+        waitFor("delivered") { promptsTo(garden).isNotEmpty() }
         idle(1_500); settle()
         assertEquals("one routing pass", 1, routerPrompts().size)
         assertEquals("one create", creates + 1, conversationCreates())
-        val garden = model.state.value.selected!!.storedSessionId
         assertEquals("delivered once", listOf("Plan the beds"), promptsTo(garden))
     }
 
