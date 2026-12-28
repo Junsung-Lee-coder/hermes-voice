@@ -16,8 +16,8 @@ import com.rumi.hermesvoice.core.text.MarkdownLines
  * quote bars, tables as one line per row). Text without Markdown is returned unchanged, so existing and new messages read alike.
  * Links are shown as their label only; opening one stays a Phone action.
  */
-internal fun watchMessageText(text: String, truncated: Boolean, codeBackground: Color): AnnotatedString {
-    val suffix = if (truncated) " (more on phone)" else ""
+internal fun watchMessageText(text: String, truncated: Boolean, codeBackground: Color, more: String = "(more on phone)"): AnnotatedString {
+    val suffix = if (truncated) " $more" else ""
     val blocks = Markdown.parse(text) ?: return AnnotatedString(text + suffix)
     val lines = MarkdownLines.lines(blocks)
     return buildAnnotatedString {

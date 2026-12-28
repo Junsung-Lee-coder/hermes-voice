@@ -14,6 +14,7 @@ import androidx.core.app.NotificationCompat
 import com.rumi.hermesvoice.core.notify.ReplyAlert
 import com.rumi.hermesvoice.core.notify.ReplyAlertContent
 import com.rumi.hermesvoice.core.notify.ReplyAlertPort
+import com.rumi.hermesvoice.l10n.tr
 import com.rumi.hermesvoice.notify.AndroidReplyNotifications
 
 /**
@@ -84,9 +85,9 @@ class WatchReplyAlertNotifier(private val context: Context) : ReplyAlertPort {
         return try {
             val channel = if (quiet) ReplyAlertContent.QUIET_CHANNEL_ID else ReplyAlertContent.CHANNEL_ID
             val publicVersion = NotificationCompat.Builder(context, channel).setSmallIcon(R.drawable.ic_stat_voice)
-                .setContentTitle(ReplyAlertContent.PUBLIC_TITLE).setContentText(ReplyAlertContent.PUBLIC_BODY).build()
+                .setContentTitle(ReplyAlertContent.PUBLIC_TITLE).setContentText(context.tr(ReplyAlertContent.PUBLIC_BODY)).build()
             val builder = NotificationCompat.Builder(context, channel).setSmallIcon(R.drawable.ic_stat_voice)
-                .setContentTitle("Hermes message").setContentText(text)
+                .setContentTitle(context.tr("Hermes message")).setContentText(text)
                 .setStyle(NotificationCompat.BigTextStyle().bigText(text)).setLocalOnly(true).setOnlyAlertOnce(true)
                 .setVisibility(NotificationCompat.VISIBILITY_PRIVATE).setPublicVersion(publicVersion)
                 .setCategory(NotificationCompat.CATEGORY_MESSAGE)
@@ -107,12 +108,12 @@ class WatchReplyAlertNotifier(private val context: Context) : ReplyAlertPort {
         val publicVersion = NotificationCompat.Builder(context, channelId)
             .setSmallIcon(R.drawable.ic_stat_voice)
             .setContentTitle(ReplyAlertContent.PUBLIC_TITLE)
-            .setContentText(ReplyAlertContent.PUBLIC_BODY)
+            .setContentText(context.tr(ReplyAlertContent.PUBLIC_BODY))
             .build()
         val builder = NotificationCompat.Builder(context, channelId)
             .setSmallIcon(R.drawable.ic_stat_voice)
-            .setContentTitle(ReplyAlertContent.TITLE)
-            .setContentText(ReplyAlertContent.BODY)
+            .setContentTitle(context.tr(ReplyAlertContent.TITLE))
+            .setContentText(context.tr(ReplyAlertContent.BODY))
             .setCategory(NotificationCompat.CATEGORY_MESSAGE)
             .setPriority(if (quiet) NotificationCompat.PRIORITY_LOW else NotificationCompat.PRIORITY_DEFAULT)
             .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
@@ -135,13 +136,13 @@ class WatchReplyAlertNotifier(private val context: Context) : ReplyAlertPort {
         fun createChannel(context: Context) {
             val manager = context.getSystemService(NotificationManager::class.java)
             manager.createNotificationChannel(
-                NotificationChannel(ReplyAlertContent.CHANNEL_ID, ReplyAlertContent.CHANNEL_NAME, NotificationManager.IMPORTANCE_DEFAULT).apply {
-                    description = "Tells you a reply arrived when it was not spoken"
+                NotificationChannel(ReplyAlertContent.CHANNEL_ID, context.tr(ReplyAlertContent.CHANNEL_NAME), NotificationManager.IMPORTANCE_DEFAULT).apply {
+                    description = context.tr("Tells you a reply arrived when it was not spoken")
                     lockscreenVisibility = Notification.VISIBILITY_PRIVATE
                 })
             manager.createNotificationChannel(
-                NotificationChannel(ReplyAlertContent.QUIET_CHANNEL_ID, ReplyAlertContent.QUIET_CHANNEL_NAME, NotificationManager.IMPORTANCE_LOW).apply {
-                    description = "Tells you a reply arrived while the headset is the only output; makes no sound"
+                NotificationChannel(ReplyAlertContent.QUIET_CHANNEL_ID, context.tr(ReplyAlertContent.QUIET_CHANNEL_NAME), NotificationManager.IMPORTANCE_LOW).apply {
+                    description = context.tr("Tells you a reply arrived while the headset is the only output; makes no sound")
                     lockscreenVisibility = Notification.VISIBILITY_PRIVATE
                     setSound(null, null)
                     enableVibration(false)

@@ -375,6 +375,13 @@ class WatchApp : Application() {
         if (level >= android.content.ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN) FieldTrace.current?.background()
     }
 
+    /** Creating a channel again renames it: this is how a language change reaches the system's notification settings. */
+    override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
+        super.onConfigurationChanged(newConfig)
+        WatchVoiceService.createChannel(this)
+        WatchReplyAlertNotifier.createChannel(this)
+    }
+
     override fun onCreate() {
         super.onCreate()
         AndroidFieldTrace.install(this, DiagSource.WATCH)
