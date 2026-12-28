@@ -440,6 +440,24 @@ class LiveFocusOwnershipR56RoboTest {
         assertEquals("abandoned focus is never regained", 1, lost.get()); assertFalse(output.write(LivePcmFrame(2, 48000, 1, pcm))); assertEquals(1, played.get())
     }
 
+    @Test fun R13_aFrameThatMeetsTheReturningFocusIsDiscardedNotRefused() {
+        val lost = AtomicInteger(); val reads = AtomicInteger()
+        // The gain lands between the output's two reads: not held at the first, no longer paused at the second, held from then on.
+        val returning = object : LiveFocusHold { override fun held() = reads.getAndIncrement() > 0; override fun paused() = false }
+        val output = PhonePrivateLivePcm(w.app, comm.id, { true }, { lost.incrementAndGet() }, selectedPolicy = { true }, callFocus = returning)
+        assertTrue("a returning focus is not a lost one", output.write(LivePcmFrame(1, 48000, 1, pcm))); w.settle()
+        assertEquals(0, lost.get()); assertEquals("the frame that met the pause is not played", 0, played.get())
+        assertTrue(output.write(LivePcmFrame(2, 48000, 1, pcm))); assertEquals("the next one is", 1, played.get())
+        output.close(); w.settle(); assertEquals(0, lost.get())
+    }
+
+    @Test fun R14_aFrameWithoutTheFocusAndWithoutAPauseIsStillRefused() {
+        val lost = AtomicInteger()
+        val gone = object : LiveFocusHold { override fun held() = false; override fun paused() = false }
+        val output = PhonePrivateLivePcm(w.app, comm.id, { true }, { lost.incrementAndGet() }, selectedPolicy = { true }, callFocus = gone)
+        assertFalse(output.write(LivePcmFrame(1, 48000, 1, pcm))); w.settle(); assertEquals(1, lost.get()); assertEquals(0, played.get())
+    }
+
     @Test fun R12_aDecodedFrameAfterHangUpRequestsNoFocusAndBuildsNoOutput() {
         phoneCall(); w.app.live.end(); w.settle()
         sink().onData(ByteBuffer.wrap(pcm), 16, 48000, 1, 480, 0); w.settle()

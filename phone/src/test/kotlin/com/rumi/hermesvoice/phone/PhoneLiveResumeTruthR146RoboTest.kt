@@ -151,10 +151,11 @@ class PhoneLiveResumeTruthR146RoboTest {
     @Test fun F5_01_aTransientLossNeverShowsTheBorrowerANotHeldNotPausedFocus() {
         phone(); val hold = live.callFocus(live.callIdentity()) ?: throw Setup("the call has no focus loan")
         val loss = AtomicBoolean(false); val running = AtomicBoolean(true); val torn = AtomicInteger(); val samples = LongArray(1)
-        // The borrower's own read order (PhonePrivateLivePcm.write: allowed() reads held(), then pausedFrame() reads paused()).
+        // The borrower's own read order (PhonePrivateLivePcm.write: allowed() reads held(), then withheld() reads paused() and held() again,
+        // for a gain between the first two).
         val monitor = Thread {
             var n = 0L
-            while (running.get()) if (loss.get()) { if (!hold.held() && !hold.paused() && loss.get()) torn.incrementAndGet(); n++ }
+            while (running.get()) if (loss.get()) { if (!hold.held() && !hold.paused() && !hold.held() && loss.get()) torn.incrementAndGet(); n++ }
             samples[0] = n
         }.apply { isDaemon = true; start() }
         try {

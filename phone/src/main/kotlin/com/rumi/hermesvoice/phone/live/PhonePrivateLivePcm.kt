@@ -51,6 +51,9 @@ internal class PhonePrivateLivePcm(private val app:PhoneApp,private val deviceId
         if(closed||(!ownPaused&&noisyDeadline==null&&callFocus?.paused()!=true)||!current()||!selected())return false
         return noisyDeadline!=null||quietTrack()
     }
+    /** A frame that was not allowed is discarded, not refused, while the output is paused, and also when the pause ended between the two
+     *  reads: a gain publishes held before it clears paused, so the output is then allowed again. */
+    private fun withheld()=pausedFrame()||allowed()
     private fun quietTrack(): Boolean = try {
         track?.let {
             it.setVolume(0f)
@@ -88,7 +91,7 @@ internal class PhonePrivateLivePcm(private val app:PhoneApp,private val deviceId
     }
     @Synchronized override fun write(frame:LivePcmFrame):Boolean {
         if(!frame.valid()||(format!=null&&format!=(frame.sampleRate to frame.channels)))return refuse(LiveAudioTrace.Signal.OUTPUT_REFUSED)
-        if(!allowed())return if(pausedFrame())true else refuse(LiveAudioTrace.Signal.OUTPUT_REFUSED)
+        if(!allowed())return withheld()||refuse(LiveAudioTrace.Signal.OUTPUT_REFUSED)
         try {
             var t=track
             if(t==null){
@@ -116,7 +119,7 @@ internal class PhonePrivateLivePcm(private val app:PhoneApp,private val deviceId
                 t.addOnRoutingChangedListener(routing,handler);t.play()
             }
             if(format!=(frame.sampleRate to frame.channels))return refuse(LiveAudioTrace.Signal.OUTPUT_REFUSED)
-            if(!allowed())return if(pausedFrame())true else refuse(LiveAudioTrace.Signal.OUTPUT_REFUSED)
+            if(!allowed())return withheld()||refuse(LiveAudioTrace.Signal.OUTPUT_REFUSED)
             if(t.routedDevice?.id!=deviceId){
                 t.setVolume(0f)
                 if(++probes>25)return refuse(LiveAudioTrace.Signal.OUTPUT_PROBE_LIMIT)
@@ -124,7 +127,7 @@ internal class PhonePrivateLivePcm(private val app:PhoneApp,private val deviceId
                 if(t.write(silence,0,silence.size,AudioTrack.WRITE_NON_BLOCKING)!=silence.size)return refuse(LiveAudioTrace.Signal.OUTPUT_REFUSED)
                 return true // zero-only route probe, NOT playback confirmation
             }
-            if(!allowed())return if(pausedFrame())true else refuse(LiveAudioTrace.Signal.OUTPUT_REFUSED)
+            if(!allowed())return withheld()||refuse(LiveAudioTrace.Signal.OUTPUT_REFUSED)
             if (paused) {
                 t.play()
                 paused = false
