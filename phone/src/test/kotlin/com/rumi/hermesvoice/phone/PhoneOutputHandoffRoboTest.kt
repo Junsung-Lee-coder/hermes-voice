@@ -8,9 +8,13 @@ import com.google.android.gms.wearable.ChannelClient
 import com.google.android.gms.wearable.DataItem
 import com.google.android.gms.wearable.Wearable
 import com.rumi.hermesvoice.core.FakeHermesDashboard
+import com.rumi.hermesvoice.core.FakeDevices
+import com.rumi.hermesvoice.core.Gear
 import com.rumi.hermesvoice.core.SpokenRole
 import com.rumi.hermesvoice.core.VoiceOrigin
 import com.rumi.hermesvoice.core.headset.HeadsetPolicy
+import com.rumi.hermesvoice.core.headset.HeadsetText
+import com.rumi.hermesvoice.core.headset.VoiceOutput
 import com.rumi.hermesvoice.core.live.LiveDialect
 import com.rumi.hermesvoice.core.net.AcceptedKind
 import com.rumi.hermesvoice.core.net.AcceptedTurn
@@ -243,6 +247,112 @@ class PhoneOutputHandoffRoboTest : PhoneRoboBase() {
         assertFalse(ShadowLog.getLogsForTag("HermesVoiceHandoff").any {
             it.msg.startsWith("followup_target ") && " mode=live " in it.msg
         })
+    }
+
+    private fun connectedEarphones(devices: FakeDevices = FakeDevices(listOf(Gear.speaker, Gear.a2dp))) {
+        val policy = HeadsetPolicy({ app.settings.useHeadset }, devices) { app.settings.voiceOutput }
+        val field = PhoneApp::class.java.getDeclaredField("headset\$delegate")
+        field.isAccessible = true
+        field.set(app, lazyOf(policy))
+    }
+
+    @Test fun requestNoticesStayQuietWithTheSwitchOnOrWithAPrivatePlaybackDevice() {
+        val devices = FakeDevices()
+        connectedEarphones(devices)
+        val manager = app.getSystemService(NotificationManager::class.java)
+        fun channel(tag: String): String {
+            app.finalRecovery.requestNotice(tag, ReplyAlertNotifier.NOT_SUBMITTED)
+            return manager.activeNotifications.single { it.tag == "request-$tag" }.notification.channelId
+        }
+        app.settings.useHeadset = false
+        assertEquals(com.rumi.hermesvoice.core.notify.ReplyAlertContent.CHANNEL_ID, channel("off"))
+        app.settings.useHeadset = true
+        assertEquals(com.rumi.hermesvoice.core.notify.ReplyAlertContent.QUIET_CHANNEL_ID, channel("on"))
+        app.settings.useHeadset = false
+        devices.connect(Gear.a2dp)
+        assertEquals(com.rumi.hermesvoice.core.notify.ReplyAlertContent.CHANNEL_ID, channel("unused"))
+        app.settings.voiceOutput = VoiceOutput.Headset
+        assertEquals(com.rumi.hermesvoice.core.notify.ReplyAlertContent.QUIET_CHANNEL_ID, channel("external"))
+    }
+
+    @Test fun phoneOutputKeepsPhoneLiveOnTheSpeakerWithUseHeadsetOn() {
+        connectedEarphones()
+        app.settings.useHeadset = true
+        modes(phoneLive = true, watchLive = true)
+        PhoneViewModel(app).setVoiceOutput(VoiceOutput.Phone)
+        assertEquals(Gear.a2dp, app.headset.output())
+        assertNull(app.headset.route().privateEndpoint)
+        assertFalse(app.live.start(watch, node))
+        assertTrue(app.live.start())
+        assertTrue(await { app.live.state.value.ready })
+        assertEquals(phone, media.single().device)
+    }
+
+    @Test fun watchLiveUsesThePrivatePathForEarphonesAndDirectMediaForWatch() {
+        connectedEarphones()
+        modes(phoneLive = true, watchLive = true)
+        val model = PhoneViewModel(app)
+        model.setVoiceOutput(VoiceOutput.Headset)
+        assertEquals(Gear.a2dp, app.headset.route().privateEndpoint)
+        assertTrue(startWatchLive(node))
+        assertFalse(app.liveWatch.directPlanned())
+        model.setVoiceOutput(VoiceOutput.Watch)
+        assertFalse(app.live.active)
+        assertFalse(app.live.start())
+        assertTrue(startWatchLive(node))
+        assertTrue(app.liveWatch.directPlanned())
+        model.setVoiceOutput(VoiceOutput.None)
+        assertFalse(app.live.active)
+    }
+
+    @Test fun missingExternalOutputRefusesBothLiveOriginsBeforeMedia() {
+        modes(phoneLive = true, watchLive = true)
+        val model = PhoneViewModel(app)
+        model.setVoiceOutput(VoiceOutput.Headset)
+        assertEquals(HeadsetText.LIVE_MISSING, app.manualCapture.toggle())
+        assertFalse(app.live.start(watch, node))
+        assertEquals(HeadsetText.LIVE_MISSING, app.live.state.value.status)
+        assertTrue(media.isEmpty())
+        assertFalse(app.live.active)
+        assertFalse(app.liveWatch.directPlanned())
+    }
+
+    @Test fun talkUsesTheOrdinaryRecorderWhenTheOutputDisablesPhoneLive() {
+        modes(phoneLive = true, watchLive = true)
+        val model = PhoneViewModel(app)
+        shadowOf(app).denyPermissions(Manifest.permission.RECORD_AUDIO)
+        for (choice in listOf(VoiceOutput.Watch, VoiceOutput.None)) {
+            model.setVoiceOutput(choice)
+            app.manualCapture.toggle()
+            assertEquals(ManualPhase.REFUSED, app.manualCapture.state.value.phase)
+            assertEquals(com.rumi.hermesvoice.core.headset.HeadsetMediaText.PERMISSION, app.manualCapture.state.value.failure)
+            assertFalse(app.live.active)
+            assertTrue(media.isEmpty())
+        }
+    }
+
+    @Test fun changingOutputToNoneEndsActiveMediaAndKeepsStoredLivePreferences() {
+        modes(phoneLive = true, watchLive = true)
+        val model = PhoneViewModel(app)
+        assertTrue(app.live.start())
+        assertTrue(await { app.live.state.value.ready })
+        model.setVoiceOutput(VoiceOutput.None)
+        assertFalse(app.live.active)
+        assertTrue(app.settings.watchSettings().phoneLiveEnabled)
+        assertTrue(app.settings.watchSettings().watchLiveEnabled)
+        assertFalse(app.live.residentWanted())
+    }
+
+    @Test fun explicitWatchUsesOnlyCurrentlyReachableCapabilityNodesAndPrefersThePreviousWatch() {
+        app.wiring()
+        val handoff = app.outputHandoff
+        handoff.reachableNodes = { listOf("second") }
+        fun selected() = runBlocking { (handoff.reachableWatch()?.sink as? com.rumi.hermesvoice.core.watchlink.WatchPlaybackSink)?.nodeId }
+        assertEquals("second", selected())
+        handoff.reachableNodes = { listOf("first", "second") }
+        assertEquals("second", selected())
+        handoff.reachableNodes = { emptyList() }
+        assertNull(selected())
     }
 
     @Test fun phoneTurnPlaysItsOwnReplyWithPhoneLiveOn() {

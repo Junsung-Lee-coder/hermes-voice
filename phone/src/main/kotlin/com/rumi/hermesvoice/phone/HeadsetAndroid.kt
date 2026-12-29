@@ -35,6 +35,7 @@ import com.rumi.hermesvoice.core.headset.HeadsetClassifier
 import com.rumi.hermesvoice.core.headset.CommsLink
 import com.rumi.hermesvoice.core.headset.HeadsetDevices
 import com.rumi.hermesvoice.core.headset.LinkResult
+import com.rumi.hermesvoice.core.headset.OutputKey
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.Executors
@@ -63,6 +64,14 @@ class AndroidHeadsetDevices(context: Context) : HeadsetDevices {
     override fun outputs(): List<AudioEndpoint> = audio.getDevices(AudioManager.GET_DEVICES_OUTPUTS).map { it.headsetEndpoint() }
 
     override fun inputs(): List<AudioEndpoint> = audio.getDevices(AudioManager.GET_DEVICES_INPUTS).map { it.headsetEndpoint() }
+
+    override fun isWearPeer(key: OutputKey): Boolean {
+        refreshNodes()
+        return BluetoothHeadset.classifyBluetooth(key.address, key.name, nodeNames, ::deviceClass).watch != null
+    }
+
+    override fun isSpeaker(key: OutputKey): Boolean =
+        BluetoothHeadset.classifyBluetooth(key.address, key.name, emptySet(), ::deviceClass).deviceClass == DeviceClass.SPEAKER
 
     override fun headsetExclusions(endpoints: List<AudioEndpoint>): Set<AudioEndpoint> {
         refreshNodes()
@@ -131,6 +140,9 @@ class AndroidHeadsetDevices(context: Context) : HeadsetDevices {
             BluetoothClass.Device.WEARABLE_WRIST_WATCH -> DeviceClass.WRIST_WATCH
             BluetoothClass.Device.AUDIO_VIDEO_CAR_AUDIO -> DeviceClass.CAR_AUDIO
             BluetoothClass.Device.AUDIO_VIDEO_HANDSFREE -> DeviceClass.HANDSFREE
+            BluetoothClass.Device.AUDIO_VIDEO_LOUDSPEAKER, BluetoothClass.Device.AUDIO_VIDEO_PORTABLE_AUDIO,
+            BluetoothClass.Device.AUDIO_VIDEO_HIFI_AUDIO,
+            BluetoothClass.Device.AUDIO_VIDEO_VIDEO_DISPLAY_AND_LOUDSPEAKER -> DeviceClass.SPEAKER
             else -> DeviceClass.OTHER
         }
         classes[address] = CachedClass(value, now)
@@ -168,7 +180,10 @@ class AndroidHeadsetDevices(context: Context) : HeadsetDevices {
         if (changed) main.post { watchers.forEach { it() } }
     }
 
-    /** Registered only for the length of one playback or capture; nothing polls and no service keeps it. */
+    /**
+     * Registers the callback for one observer, such as a clip, capture, Settings or the private-output
+     * monitor. Closing the handle releases the callback. No polling or background service is needed.
+     */
     override fun watch(onChange: () -> Unit): AutoCloseable {
         val callback = object : AudioDeviceCallback() {
             override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>?) = onChange()
@@ -183,6 +198,14 @@ class AndroidHeadsetDevices(context: Context) : HeadsetDevices {
         }
     }
 
+    override fun mediaSilent(endpoint: AudioEndpoint): Boolean = runCatching {
+        val applies = if (Build.VERSION.SDK_INT >= 33) {
+            val media = AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA).build()
+            audio.getAudioDevicesForAttributes(media).singleOrNull()?.id == endpoint.id
+        } else HeadsetClassifier.isPersonalOutput(endpoint) && endpoint !in headsetExclusions(listOf(endpoint))
+        applies && mediaSilent()
+    }.getOrDefault(false)
+
     override fun mediaSilent(): Boolean = runCatching { !audio.isVolumeFixed && audio.getStreamVolume(AudioManager.STREAM_MUSIC) == 0 }.getOrDefault(false)
 
     private companion object {
@@ -194,6 +217,13 @@ class AndroidHeadsetDevices(context: Context) : HeadsetDevices {
 
 /** What the speaker sink needs of a player: a `MediaPlayer` on the phone, a fake in tests. All calls on the main thread. */
 interface PlayerPort {
+    /**
+     * Gives the player its clip without starting it; [play] with the same path then starts it. A clip for one fixed output is
+     * opened first: until it has a source, a `MediaPlayer` refuses [setPreferredDevice] and reports no route change
+     * (AOSP `mediaplayer.cpp`, NO_INIT). Throws when the source can't be set.
+     */
+    fun open(path: String) {}
+
     /** Asks Android to play on the output with [deviceId]; false when there is no such output. Never evidence of routing. */
     fun setPreferredDevice(deviceId: Int): Boolean
 
@@ -231,11 +261,17 @@ fun interface PlayerFactory {
 class AndroidPlayer(private val context: Context, attributes: AudioAttributes) : PlayerPort {
     private val player = MediaPlayer()
     private val audio = context.applicationContext.getSystemService(AudioManager::class.java)
+    private var opened: String? = null
 
     init {
         player.setAudioAttributes(attributes)
         // The player keeps the CPU awake while it plays, screen on or off.
         player.setWakeMode(context.applicationContext, PowerManager.PARTIAL_WAKE_LOCK)
+    }
+
+    override fun open(path: String) {
+        player.setDataSource(path)
+        opened = path
     }
 
     override fun setPreferredDevice(deviceId: Int): Boolean {
@@ -276,7 +312,7 @@ class AndroidPlayer(private val context: Context, attributes: AudioAttributes) :
                                 onStarted: () -> Unit, onCompleted: () -> Unit, onError: (Int, Int) -> Unit) {
         player.setOnCompletionListener { onCompleted() }
         player.setOnErrorListener { _, what, extra -> onError(what, extra); true }
-        player.setDataSource(path)
+        if (opened != path) open(path)
         player.setOnPreparedListener {
             if (authorize()) { it.start(); onStarted() } else onDenied()
         }

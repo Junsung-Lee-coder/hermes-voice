@@ -41,14 +41,15 @@ import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * R42 (branch B, Watch-direct experiment): an ordinary Watch-origin call (Watch microphone, Watch speaker) is owned end to end by the Watch's
- * own WebRTC peer on the Watch's OS default internet route, including the Phone-proxied Bluetooth uplink; the Phone only turns the Watch's
- * offer into the authenticated session and returns its answer over the exact paired control.
+ * own WebRTC peer on the Watch's OS default internet route when that is not the Bluetooth proxy through the Phone; the Phone only turns the
+ * Watch's offer into the authenticated session and returns its answer over the exact paired control. On the proxy the Start does not offer
+ * direct media and the Phone's relay carries the call.
  *
  * Real: the Watch Live runtime, its DEFAULT media factory and the production Watch WebRTC adapter. Doubles at the platform/provider edges only:
- * the Data Layer (MessageClient, ChannelClient), the default network as ConnectivityManager reports it (Bluetooth, Wi-Fi absent), the audio
+ * the Data Layer (MessageClient, ChannelClient), the default network as ConnectivityManager reports it (its transports and capabilities), the audio
  * route, and the pinned WebRTC native objects (JNI is not loadable on a JVM; the pinned Java API is). A PASS proves the app's own ownership,
- * ordering, fences and teardown against those edges; it is NOT evidence that WebRTC/ICE/DTLS media actually crosses a Watch's Bluetooth
- * proxy, nor of audibility, latency or battery.
+ * ordering, fences and teardown against those edges; it is NOT evidence that WebRTC/ICE/DTLS media actually crosses a Watch's network, nor
+ * of audibility, latency or battery.
  */
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk=[34])
@@ -63,7 +64,7 @@ class WatchDirectNetworkR42RoboTest {
     private val peers=CopyOnWriteArrayList<Peer>()
     private lateinit var module:JavaAudioDeviceModule
     private var recordState:JavaAudioDeviceModule.AudioRecordStateCallback?=null
-    private var transports=setOf(NetworkCapabilities.TRANSPORT_BLUETOOTH)
+    private var transports=setOf(NetworkCapabilities.TRANSPORT_WIFI)
     private var capabilities=setOf(NetworkCapabilities.NET_CAPABILITY_INTERNET,NetworkCapabilities.NET_CAPABILITY_VALIDATED)
     private var networkUp=true
     @Volatile private var stall=false
@@ -97,7 +98,7 @@ class WatchDirectNetworkR42RoboTest {
         // The app's own recorder (the paired relay's capture) must never be built for direct media: count any attempt.
         Class.forName("android.media.AudioRecord");mockkConstructor(AudioRecord.Builder::class)
         every{anyConstructed<AudioRecord.Builder>().build()}answers{recorders.incrementAndGet();throw IllegalStateException("no app recorder in this test")}
-        // The OS default network exactly as Android reports it: Bluetooth (the Phone-proxied uplink), Watch Wi-Fi absent.
+        // The OS default network exactly as Android reports it: Watch Wi-Fi unless a test names another transport.
         connectivity=app.getSystemService(ConnectivityManager::class.java);mockkObject(connectivity)
         val network=mockk<Network>();val caps=mockk<NetworkCapabilities>()
         every{connectivity.activeNetwork}answers{if(networkUp)network else null}
@@ -286,7 +287,7 @@ class WatchDirectNetworkR42RoboTest {
         assertNull(live.state.value.billingNotice)
     }
 
-    @Test fun W01_anOrdinaryWatchCallRunsItsOwnPeerOverTheBluetoothDefaultNetworkAndHandsOnlyTheOfferToThePhone(){
+    @Test fun W01_anOrdinaryWatchCallRunsItsOwnPeerOverItsOwnDefaultNetworkAndHandsOnlyTheOfferToThePhone(){
         val peer=offered()
         val offer=ops("offer").single()
         assertEquals("the exact offer of the Watch's own peer, unchanged","v=0\r\no=- 1 2 IN IP4 127.0.0.1\r\ns=WATCH-OWNED-OFFER-1\r\n",offer.body)
@@ -294,7 +295,7 @@ class WatchDirectNetworkR42RoboTest {
         assertTrue(initialized.get()>=1)
         assertEquals("no paired PCM channel for direct media",0,opens.get())
         assertEquals("no app recorder: Watch capture is the WebRTC audio device module's",0,recorders.get())
-        // The only default network reported here is Bluetooth (Wi-Fi absent): the peer above was built on it, nothing was requested or bound.
+        // The peer above was built on the default network as reported, nothing was requested or bound.
         assertNoNetworkForcing()
         assertEquals("the Watch speaker stays muted until the Phone confirms output","speaker:true",order.last{it.startsWith("speaker:")})
         phone("answer",PROVIDER_ANSWER)
@@ -316,7 +317,9 @@ class WatchDirectNetworkR42RoboTest {
         for((name,setup) in listOf<Pair<String,()->Unit>>(
             "no default network" to {networkUp=false},
             "default network without internet" to {networkUp=true;capabilities=setOf(NetworkCapabilities.NET_CAPABILITY_VALIDATED)},
-            "default internet not validated" to {networkUp=true;capabilities=setOf(NetworkCapabilities.NET_CAPABILITY_INTERNET)})){
+            "default internet not validated" to {networkUp=true;capabilities=setOf(NetworkCapabilities.NET_CAPABILITY_INTERNET)},
+            // A direct open can still arrive here: a late reply reopened after the Watch left Wi-Fi.
+            "validated Bluetooth proxy" to {bluetoothProxy()})){
             setup();sent.clear();sequence=0L;media="media-$name".replace(' ','-');epoch="epoch-${media.length}"
             if(::live.isInitialized)live.end();idle()
             live=WatchLiveVoiceRuntime(app){"phone"};live.admission={live.admitted(it)}
@@ -449,6 +452,40 @@ class WatchDirectNetworkR42RoboTest {
         repeat(12){repeat(4){idle()};phone("ping")} // about 2.4 s with the Phone lease kept
         assertTrue("the relay call is still the current one",live.state.value.active)
         assertTrue("the relay's liveness is its PCM stream: no Watch ping",ops("ping").isEmpty())
+    }
+
+    /** Android's report of the Phone-proxied Bluetooth network: validated internet, although it has no address of its own. */
+    private fun bluetoothProxy(){
+        networkUp=true;transports=setOf(NetworkCapabilities.TRANSPORT_BLUETOOTH)
+        capabilities=setOf(NetworkCapabilities.NET_CAPABILITY_INTERNET,NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+    }
+    /** The Start offered no direct media, and the relay the Phone then opens runs with no Watch peer. */
+    private fun relayed(start:JSONObject){
+        assertFalse("no direct media is offered on the Bluetooth proxy",start.has(WatchDirectLive.START))
+        phone("open",JSONObject().put("relay",true).put("stream","audio-stream").put("muted",false).put("private",false).toString())
+        assertTrue("the Phone-owned relay carries the call",await{opens.get()==1})
+        assertEquals("no Watch peer or WebRTC module",listOf(0,0,0),listOf(initialized.get(),admBuilds.get(),factories.get()))
+        assertTrue(live.state.value.active);assertTrue("nothing was refused",ops("refused").isEmpty());assertNoNetworkForcing()
+    }
+    @Test fun W14_onTheBluetoothProxyATalkGoesThroughThePhonesRelay(){bluetoothProxy();relayed(talk())}
+
+    @Test fun W15_onTheBluetoothProxyAWakeCallGoesThroughThePhonesRelay(){
+        bluetoothProxy();live.toggle("synthetic request",wakeTurn=true);idle()
+        val start=v1().last{it.optString("op")=="start"};id=start.getString("id")
+        assertTrue("fixture: this is the wake Start",start.optBoolean("wake"))
+        relayed(start)
+    }
+
+    @Test fun W16_everyStartReadsTheNetworkOfThatMoment(){
+        val seen=ArrayList<String>()
+        for((transport,direct) in listOf(NetworkCapabilities.TRANSPORT_WIFI to true,NetworkCapabilities.TRANSPORT_BLUETOOTH to false,
+            NetworkCapabilities.TRANSPORT_CELLULAR to true)){
+            transports=setOf(transport)
+            val start=talk();assertFalse("fixture: a new Start",id in seen);seen+=id
+            assertEquals("transport $transport",direct,start.optBoolean(WatchDirectLive.START))
+            live.end();idle()
+        }
+        assertNoNetworkForcing()
     }
 
     @Test fun W10_aProviderEventTheWatchCannotHandToThePhoneEndsTheCallExplicitlyNeverASilentGap(){

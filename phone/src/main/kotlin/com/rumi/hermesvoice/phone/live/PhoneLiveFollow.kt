@@ -1,5 +1,6 @@
 package com.rumi.hermesvoice.phone.live
 
+import com.rumi.hermesvoice.core.headset.VoiceRoute
 import com.rumi.hermesvoice.core.VoiceOrigin
 import com.rumi.hermesvoice.core.net.HistoryPage
 import com.rumi.hermesvoice.core.net.HistoryMessage
@@ -199,7 +200,7 @@ internal class PhoneLiveFollow(
             device==VoiceOrigin.PHONE -> null
             else -> app.outputHandoff.knownNode(destination)?:leases.firstNotNullOfOrNull{it.node?.takeIf(destination::matches)}
         }
-        val live=!atOrigin&&app.settings.watchSettings().liveEnabled(device)
+        val live=!atOrigin&&app.settings.effectiveWatchSettings().liveEnabled(device)
         return Target(device,node,destination,live,atOrigin)
     }
     fun outputCurrent()=woken?.let{target(it)==wokenTarget && (it.proactive?.let { message -> app.proactiveFollow.firstOfferCurrent(message, ProactiveDeliveryMode.LIVE) } != false)}?:true
@@ -220,7 +221,7 @@ internal class PhoneLiveFollow(
     }
     fun consentChanged(){
         val l=attemptLease;val output=attemptTarget
-        if(l!=null&&output!=null&&!output.live&&!ownTurnReply(l,output)&&!app.laterConsent.enabled&&app.headset.output()==null){
+        if(l!=null&&output!=null&&!output.live&&!ownTurnReply(l,output)&&!app.laterConsent.enabled&&!app.headset.speaksExtra()){
             attemptJob?.cancel()
             if(!output.atTurnOrigin)fallback(l,output,"consent")
         }
@@ -291,7 +292,7 @@ internal class PhoneLiveFollow(
     private fun onCall(scope:String?,session:String?)=
         woken?.takeIf{it.proactive==null&&it.scope==scope&&it.session==session}
             ?:scope?.let{find(LiveDebtKey(it,session,controller.callOrigin(),controller.callNode()))}
-    private fun newLease(key:LiveDebtKey,now:Long,hydrated:Boolean,through:Long=0L)=run{forgotten=false;Lease(key,app.selectedConversationId,app.settings.useHeadset,app.headset.output()?.id,
+    private fun newLease(key:LiveDebtKey,now:Long,hydrated:Boolean,through:Long=0L)=run{forgotten=false;Lease(key,app.selectedConversationId,app.settings.useHeadset,app.headset.route().privateEndpoint?.id,
         now+app.settings.laterReplyWindowMillis,through,hydrated).also{leases+=it}}
 
     /** This report shares the ordinary lease scheduler, but never attaches the router to a call.
@@ -362,7 +363,7 @@ internal class PhoneLiveFollow(
                 authHold != l.scope && controller.clockNow() < l.until && app.proactiveFollow.current(message) &&
                     app.proactiveFollow.owner(l.scope) == message.owner && target(l) == output &&
                     app.replyInput.state().textRevision == l.suppressionRevision &&
-                    (message.owner.device != VoiceOrigin.WATCH || app.headset.output() == null)
+                    (message.owner.device != VoiceOrigin.WATCH || !app.headset.privateDefault())
             }
         }
         retireProactiveReport(l)
@@ -1102,11 +1103,11 @@ internal class PhoneLiveFollow(
     }
     fun settingsChanged(modeChanged:Boolean=false){
         app.bodyScope()?.let{load(it)}
-        for(l in leases.toList())if(l.proactive==null&&!app.settings.watchSettings().liveEnabled(l.origin)){
+        for(l in leases.toList())if(l.proactive==null&&!app.settings.effectiveWatchSettings().liveEnabled(l.origin)){
             if(app.outputHandoff.current()==null&&l.turnOrigin==null){lapse(l);continue}
             discardUnsentRouting(l)
         }
-        if(!app.settings.watchSettings().phoneLiveEnabled)limitIdlePhoneFollows()
+        if(!app.settings.effectiveWatchSettings().phoneLiveEnabled)limitIdlePhoneFollows()
         outputChanged(modeChanged,modeOnly=true)
         forgetIfEmpty()
     }
@@ -1243,10 +1244,15 @@ internal class PhoneLiveFollow(
                     continue
                 }
             }
+            if (app.headset.route() is VoiceRoute.Blocked) {
+                watermark(l)
+                fallback(l, output, "output_missing")
+                continue
+            }
             if(!output.atTurnOrigin&&!audioAllowed)continue
             if(output.owner==null&&!output.live)continue
             if(output.live&&!l.canOpenLive())continue
-            if(output.atTurnOrigin&&!ownTurnReply(l,output)&&!app.laterConsent.enabled&&app.headset.output()==null)continue
+            if(output.atTurnOrigin&&!ownTurnReply(l,output)&&!app.laterConsent.enabled&&!app.headset.speaksExtra())continue
             if(!valid(l,now)){
                 if(l.carriesWork()){watermark(l);fallback(l,output,"policy")}else lapse(l)
                 continue
@@ -1292,7 +1298,7 @@ internal class PhoneLiveFollow(
                             firstClipRefused = { app.proactiveFollow.releaseOffer(proactive, l.proactiveAudioAttempt, audio = true) },
                             proactiveBodyScope = proactive.scope, proactiveGeneration = proactive.generation,
                             revalidateBeforeClip = {
-                                (proactive.owner.device != VoiceOrigin.WATCH ||
+                                (app.headset.route().device(proactive.owner.device) != VoiceOrigin.WATCH ||
                                     withTimeoutOrNull(5_000) { app.publishProactiveAuthority(proactive.scope) } == true) &&
                                     app.proactiveFollow.verifySource(proactive)
                             }) { l.proactivePlayed = true }
@@ -1358,16 +1364,17 @@ internal class PhoneLiveFollow(
         if(l.notices.isNotEmpty())fallback(l,output,"notice",items=l.notices.keys.map { -it })
         if(session==null||(!l.rowsDue()&&l.high()<=l.through&&l.updates.isEmpty()))return
         val own=ownTurnReply(l,output)
-        if(!own&&!app.laterConsent.enabled&&app.headset.output()==null){
+        if(!own&&!app.laterConsent.enabled&&!app.headset.speaksExtra()){
             if(!output.atTurnOrigin)fallback(l,output,"consent")
             return
         }
         val owner=output.owner?:return
         val handoff=app.outputHandoff
         val current={authorizes(l)&&target(l)==output&&!controller.active}
-        val node=if(output.device==VoiceOrigin.WATCH&&app.headset.output()==null)output.node?:handoff.watchNode(owner) else output.node
+        val needsOwnerNode = output.device == VoiceOrigin.WATCH && app.headset.route() == VoiceRoute.LastDevice
+        val node=if(needsOwnerNode)output.node?:handoff.watchNode(owner) else output.node
         if(!current())return retry()
-        if(output.device==VoiceOrigin.WATCH&&node==null&&app.headset.output()==null){
+        if(needsOwnerNode&&node==null){
             fallback(l,output,"watch_unavailable");return
         }
         val sink=handoff.playback(owner,node)
@@ -1391,8 +1398,8 @@ internal class PhoneLiveFollow(
                 val now=controller.clockNow()
                 val limit=(l.turnDeadlines[row.rowId]?:l.rangeDeadline.takeIf{it>0}?:now+VoiceTurnOrchestrator.LATER_DEFER_MAX_MS)-now
                 if(limit<=0L){fallback(l,output,"deadline",items=listOf(row.rowId));continue}
+                val device=app.headset.route().device(output.device) ?: return fallback(l, output, "output_missing")
                 if(!handoff.claim(id,token)){retry();continue}
-                val device=if(app.headset.output()==null)output.device else VoiceOrigin.PHONE
                 handoff.decision(device,"turn",l.source,"ready")
                 var heard=false
                 try {
@@ -1543,7 +1550,7 @@ internal class PhoneLiveFollow(
             val same=if(l.turnOwed)findTurn(key,l.until,l.turnOrigin,l.source)else find(key)
             if(same!=null)merge(same,l) else leases+=l
         }
-        if(app.outputHandoff.current()==null) for(l in leases.toList())if(l.proactive==null&&l.turnOrigin==null&&!app.settings.watchSettings().liveEnabled(l.origin))lapse(l)
+        if(app.outputHandoff.current()==null) for(l in leases.toList())if(l.proactive==null&&l.turnOrigin==null&&!app.settings.effectiveWatchSettings().liveEnabled(l.origin))lapse(l)
         sweep(now)
         save()
         resumeNext()
@@ -1637,8 +1644,8 @@ internal class PhoneLiveFollow(
     private fun authorizes(l:Lease, checkOutput: Boolean = true)=(atTurnOrigin(l)||controller.sessionAudioAllowed())&&authHold!=l.scope&&l in leases&&valid(l,controller.clockNow(),checkOutput)
     /** Navigation binds only a follow that owes nobody a delegated result. Everything else here is the user's account, device, private output and window. */
     private fun valid(l:Lease,now:Long, checkOutput: Boolean = true)=app.liveBodyScope()==l.scope&&
-        (l.proactive?.let { app.proactiveFollow.firstOfferCurrent(it, app.proactiveFollow.mode(it)) && (it.owner.device != VoiceOrigin.WATCH || app.headset.output() == null) } != false)&&
-        (l.carriesWork()||(l.delegated&&l===woken)||app.selectedConversationId==l.navigation||(l.routed!=null&&app.selectedConversationId==l.routed))&&(l.proactive!=null || app.settings.useHeadset==l.headset&&(!checkOutput || l.privateId == null || app.headset.output()?.id == l.privateId))&&now<l.until
+        (l.proactive?.let { app.proactiveFollow.firstOfferCurrent(it, app.proactiveFollow.mode(it)) && (it.owner.device != VoiceOrigin.WATCH || !app.headset.privateDefault()) } != false)&&
+        (l.carriesWork()||(l.delegated&&l===woken)||app.selectedConversationId==l.navigation||(l.routed!=null&&app.selectedConversationId==l.routed))&&(l.proactive!=null || app.settings.useHeadset==l.headset&&(!checkOutput || l.privateId == null || app.headset.route().privateEndpoint?.id == l.privateId))&&now<l.until
     private companion object{
         const val WINDOW=32
         const val MAX_NOTICES=32

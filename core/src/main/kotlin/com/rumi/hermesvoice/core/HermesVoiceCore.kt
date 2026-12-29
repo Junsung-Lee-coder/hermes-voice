@@ -409,8 +409,8 @@ class HermesVoiceCore(
     init {
         chat = ChatService(sessions, finalReply = finalReply, deliver = delivery,
             typedFinal = if (phoneSink == null) null else { turnId, storedSessionId, text, done -> orchestrator.speakTypedFinal(turnId, phoneSink, text, storedSessionId, done) },
-            privateOutput = { headset?.output() != null }, activity = activity, diag = diag, accepted = acceptedTurns, namespace = replyNamespace,
-            liveMode = { settings.watchSettings().phoneLiveEnabled }, replyOwed = onReplyOwed)
+            privateOutput = { headset?.route()?.privateEndpoint != null }, activity = activity, diag = diag, accepted = acceptedTurns, namespace = replyNamespace,
+            liveMode = { settings.effectiveWatchSettings().phoneLiveEnabled }, replyOwed = onReplyOwed)
     }
 
     private val reconcileDelivery: (suspend (com.rumi.hermesvoice.core.notify.FinalReply) -> Boolean)? =
@@ -420,7 +420,7 @@ class HermesVoiceCore(
         }
 
     private val reconciler: AcceptedTurnReconciler? = acceptedTurns?.let { turns ->
-        laterScope?.let { scope -> AcceptedTurnReconciler(turns, sessions.guardedPort(), finalReply, { headset?.output() != null }, scope, deliver = reconcileDelivery, namespace = replyNamespace, liveOutcome = liveOutcome) }
+        laterScope?.let { scope -> AcceptedTurnReconciler(turns, sessions.guardedPort(), finalReply, { headset?.route()?.privateEndpoint != null }, scope, deliver = reconcileDelivery, namespace = replyNamespace, liveOutcome = liveOutcome) }
     }
 
     /**

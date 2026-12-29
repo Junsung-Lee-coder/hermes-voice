@@ -50,7 +50,12 @@ interface LiveTransport : AutoCloseable {
  * R33: [inputHandedMs] is the input audio time the pinned ADM buffer callback handed to WebRTC's send path while started, every
  * frame whether zero or not (null without that callback). Fixed numbers only: never a stats map, identifier, SDP or audio. */
 data class LiveMediaCounters(val inputChunks: Long, val inputSpeechMs: Long, val playoutChunks: Long, val playoutSpeechMs: Long,
-                             val rtpSent: Long?, val rtpReceived: Long?, val inputHandedMs: Long? = null)
+                             val rtpSent: Long?, val rtpReceived: Long?, val inputHandedMs: Long? = null, val relay: LiveRelayCounters? = null)
+
+/** R41: what the Watch relay of a started Watch-origin call saw (see [com.rumi.hermesvoice.core.diag.DiagCode.LIVE_RELAY_END]): the relay
+ *  boundary that ended it ([end], 0 none), Started to that end ([endMs], null before Started), Watch packets received after Started and
+ *  the longest wait for one, packets written to the Watch after Started and the longest single write. Fixed numbers only. */
+data class LiveRelayCounters(val end: Int, val endMs: Long?, val upPackets: Long, val upGapMs: Long, val downPackets: Long, val downWriteMs: Long)
 
 /** The time [bytes] of PCM16 at [channels] and [rate] hold, in microseconds; 0 for an impossible format. */
 internal fun pcm16Micros(bytes: Int, channels: Int, rate: Int): Long =

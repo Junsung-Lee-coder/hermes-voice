@@ -31,7 +31,9 @@ import java.util.concurrent.atomic.AtomicInteger
  * recorder delivers one distinct FRAME_BYTES frame per frame duration of real time at the rate the production asked for (R40: 20 ms at
  * 16 kHz; before: 10 ms at 48 kHz), optionally after a startup backlog, and each test chooses the stream's cost (per write call, per byte,
  * or held). Every byte the stream accepted is decoded with the real codec. R40: bounds and counts are stated in time (the queue is
- * 320 ms), so each test keeps its meaning at either frame duration.
+ * 320 ms), so each test keeps its meaning at either frame duration. R41: a received frame is matched to the recorder frame whose
+ * codec-carried form it exactly is ([heard]; IMA ADPCM on the wire), and the wire is checked against the codec's encoding of those
+ * recorder frames, so each test keeps its meaning for either wire.
  */
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34])
@@ -82,7 +84,15 @@ class WatchLiveUplinkWriterR39RoboTest {
     private fun elapse(millis: Long, stopEarly: () -> Boolean = { false }) { val end = System.nanoTime() + millis * 1_000_000; while (System.nanoTime() < end && !stopEarly()) { idle(); Thread.sleep(10) } }
     /** Frame [k] of the recorder: its index in the first four bytes, then a pattern; distinct per frame. */
     private fun pcm(k: Int) = ByteArray(WatchRelayAudio.FRAME_BYTES) { i -> if (i < 4) (k ushr (24 - 8 * i)).toByte() else ((k * 7 + i) % 251).toByte() }
-    private fun index(frame: LivePcmFrame) = (0 until 4).fold(0) { acc, i -> (acc shl 8) or (frame.pcm[i].toInt() and 255) }
+    private val carried = ArrayList<ByteArray>()
+    /** What the Phone can carry of recorder frame [k]: the shared codec's own decoding of it. */
+    private fun heard(k: Int): ByteArray = synchronized(carried) {
+        while (carried.size <= k) carried += WatchRelayAudio.read(DataInputStream(ByteArrayInputStream(ByteArrayOutputStream().also {
+            WatchRelayAudio.write(DataOutputStream(it), WatchRelayAudio.UPLINK, LivePcmFrame(1, WatchRelayAudio.UPLINK_RATE, 1, pcm(carried.size))) }.toByteArray())), WatchRelayAudio.UPLINK).pcm
+        carried[k]
+    }
+    /** The recorder frame a received frame exactly carries (-1: none of those read so far). */
+    private fun index(frame: LivePcmFrame): Int { for (k in 0..reads.get() + 1) if (heard(k).contentEquals(frame.pcm)) return k; return -1 }
 
     @Before fun setup() {
         app = RuntimeEnvironment.getApplication() as WatchApp
@@ -135,8 +145,8 @@ class WatchLiveUplinkWriterR39RoboTest {
     private fun assertExact(frames: List<LivePcmFrame>, epoch: Long) {
         frames.forEachIndexed { i, f ->
             assertEquals("capture epoch", epoch, WatchRelayAudio.captureEpoch(f.sequence)); assertEquals("no sequence hole", i + 1L, WatchRelayAudio.counter(f.sequence))
+            assertTrue("exactly a recorder frame as the codec carries it", index(f) >= 0)
             if (i > 0) assertEquals("no frame dropped or repeated", index(frames[i - 1]) + 1, index(f))
-            assertArrayEquals("exact PCM", pcm(index(f)), f.pcm)
         }
     }
 
@@ -147,8 +157,8 @@ class WatchLiveUplinkWriterR39RoboTest {
         if (!await { stream.frames().size >= 20 }) throw Setup("no uplink frames")
         media.close(); idle()
         val frames = stream.frames(); assertExact(frames, 0)
-        val encoded = ByteArrayOutputStream().also { out -> val d = DataOutputStream(out); frames.forEach { WatchRelayAudio.write(d, WatchRelayAudio.UPLINK, it) } }.toByteArray()
-        assertArrayEquals("the wire bytes are exactly the codec's encoding of those frames", encoded, stream.wire().copyOf(encoded.size))
+        val encoded = ByteArrayOutputStream().also { out -> val d = DataOutputStream(out); frames.forEach { WatchRelayAudio.write(d, WatchRelayAudio.UPLINK, it.copy(pcm = pcm(index(it)))) } }.toByteArray()
+        assertArrayEquals("the wire bytes are exactly the codec's encoding of those recorder frames", encoded, stream.wire().copyOf(encoded.size))
         assertEquals("every write call to the Wear stream carries one whole frame", listOf(WIRE), stream.calls.toList().distinct())
         assertEquals("one stream write per frame", frames.size, stream.calls.size)
     }
@@ -228,5 +238,8 @@ class WatchLiveUplinkWriterR39RoboTest {
         val frames = stream.frames(); assertTrue(frames.size >= framesIn(500) * 6 / 10); assertExact(frames, 0)
     }
 
-    companion object { const val WIRE = 28 + WatchRelayAudio.FRAME_BYTES }
+    companion object {
+        /** One uplink packet on the wire, as the shared codec writes it (R40: 28 + 640; R41: 28 + 164). */
+        val WIRE = ByteArrayOutputStream().also { WatchRelayAudio.write(DataOutputStream(it), WatchRelayAudio.UPLINK, LivePcmFrame(1, WatchRelayAudio.UPLINK_RATE, 1, ByteArray(WatchRelayAudio.FRAME_BYTES))) }.size()
+    }
 }

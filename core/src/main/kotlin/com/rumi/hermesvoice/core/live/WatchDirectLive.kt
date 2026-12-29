@@ -6,7 +6,8 @@ import org.json.JSONObject
  *  the Watch's OS default internet route; the Phone keeps the authenticated session request, settings and every policy decision. These are
  *  the only words both apps share for it. The offer, the answer and provider events cross the exact paired control only and are never logged. */
 object WatchDirectLive {
-    /** A Watch Start field: its own speaker and microphone are the ordinary route (no private or personal output), so direct media may be chosen. */
+    /** A Watch Start field: its own speaker and microphone are the ordinary route (no private or personal output) and its default network can
+     *  carry its own WebRTC media (not the Bluetooth proxy through the Phone), so direct media may be chosen. */
     const val START = "direct"
     /** The Phone's "open" body field choosing the Watch's own direct media instead of the Phone-owned relay. */
     const val OPEN = "direct"

@@ -32,15 +32,15 @@ internal class PhoneDeviceLiveTransport(private val app:PhoneApp,private val das
         if(active)app.live.inputPending(inputName+" · OS capture route verified")
         microphone?.invoke(active)
     }}}
-    private val privateOutput=app.headset.output()
+    private val privateOutput=app.headset.route().privateEndpoint
     private val privateId=privateOutput?.id
     // Asked on the pinned ADM thread for every 10 ms frame: the exact scope without a per-frame Keystore decrypt (R33).
     private fun current()=!closed&&scope!=null&&app.live.active&&app.live.callIdentity()==call&&app.liveBodyScope()==scope&&app.existingWiring()?.dashboard===dashboard
     private fun policySelected():Boolean {
         val bound=privateOutput?:return false
-        if(!app.headset.enabled)return false
+        if(!app.headset.enabled && !app.settings.voiceOutput.requiresExternal)return false
         if(app.headset.connected(bound))return true
-        val selected=app.headset.output()?:return false
+        val selected=app.headset.route().privateEndpoint?:return false
         return bound.address.isNotBlank()&&bound.address==selected.address&&selected.id==capture?.playbackDeviceId()
     }
     private fun outputCurrent()=current()&&policySelected()
@@ -65,14 +65,15 @@ internal class PhoneDeviceLiveTransport(private val app:PhoneApp,private val das
 
     override suspend fun connect(history: JSONArray, startupContext: LiveStartupContext?, event: (String) -> Unit) {
         check(current())
+        check(privateId != null || !app.settings.voiceOutput.requiresExternal)
         if(listenOnly){
             val t=nativeFactory(SilentLiveInput(),if(privateId!=null)::decoded else null);native=t
             t.observeActivity{activity?.invoke(it)};t.mute(true);t.output(output&&!interrupted)
             t.connect(history, startupContext, event)
             return
         }
-        val personal=app.headset.output()
-        val preferred=LiveCaptureInput.headset(app)
+        val personal=app.headset.route().privateEndpoint
+        val preferred=if (personal != null) LiveCaptureInput.headset(app) else null
         // Original Phone input admits every OS-exposed built-in source; LiveCaptureInput pins the actually routed one.
         val selected=preferred?.let{listOf(it)}?:LiveCaptureInput.original(app)?:run {
             failure.report(PhoneMediaFailure.Reason.INPUT_MISSING_PRE)

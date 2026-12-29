@@ -1,5 +1,6 @@
 package com.rumi.hermesvoice.phone.live
 
+import com.rumi.hermesvoice.core.headset.VoiceRoute
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
@@ -129,7 +130,9 @@ class LiveAudioRoute internal constructor(private val app: PhoneApp, private val
 
     override fun open(): Boolean {
         headsetEnabledAtOpen = app.headset.enabled
-        privateOutput = app.headset.output()
+        val output = app.headset.route()
+        if (output is VoiceRoute.Blocked) return false
+        privateOutput = output.privateEndpoint
         val request = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
             .setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
                 .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build())
@@ -192,7 +195,7 @@ class LiveAudioRoute internal constructor(private val app: PhoneApp, private val
         if (bound != null) {
             if (app.headset.connected(bound)) return Status.READY
             // The private transport and PCM cannot rebind after the selected output disappears.
-            val selected = app.headset.output() ?: return Status.POLICY_CHANGED
+            val selected = app.headset.route().privateEndpoint ?: return Status.POLICY_CHANGED
             if (bound.samePhysicalDevice(selected)) return Status.READY
             if (bound.address.isBlank() || bound.address != selected.address) return Status.POLICY_CHANGED
             return if (bound.id == selected.id ||

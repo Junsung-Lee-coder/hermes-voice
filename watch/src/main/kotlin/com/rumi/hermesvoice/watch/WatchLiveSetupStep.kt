@@ -101,7 +101,8 @@ enum class WatchLiveSetupStep(val n: Int, val stage: DiagStage, val fail: DiagFa
     OUTPUT_PLAYBACK(56, DiagStage.LIVE_ROUTE),
     /** B: direct media was chosen but this Watch's audio is not the ordinary route (a private or personal output); nothing was opened. */
     DIRECT_AUDIO(60, DiagStage.LIVE_ROUTE),
-    /** B: the Watch's OS default network had no validated internet capability; no peer, microphone or offer was made. */
+    /** B: the Watch's OS default network had no validated internet of its own (none, or only the Bluetooth proxy through the Phone); no peer,
+     *  microphone or offer was made. */
     DIRECT_NETWORK(61, DiagStage.LIVE_MEDIA, DiagFail.DISCONNECTED),
     /** B: the Watch's own WebRTC audio device module, peer, offer or ICE gathering failed before the offer. */
     DIRECT_PEER(62, DiagStage.LIVE_MEDIA),

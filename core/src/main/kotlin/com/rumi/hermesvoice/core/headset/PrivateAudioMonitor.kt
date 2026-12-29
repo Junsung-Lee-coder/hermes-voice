@@ -1,9 +1,9 @@
 package com.rumi.hermesvoice.core.headset
 
 /**
- * Tells [onChange] whether the headset is the private output (the setting is on AND a personal headset output is connected), at
- * every [refresh] while nothing was reported and then on each change. It holds the platform device callback only while the setting
- * is on and is released by [close]: no polling, no service.
+ * Reports whether speech is bound to an external Phone output on the first [refresh] and whenever that
+ * state changes. The platform callback is held while "Use headset" is on or an external output is selected.
+ * [close] releases it. No polling or service is needed.
  */
 class PrivateAudioMonitor(private val policy: HeadsetPolicy, private val onChange: (Boolean) -> Unit) : AutoCloseable {
     private val lock = Any()
@@ -16,15 +16,16 @@ class PrivateAudioMonitor(private val policy: HeadsetPolicy, private val onChang
         val release: AutoCloseable?
         synchronized(lock) {
             if (closed) return
-            release = if (!policy.enabled) watch.also { watch = null } else null
-            if (policy.enabled && watch == null) watch = policy.watch(::evaluate)
+            val watchDevices = policy.enabled || policy.choice().requiresExternal
+            release = if (!watchDevices) watch.also { watch = null } else null
+            if (watchDevices && watch == null) watch = policy.watch(::evaluate)
         }
         release?.close()
         evaluate()
     }
 
     private fun evaluate() {
-        val now = policy.output() != null
+        val now = policy.route().privateEndpoint != null
         synchronized(lock) {
             if (closed || last == now) return
             last = now

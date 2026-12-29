@@ -289,7 +289,7 @@ class PhoneBackgroundRuntime(private val app: PhoneApp) {
     val listening: Boolean get() = background.owning && background.wake.listening
 
     private fun startCapture(silenceMs: Long, claimId: String?, held: MicrophoneClaim?): Boolean {
-        if (app.settings.watchSettings().phoneLiveEnabled) {
+        if (app.settings.effectiveWatchSettings().phoneLiveEnabled) {
             held?.release()
             return app.live.start(wakeTurn = true, wakeClaimId = claimId,
                 captureEnded = background.wake.liveCaptureSettlement())
@@ -466,7 +466,7 @@ class PhoneBackgroundRuntime(private val app: PhoneApp) {
 
         override fun sendRecognized(request: String, claimId: String?) {
             val held = episodeMicrophone.take()
-            if (app.settings.watchSettings().phoneLiveEnabled) {
+            if (app.settings.effectiveWatchSettings().phoneLiveEnabled) {
                 held?.release()
                 app.live.start(recognizedText = request, wakeTurn = true, wakeClaimId = claimId); return
             }

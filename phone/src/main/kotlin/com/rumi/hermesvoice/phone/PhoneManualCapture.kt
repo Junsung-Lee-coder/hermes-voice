@@ -65,7 +65,7 @@ class PhoneManualCapture(private val app: PhoneApp) : HeadsetRecordingTarget {
             mutable.update { it.copy(voiceStatus = why) }
             return why
         }
-        if (!busy && app.settings.watchSettings().phoneLiveEnabled) return if (app.live.start()) null else liveRefusal(app.live.state.value)
+        if (!busy && app.settings.effectiveWatchSettings().phoneLiveEnabled) return if (app.live.start()) null else liveRefusal(app.live.state.value)
         if (busy) { stop(); return null }
         return if (start(headset = false)) null else mutable.value.failure
     }
@@ -75,10 +75,10 @@ class PhoneManualCapture(private val app: PhoneApp) : HeadsetRecordingTarget {
         val playback = app.live.active && app.live.state.value.listenOnly
         val foreign = app.live.active && app.live.state.value.origin != VoiceOrigin.PHONE
         if (!busy && foreign && !playback) return HeadsetOutcome.REFUSED
-        if (!busy && (app.live.active || app.settings.watchSettings().phoneLiveEnabled)) {
+        if (!busy && (app.live.active || app.settings.effectiveWatchSettings().phoneLiveEnabled)) {
             if (app.live.active) {
                 // START means a call with this Phone's microphone: a late reply playing with no microphone gives way to it.
-                if (playback && app.settings.watchSettings().phoneLiveEnabled && (command == RecordingCommand.START || (foreign && command == RecordingCommand.TOGGLE))) return if (app.live.start()) HeadsetOutcome.STARTED else HeadsetOutcome.REFUSED
+                if (playback && app.settings.effectiveWatchSettings().phoneLiveEnabled && (command == RecordingCommand.START || (foreign && command == RecordingCommand.TOGGLE))) return if (app.live.start()) HeadsetOutcome.STARTED else HeadsetOutcome.REFUSED
                 if (foreign) return if (command == RecordingCommand.STOP) HeadsetOutcome.IGNORED else HeadsetOutcome.REFUSED
                 if (command == RecordingCommand.START) return HeadsetOutcome.IGNORED
                 app.live.end(kind = "hangup"); return HeadsetOutcome.STOPPED

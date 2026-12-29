@@ -400,6 +400,13 @@ class PhoneWatchListenerService : WearableListenerService() {
 
 /** Whether a reachable Watch node advertises the Hermes Voice Watch capability (the app is installed there). */
 object WatchPresence {
+    fun watch(context: Context, changed: () -> Unit): AutoCloseable {
+        val client = Wearable.getCapabilityClient(context.applicationContext)
+        val listener = CapabilityClient.OnCapabilityChangedListener { changed() }
+        client.addListener(listener, WatchLinkPaths.CAPABILITY_WATCH)
+        return AutoCloseable { client.removeListener(listener, WatchLinkPaths.CAPABILITY_WATCH) }
+    }
+
     suspend fun reachable(context: Context): Boolean = Wearable.getCapabilityClient(context)
         .getCapability(WatchLinkPaths.CAPABILITY_WATCH, CapabilityClient.FILTER_REACHABLE).await().nodes.isNotEmpty()
 }
@@ -407,8 +414,9 @@ object WatchPresence {
 /** Publishes the Watch settings as a Data Layer item the Watch observes. */
 object WatchSettingsSync {
     suspend fun publish(context: Context, settings: WatchSettings) {
+        val effective = PhoneApp.from(context).settings.voiceOutput.effective(settings)
         val request = PutDataMapRequest.create(WatchLinkPaths.SETTINGS).apply {
-            dataMap.putString("json", settings.toJson())
+            dataMap.putString("json", effective.toJson())
             dataMap.putLong("updated_at", System.currentTimeMillis())
         }.asPutDataRequest().setUrgent()
         FieldTrace.current?.event("private_publish", "value" to settings.privateAudio, "revision" to settings.revision)

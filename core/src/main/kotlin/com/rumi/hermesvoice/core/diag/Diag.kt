@@ -107,7 +107,25 @@ enum class DiagCode(val wire: String, val category: DiagCategory, val legacy: Bo
      */
     LIVE_AUDIO_STEP("live_audio_step", DiagCategory.LIVE, legacy = false, v3 = true),
     LIVE_AUDIO_SIGNAL("live_audio_signal", DiagCategory.LIVE, legacy = false, v3 = true),
-    LIVE_AUDIO_END("live_audio_end", DiagCategory.LIVE, legacy = false, v3 = true);
+    LIVE_AUDIO_END("live_audio_end", DiagCategory.LIVE, legacy = false, v3 = true),
+
+    /**
+     * R41: the Watch relay of one started Watch-origin call, recorded once when that media ends, by whichever app stops it or is told
+     * to: fixed numbers only, never audio, a transcript, an id or a message. Phone: [LIVE_RELAY_END] [n] the relay boundary that ended
+     * the call (0 none of them; 1 no Watch audio for over a second; 2 the native input buffer format was refused; 3 a Watch packet was
+     * refused: format, identity, order or bound; 4 the Watch stream ended or failed; 5 the Watch output queue was full; 6 the Watch
+     * output stream failed; 7 the Watch ended or refused the call; 8 the media scope ended; 9 the control path failed), [ms] Started to
+     * that end; [LIVE_RELAY_UP] [n] Watch packets received after Started, [ms] the longest wait for one; [LIVE_RELAY_DOWN] [n] packets
+     * written to the Watch after Started, [ms] the longest single write. Watch: [LIVE_RELAY_CAPTURE] [n] packets captured, [ms] the
+     * longest wait for one from the recorder; [LIVE_RELAY_NONZERO] [n] of them holding a nonzero sample, [ms] their time at speech
+     * energy; [LIVE_RELAY_SENT] [n] packets written to the Phone, [ms] the longest single write. App-side counts, not link measurements.
+     */
+    LIVE_RELAY_END("live_relay_end", DiagCategory.LIVE, legacy = false, v3 = true),
+    LIVE_RELAY_UP("live_relay_up", DiagCategory.LIVE, legacy = false, v3 = true),
+    LIVE_RELAY_DOWN("live_relay_down", DiagCategory.LIVE, legacy = false, v3 = true),
+    LIVE_RELAY_CAPTURE("live_relay_capture", DiagCategory.LIVE, legacy = false, v3 = true),
+    LIVE_RELAY_NONZERO("live_relay_nonzero", DiagCategory.LIVE, legacy = false, v3 = true),
+    LIVE_RELAY_SENT("live_relay_sent", DiagCategory.LIVE, legacy = false, v3 = true);
 
     /**
      * Frequent progress records: first to be evicted when the ring is full, and never a reason to write the journal on their own

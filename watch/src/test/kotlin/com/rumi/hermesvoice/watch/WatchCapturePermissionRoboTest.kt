@@ -106,9 +106,12 @@ class WatchCapturePermissionRoboTest {
         assertEquals(1,sourceClosed.get());assertEquals(1,sinkClosed.get());assertEquals(1,channelClosed.get())
     }
     @Test fun grantedPermissionStillCapturesWatchPcmAndReleasesRecorderOnClose(){
-        connect();assertTrue("permitted default must emit actual adapter frame",await{synchronized(uplink){uplink.size()>=pcm.size+28}})
-        val frame=WatchRelayAudio.read(DataInputStream(ByteArrayInputStream(synchronized(uplink){uplink.toByteArray()})),WatchRelayAudio.UPLINK)
-        assertArrayEquals(pcm,frame.pcm);assertTrue(microphone.contains(true));assertEquals(1,builds.get());assertEquals(0,failures.get())
+        fun first()=runCatching{WatchRelayAudio.read(DataInputStream(ByteArrayInputStream(synchronized(uplink){uplink.toByteArray()})),WatchRelayAudio.UPLINK)}.getOrNull()
+        connect();assertTrue("permitted default must emit actual adapter frame",await{first()!=null})
+        val frame=first()!!
+        // What the Phone can carry of the microphone packet: the shared codec's own decoding of it (R41: IMA ADPCM on the wire).
+        val heard=WatchRelayAudio.read(DataInputStream(ByteArrayInputStream(ByteArrayOutputStream().also{WatchRelayAudio.write(DataOutputStream(it),WatchRelayAudio.UPLINK,frame.copy(pcm=pcm))}.toByteArray())),WatchRelayAudio.UPLINK).pcm
+        assertArrayEquals(heard,frame.pcm);assertTrue(microphone.contains(true));assertEquals(1,builds.get());assertEquals(0,failures.get())
         media.close();assertTrue(await{released.get()==1});assertTrue(stopped);assertTrue(microphone.contains(false))
         verify(exactly=1){record.startRecording()};assertEquals(1,channelClosed.get())
     }

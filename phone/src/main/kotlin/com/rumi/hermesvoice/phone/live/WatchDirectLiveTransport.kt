@@ -154,7 +154,7 @@ internal class WatchDirectLiveTransport(
     fun privateChanged(){
         if(closed)return
         if(app.headset.enabled!=privatePolicy.enabledAtOpen)privatePolicy.changed=true
-        if(!opened||app.headset.output()==null)return
+        if(!opened||app.headset.route().privateEndpoint==null)return
         if(privatePolicy.changed){
             fail("Phone private output selected during a direct Watch call; Live stopped without Watch speaker or Phone audio fallback. Start a new Talk",LiveFailureStage.ROUTE_POLICY_CHANGED)
         }else if(!privatePolicy.appearanceLogged){

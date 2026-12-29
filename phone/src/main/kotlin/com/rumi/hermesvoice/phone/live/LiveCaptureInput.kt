@@ -288,6 +288,7 @@ internal class LiveCaptureInput(private val app:PhoneApp,private val admitted:Li
         private const val MAX_INCOMPLETE_POLLS=60 // 600 ms at the pinned 10 ms cadence
         fun headset(app:PhoneApp):AudioEndpoint? {
             val output=app.headset.output()?:return null
+            if (app.headset.route().privateEndpoint?.sameDevice(output) != true) return null
             val audio=app.getSystemService(AudioManager::class.java)
             val inputs=audio.getDevices(AudioManager.GET_DEVICES_INPUTS).filter{it.isSource}.map{it.headsetEndpoint()}
             val outputs=audio.getDevices(AudioManager.GET_DEVICES_OUTPUTS).filter{it.isSink}.map{it.headsetEndpoint()}

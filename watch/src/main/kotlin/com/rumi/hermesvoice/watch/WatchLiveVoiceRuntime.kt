@@ -97,6 +97,8 @@ class WatchLiveVoiceRuntime(private val app:WatchApp,private val phone:suspend()
     private var talkAt: Long? = null
     private var setup = DiagTrace()
     private var failure: WatchLiveWire.Refusal? = null
+    /** R41: whether this media's one relay observation (its packet counts, however it ended after Started) was made. */
+    private var relayObserved=false
     internal var now:()->Long={android.os.SystemClock.elapsedRealtime()}
     internal var mediaFactory:()->WatchLiveMedia={if(direct)WatchWebRtcMedia(app,listenOnly) else relayMedia()}
     private fun relayMedia():WatchLiveMedia{
@@ -304,7 +306,7 @@ class WatchLiveVoiceRuntime(private val app:WatchApp,private val phone:suspend()
                 if(op=="mute")put("muted",!mutable.value.muted)
                 if(op=="start")app.liveSelection(target).writeTo(this)
                 if(op=="start"&&!recognizedText.isNullOrBlank())put("recognized",recognizedText)
-                if(op=="start"&&ordinaryAudio())put(WatchDirectLive.START,true) // B: the Phone may choose this Watch's own direct media
+                if(op=="start"&&ordinaryAudio()&&directMediaNetwork(app))put(WatchDirectLive.START,true) // B: the Phone may choose this Watch's own direct media; otherwise it opens its relay
                 if(op=="start"&&wakeTurn){put("wake",true);put("wake_revision",wakeRevision);if(wakeClaimId!=null)put("wake_claim_id",wakeClaimId)}
             }
             if(op=="start" && wakeTurn)wakeSent=true
@@ -367,7 +369,7 @@ class WatchLiveVoiceRuntime(private val app:WatchApp,private val phone:suspend()
             if(phoneEpoch!=null && phoneEpoch!=p.epoch){Log.i(TAG,"media open ignored reason=phone_epoch");return}
             // R37: the new media is published active and pending below, in this same turn: replacing the old one publishes no idle state.
             phoneEpoch=p.epoch;stopMedia(publish=false);mediaId=p.media;rx=1;tx=0;lastPhone=now()
-            openedAtMs=now();setupObserved=false;callStarted=false
+            openedAtMs=now();setupObserved=false;callStarted=false;relayObserved=false
             lifetime=LiveLifetime(openedAtMs,app.settings.value.liveIdleSeconds*1000L,waitingForConnection=true)
             val target=node?:return
             val q=Channel<ByteArray>(64);outgoing=q
@@ -630,7 +632,7 @@ class WatchLiveVoiceRuntime(private val app:WatchApp,private val phone:suspend()
             catch(error:Exception){if(isCurrent(token)){
                 // A route that refused is the app's own refusal, not an exception.
                 val at=at()
-                if(at==WatchLiveSetupStep.DIRECT_NETWORK)refuse("Watch Live connection failed while ${DiagLabels.stage(at.stage)}. Watch has no validated internet route (Bluetooth via Phone, Wi-Fi or LTE); direct Watch Live stopped, no Phone audio relay",at)
+                if(at==WatchLiveSetupStep.DIRECT_NETWORK)refuse("Watch Live connection failed while ${DiagLabels.stage(at.stage)}. Watch has no validated internet route (Wi-Fi or LTE); direct Watch Live stopped, no Phone audio relay",at)
                 else refuse("Watch Live unavailable: check paired Phone/network, Watch microphone/background permission and audio route; no automatic retry",at,error.takeUnless{at.n in 11..16})
             }}
         }
@@ -698,6 +700,17 @@ class WatchLiveVoiceRuntime(private val app:WatchApp,private val phone:suspend()
         app.diag.record(if(callStarted)DiagCode.LIVE_ENDED else DiagCode.LIVE_SETUP_FAILED,DiagOrigin.WATCH,n=step.n,ms=(now()-openedAtMs).coerceAtLeast(0),fail=kind,
             stage=if(callStarted)DiagStage.LIVE_START else step.stage,cause=cause,status=chain.firstNotNullOfOrNull{(it as? ApiException)?.statusCode})
     }
+    /** R41: once per media whose call started, however it stops (a Phone End or close too, which records no refusal): its relay counts in
+     * the Watch's own journal, fixed numbers only, before teardown. */
+    private fun observeRelay(media:WatchLiveMedia?){
+        if(media==null||!callStarted||relayObserved)return
+        val r=media.relay?:return
+        relayObserved=true
+        fun count(v:Long)=minOf(v,com.rumi.hermesvoice.core.diag.DiagLog.MAX_NUMBER.toLong()).toInt()
+        app.diag.record(DiagCode.LIVE_RELAY_CAPTURE,DiagOrigin.WATCH,n=count(r.captured),ms=r.readWaitMs)
+        app.diag.record(DiagCode.LIVE_RELAY_NONZERO,DiagOrigin.WATCH,n=count(r.nonzero),ms=r.speechMs)
+        app.diag.record(DiagCode.LIVE_RELAY_SENT,DiagOrigin.WATCH,n=count(r.written),ms=r.writeMs)
+    }
     /** R37: [publish] false only where the caller publishes the call's next busy state in the same turn (a new media's open). */
     private fun stopMedia(settleCapture:Boolean=false,publish:Boolean=true,kind:String="explicit"){
         if(mediaId!=null)setup.live?.event("live_ended","kind" to when(failure?.step){
@@ -710,7 +723,9 @@ class WatchLiveVoiceRuntime(private val app:WatchApp,private val phone:suspend()
         ++generation;awaitingMedia=false;mediaId?.let{retired+=it};mediaId=null
         wakeStartDeadline?.cancel();wakeStartDeadline=null
         guard?.cancel();guard=null;connection?.cancel();connection=null;answer?.cancel();answer=null
-        val old=media;media=null;old?.silence();old?.close();route?.close();route=null;lifetime=null
+        val old=media;media=null
+        observeRelay(old)
+        old?.silence();old?.close();route?.close();route=null;lifetime=null
         outputToken=null;streamId=null;privateOwned=false;direct=false;inputHold=null;inputHeld=false;listenOnly=false;automaticMedia=false;quietFailure=false;focusPaused=false
         providerEventRelay = null
         outgoing?.close();outgoing=null;val worker=sender;sender=null

@@ -1,5 +1,7 @@
 package com.rumi.hermesvoice.phone.live
 
+import com.rumi.hermesvoice.core.headset.HeadsetText
+import com.rumi.hermesvoice.core.headset.VoiceRoute
 import android.util.Log
 import com.google.android.gms.wearable.*
 import com.rumi.hermesvoice.core.VoiceOrigin
@@ -43,7 +45,9 @@ class PhoneLiveWatchControl(private val app: PhoneApp) {
         val transmit:suspend(ByteArray)->Unit={ bytes -> Wearable.getMessageClient(app).sendMessage(node,WatchLinkPaths.LIVE_STATUS,bytes).await() }
         // B: the Watch's own Start said its audio is ordinary and no Phone private output is selected: the Watch owns the media directly.
         // Otherwise the qualified Phone-owned relay, unchanged. Decided here, before any media; never switched inside a call.
-        if(ownerDirect&&app.headset.output()==null){Log.i(TAG,"media selected path=direct");remote=null;return WatchDirectLiveTransport(app,w.dashboard,node,id,ownerCall!!,processEpoch,
+        val output = app.headset.route()
+        check(app.settings.effectiveWatchSettings().watchLiveEnabled && output !is VoiceRoute.Blocked)
+        if(ownerDirect && output.device(VoiceOrigin.WATCH) == VoiceOrigin.WATCH){Log.i(TAG,"media selected path=direct");remote=null;return WatchDirectLiveTransport(app,w.dashboard,node,id,ownerCall!!,processEpoch,
             {bytes->Wearable.getMessageClient(app).sendMessage(node,WatchLinkPaths.LIVE_STATUS,bytes)}).also{direct=it}}
         direct=null
         Log.i(TAG,"media selected path=relay")
@@ -53,7 +57,7 @@ class PhoneLiveWatchControl(private val app: PhoneApp) {
     /** B: the owner's Start declared ordinary Watch audio ([com.rumi.hermesvoice.core.live.WatchDirectLive.START]). */
     private var ownerDirect = false
     /** B: what [transport] chooses for the owner on the current inputs (the foreground notification's words only, never authority). */
-    internal fun directPlanned()=owner!=null&&ownerDirect&&app.headset.output()==null
+    internal fun directPlanned()=owner!=null&&ownerDirect && app.headset.route().device(VoiceOrigin.WATCH) == VoiceOrigin.WATCH
     /** B: a direct call's Watch acts on this state at once, and a lost send has no other retry: its heartbeat repeats the current state. */
     internal fun repeatState(){sendState()}
     private var ownerCall: String? = null
@@ -224,7 +228,7 @@ class PhoneLiveWatchControl(private val app: PhoneApp) {
             if(op=="end"&&j.opt("off")==true&&!j.has("hangup")) {
                 if(owner==pending){
                     val latest=app.settings.watchSettings()
-                    val saved=if(latest.watchLiveEnabled)app.settings.saveWatchSettings(latest.copy(watchLiveEnabled=false)) else null
+                    val saved=if(app.settings.effectiveWatchSettings().watchLiveEnabled)app.settings.saveWatchSettings(latest.copy(watchLiveEnabled=false)) else null
                     app.live.watchLiveOff(node,owns)
                     if(owns)sendState(probe)
                     owner=null;ownerCall=null
@@ -254,7 +258,11 @@ class PhoneLiveWatchControl(private val app: PhoneApp) {
                     return@launch
                 }
                 if(app.live.active&&!app.live.listenOnly){refuseStart("busy","Phone audio is busy");return@launch} // a late reply playing with no microphone gives way
-                if(!app.settings.watchSettings().watchLiveEnabled){refuseStart("live_off","Watch Live is off on Phone");return@launch}
+                if(!app.settings.effectiveWatchSettings().watchLiveEnabled){refuseStart("live_off","Watch Live is off on Phone");return@launch}
+                if (app.headset.route() is VoiceRoute.Blocked) {
+                    refuseStart("output_missing", HeadsetText.LIVE_MISSING)
+                    return@launch
+                }
                 val recognized=j.opt("recognized") as? String
                 if(recognized!=null && recognized.length>6000){refuseStart("request_too_long","Wake request is too long; open Live and restate it");return@launch}
                 val sentRevision=j.opt("wake_revision")

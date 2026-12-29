@@ -22,6 +22,6 @@ class R22LiveHelpTruthTest {
     }
     @Test fun theGuidesGreetingParagraphDoesNotSendOrdinaryWatchMediaThroughTheRelay() {
         assertFalse(guide.contains("Watch 통화에서는 기존 Phone 중계 경로를 통해 Watch 출력이나 선택된 Phone 개인 출력으로 전달됩니다."))
-        assertTrue(guide.contains("일반 Watch 통화에서는 Watch 자체 WebRTC 연결로 Watch 출력에, 개인 출력·헤드셋 경로의 Watch 통화에서는 Phone 중계로 Watch 출력이나 선택된 Phone 개인 출력에 전달됩니다."))
+        assertTrue(guide.contains("일반 Watch 통화에서는 Watch 자체 WebRTC 연결로 Watch 출력에, 중계되는 Watch 통화에서는 Phone 중계로 Watch 출력이나 선택된 Phone 개인 출력에 전달됩니다."))
     }
 }

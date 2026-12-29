@@ -188,7 +188,8 @@ class PhoneRelayResumeWireR146RoboTest : PhoneRoboBase() {
 
     /** One uplink packet as the Watch codec frames it: counter [k] + 1 of capture epoch [epoch]. */
     private fun packet(k: Int, epoch: Int = 0) = ByteArrayOutputStream().also {
-        DataOutputStream(it).apply { writeInt(0x48565233); writeInt(1); writeLong((epoch.toLong() shl 32) or (k + 1L)); writeInt(16000); writeInt(1); writeInt(640); write(ByteArray(640) { (k % 50 + 1).toByte() }) }
+        WatchRelayAudio.write(DataOutputStream(it), WatchRelayAudio.UPLINK, LivePcmFrame(WatchRelayAudio.sequence(epoch.toLong(), k + 1L), WatchRelayAudio.UPLINK_RATE, 1,
+            ByteArray(WatchRelayAudio.FRAME_BYTES) { (k % 50 + 1).toByte() }))
     }.toByteArray()
     private fun refused(vararg wire: ByteArray, why: String) {
         start(); ready(); val out = link!!.up.output

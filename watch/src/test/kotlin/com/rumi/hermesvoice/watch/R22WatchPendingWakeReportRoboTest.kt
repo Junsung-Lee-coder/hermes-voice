@@ -164,7 +164,7 @@ class R22WatchPendingWakeReportRoboTest {
     }
     @Test fun G_aDirectCallWithItsMicrophoneReportsNothing(){
         settings(true);resident(true)
-        control()
+        wifi();control()
         if(!starts().last().optBoolean(WatchDirectLive.START))throw Setup("fixture has no ordinary Watch audio route")
         open("late",automatic.put(WatchDirectLive.OPEN,true));connectedStandIn("late")
         assertFalse(live.state.value.listenOnly);assertFalse(peers.single().dropped);assertEquals(0,upstream().count{it.op=="listen_only"})
@@ -224,7 +224,7 @@ class R22WatchPendingWakeReportRoboTest {
         settings(true);val service=resident(false)
         if(app.isInForeground||!service.resident||service.microphoneHeld)
             throw Setup("fixture must be hidden with a playback-only resident")
-        control()
+        wifi();control()
         if(!starts().last().optBoolean(WatchDirectLive.START))
             throw Setup("fixture has no ordinary Watch audio route")
         open("late",automatic.put(WatchDirectLive.OPEN,true))
@@ -393,11 +393,16 @@ class R22WatchPendingWakeReportRoboTest {
     private lateinit var module:JavaAudioDeviceModule
     private lateinit var inputTrack:org.webrtc.AudioTrack
     private var bufferCallback:JavaAudioDeviceModule.AudioBufferCallback?=null
-    private fun webRtcSeam(){
+    /** The Watch's default network is its own validated Wi-Fi. */
+    private fun wifi(){
         val connectivity=app.getSystemService(ConnectivityManager::class.java);mockkObject(connectivity)
         val network=mockk<Network>();val capabilities=mockk<NetworkCapabilities>()
         every{connectivity.activeNetwork}returns network;every{connectivity.getNetworkCapabilities(any())}returns capabilities
         every{capabilities.hasCapability(any())}returns true
+        every{capabilities.hasTransport(any())}answers{firstArg<Int>()==NetworkCapabilities.TRANSPORT_WIFI}
+    }
+    private fun webRtcSeam(){
+        wifi()
         mockkStatic(PeerConnectionFactory::class);mockkStatic(JavaAudioDeviceModule::class)
         every{PeerConnectionFactory.initialize(any())}just Runs
         module=mockk(relaxed=true);inputTrack=mockk(relaxed=true);val b=mockk<JavaAudioDeviceModule.Builder>(relaxed=true)

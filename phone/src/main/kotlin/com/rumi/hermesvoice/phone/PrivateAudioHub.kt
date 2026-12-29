@@ -12,9 +12,10 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
 
 /**
- * Keeps the core and the Watch told whether the headset is the private output. It watches the audio devices only while
- * "Use headset" is on (no polling, no service), tells the core on every report, and persists + publishes each change as a revisioned
- * Watch settings snapshot. The Phone's own privacy never waits for the Watch: an unreachable Watch leaves it pending in [ledger].
+ * Keeps the core and the Watch informed when a headset or another external Phone output takes speech.
+ * [PrivateAudioMonitor] observes device changes while needed. Each report reaches the core immediately
+ * and each privacy change is saved and published as a revisioned Watch settings snapshot.
+ * Local privacy takes effect even when an unreachable Watch leaves a receipt pending in [ledger].
  */
 class PrivateAudioHub(
     private val settings: AppSettings,
@@ -46,13 +47,13 @@ class PrivateAudioHub(
 
     private fun report(): Unit = synchronized(reportLock) {
         // Read the actual local output again: a queued older device report is not current authority.
-        val active = policy.output() != null
+        val active = policy.route().privateEndpoint != null
         val generation = ++reportGeneration
         FieldTrace.current?.event("private_output", "value" to active)
         onCore(active)
         // onCore may synchronously handle a newer device loss. Its report wins over this older callback.
         if (generation != reportGeneration) return@synchronized
-        if (active != (policy.output() != null)) {
+        if (active != (policy.route().privateEndpoint != null)) {
             report()
             return@synchronized
         }
@@ -60,7 +61,7 @@ class PrivateAudioHub(
         val snapshot = settings.savePrivateAudio(active)
         ledger.published(snapshot.revision, active)
         scope.launch {
-            runCatching { publish(snapshot) }.onFailure { Log.w(TAG, "private-audio snapshot not delivered: ${it.javaClass.simpleName}") }
+            runCatching { publish(settings.voiceOutput.effective(snapshot)) }.onFailure { Log.w(TAG, "private-audio snapshot not delivered: ${it.javaClass.simpleName}") }
         }
         Unit
     }

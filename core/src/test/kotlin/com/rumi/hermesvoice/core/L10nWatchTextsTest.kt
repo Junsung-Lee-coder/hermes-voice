@@ -95,7 +95,7 @@ class L10nWatchTextsTest {
         val others = listOf(VoiceTurnOutcome.Completed(route("Garden notes"), emptyList()), VoiceTurnOutcome.Completed(route("Garden notes", created = true), emptyList()),
             VoiceTurnOutcome.Stopped, VoiceTurnOutcome.NoSpeech, VoiceTurnOutcome.Duplicate("turn-1"), VoiceTurnOutcome.RoutingRejected("synthetic words", "routing_reply_missing")) +
             listOf(TurnRouting.NO_TARGET, TurnRouting.SELECTION_EXPIRED, "wake_claim_missing", "wake_claim_expired", "pending_limit").map { VoiceTurnOutcome.NotAdmitted(it) }
-        val unheard = listOf(HeadsetText.PLAYBACK_LOST, HeadsetText.PLAYBACK_UNROUTED, HeadsetText.NO_HEADSET, HeadsetText.VOLUME_ZERO, HeadsetText.NO_PRIVATE_SINK,
+        val unheard = listOf(HeadsetText.PLAYBACK_OFF, HeadsetText.OUTPUT_MISSING, HeadsetText.PLAYBACK_LOST, HeadsetText.PLAYBACK_UNROUTED, HeadsetText.NO_HEADSET, HeadsetText.VOLUME_ZERO, HeadsetText.NO_PRIVATE_SINK,
             HeadsetText.BACKGROUND_FOCUS, "play it again, or read the text").map { "Reply audio did not play: " + it.removePrefix("not played: ") }
         assertWhole((refused + others).map { VoiceOutcomeText.describe(it) } + unheard + listOf(WatchTurnIntake.STOPPED_ON_PHONE, WatchTurnIntake.NOT_SENT_STOPPED,
             WatchTurnIntake.NOT_SENT_FAILED, WatchTurnIntake.REPLAYED, WatchTurnIntake.REPLAY_UNAVAILABLE, "Recording transfer failed", "Bad recording"))

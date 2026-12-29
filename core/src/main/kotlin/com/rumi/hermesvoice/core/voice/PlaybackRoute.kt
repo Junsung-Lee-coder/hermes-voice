@@ -46,6 +46,7 @@ data class AutomaticReply(
 enum class AutomaticReplyResult { PLAYED, OWED, DUPLICATE, SILENT, TEXT }
 
 interface TurnOutput {
+    suspend fun reachableWatch(): PlaybackTarget? = null
     fun accepted(request: VoiceTurnRequest, route: PlaybackRoute)
     fun alreadyPlayed(reply: AutomaticReply) {}
     fun canOweLaterReplyToLive(request: VoiceTurnRequest): Boolean = false

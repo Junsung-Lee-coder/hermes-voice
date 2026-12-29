@@ -91,11 +91,11 @@ class FinalRecovery(private val app:PhoneApp) {
                 check(app.received.scoped(ns) {
                 if(page.sessionId in revoked) return@scoped true
                 val initial=cursor(page.sessionId)==null
-                val route=app.existingWiring()?.core?.orchestrator?.playbackRoute?.current()
+                val route=app.existingWiring()?.core?.orchestrator?.alertTarget()
                 val node=(route?.sink as? com.rumi.hermesvoice.core.watchlink.WatchPlaybackSink)?.nodeId
                 // Name the page's hidden receipts first: they may be what frees a slot for its genuine rows.
                 check(reclassify(page.sessionId,page.suppressed,page.messages))
-                check(ingest(page.sessionId,page.messages,initial,route?.device==VoiceOrigin.WATCH && app.headset.output()==null,node))
+                check(ingest(page.sessionId,page.messages,initial,route?.device==VoiceOrigin.WATCH && app.headset.route().privateEndpoint==null,node))
                 // C138 (review137 F1): an awaited address this page shows is no receivable reply is no longer awaited.
                 check(settleUnreceivable(page.sessionId,page.rawIds,page.messages)?.also { if(it.isNotEmpty()) logSettled(it.size) }!=null)
                 if(initial) check(checkpoint(page.sessionId,page.rawIds.maxOrNull()?:0L))
@@ -189,7 +189,9 @@ class FinalRecovery(private val app:PhoneApp) {
             ?:HistoryMessage(row.optLong("row_id",-1),"assistant",text,row.optDouble("timestamp",0.0).takeIf { it.isFinite() }?:0.0,text.length>=3000,row.optString("uid"),"stop")
         if(body.rowId>=0 && body.text.isNotBlank()) app.recentBodies.rememberRow(id,body)
     }
-    fun requestNotice(tag:String,text:String) { notifier.showRequestNotice(tag,text,app.settings.useHeadset) }
+    fun requestNotice(tag:String,text:String) {
+        notifier.showRequestNotice(tag, text, app.settings.useHeadset || app.headset.route().privateEndpoint != null)
+    }
     fun clearRequestNotices() { notifier.cancelLiveNotices() }
     /**
      * The application-owned recovery loop. While the app is on screen a run is asked for every [TICK_MS]. C136 (audit129 A07, owner126/127):
@@ -415,10 +417,10 @@ class FinalRecovery(private val app:PhoneApp) {
                                 val ids=page.rawIds.toSet()
                                 check(page.returned<50 || ids!=previous) { "History did not advance" }
                                 head=maxOf(head,page.rawIds.maxOrNull()?:0L)
-                                val route=wiring.core.orchestrator.playbackRoute.current()
+                                val route=wiring.core.orchestrator.alertTarget()
                                 // Name the page's hidden receipts first: they may be what frees a slot for its genuine rows.
                                 stored(app.received.scoped(ns) { reclassify(id,page.suppressed,page.messages) })
-                                stored(app.received.scoped(ns) { ingest(id,page.messages,cursor==null,route?.device==VoiceOrigin.WATCH && app.headset.output()==null,
+                                stored(app.received.scoped(ns) { ingest(id,page.messages,cursor==null,route?.device==VoiceOrigin.WATCH && app.headset.route().privateEndpoint==null,
                                     (route?.sink as? com.rumi.hermesvoice.core.watchlink.WatchPlaybackSink)?.nodeId) })
                                 // C138 (review137 F1): an awaited address this page shows is no receivable reply is no longer awaited.
                                 app.received.scoped(ns) { settleUnreceivable(id,page.rawIds,page.messages) }.let { settled -> if(settled==null) stored(false) else if(settled.isNotEmpty()) logSettled(settled.size) }
@@ -443,6 +445,9 @@ class FinalRecovery(private val app:PhoneApp) {
                         val awaitedAfter=app.received.scoped(ns) { expected(id) }?.size?:awaitedBefore
                         progress=(reached && (cursor==null || head>cursor)) || awaitedAfter<awaitedBefore
                         if(progress) news=true
+                        if (reached && head > (cursor ?: 0L) && app.presence.isVisible(id)) app.mainScope.launch {
+                            if (current() && app.presence.isVisible(id)) app.conversationDisplay?.confirmOpened(id)
+                        }
                     } catch(cancelled:CancellationException) { throw cancelled }
                     catch(_:SessionNotOwnedException) { mutex.withLock { if(current()) remove(setOf(id)) } }
                     catch(auth:HermesAuthRequiredException) { throw auth }
@@ -588,7 +593,7 @@ class FinalRecovery(private val app:PhoneApp) {
     }
     /** Commit stricter local policy, then serialize that same owned snapshot. Reader already owns a scoped child. */
     private fun effectiveRow(store:com.rumi.hermesvoice.core.sessions.ReceivedConversations,row:JSONObject):JSONObject? {
-        if(app.headset.output()!=null && !store.restrictQuiet(row.getString("identity"))) return null
+        if(app.headset.route().privateEndpoint!=null && !store.restrictQuiet(row.getString("identity"))) return null
         return store.canonicalRow(row.getString("session_id"),row.getLong("row_id"))?.takeIf { it.optString("identity")==row.optString("identity") }
     }
     private fun effectiveRow(ns:String,row:JSONObject):JSONObject? = app.received.scoped(ns) { effectiveRow(this,row) }

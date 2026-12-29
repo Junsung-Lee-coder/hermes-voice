@@ -9,7 +9,9 @@ import android.os.Looper
 import com.google.android.gms.tasks.Tasks
 import com.google.android.gms.wearable.*
 import com.rumi.hermesvoice.core.diag.*
+import com.rumi.hermesvoice.core.live.LivePcmFrame
 import com.rumi.hermesvoice.core.live.WatchLiveWire
+import com.rumi.hermesvoice.core.live.WatchRelayAudio
 import com.rumi.hermesvoice.core.settings.WatchSettings
 import io.mockk.*
 import kotlinx.coroutines.Job
@@ -103,8 +105,9 @@ class WatchLiveRuntimeEndR34RoboTest {
         if (started) { packet("output", "true"); packet("event", "{\"type\":\"session.started\",\"session\":{\"id\":\"fixture\"}}") }
         idle()
     }
-    /** One Phone downlink frame on the Channel (WatchRelayAudio's DOWNLINK framing). */
-    private fun frame() = DataOutputStream(phone).apply { writeInt(0x48565233); writeInt(2); writeLong(++downSequence); writeInt(48000); writeInt(1); writeInt(960); write(ByteArray(960) { 5 }); flush() }
+    /** One Phone downlink packet on the Channel, written with the shared codec (WatchRelayAudio's DOWNLINK wire). */
+    private fun frame() = WatchRelayAudio.write(DataOutputStream(phone), WatchRelayAudio.DOWNLINK,
+        LivePcmFrame(++downSequence, WatchRelayAudio.DOWNLINK_RATE, 1, ByteArray(WatchRelayAudio.DOWNLINK_FRAME_BYTES) { 5 }))
     private fun runtimeEnd(): DiagEvent {
         val events = ended(); assertEquals("exactly one Watch runtime end: $events", 1, events.size)
         assertTrue("never also a setup observation", setupFailures().isEmpty())

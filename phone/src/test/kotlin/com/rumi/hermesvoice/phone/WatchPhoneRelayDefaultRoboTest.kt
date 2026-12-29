@@ -5,7 +5,9 @@ import android.content.Context
 import android.media.AudioFormat
 import com.google.android.gms.tasks.Tasks
 import com.google.android.gms.wearable.*
+import com.rumi.hermesvoice.core.live.LivePcmFrame
 import com.rumi.hermesvoice.core.live.WatchLiveWire
+import com.rumi.hermesvoice.core.live.WatchRelayAudio
 import com.rumi.hermesvoice.core.settings.WatchSettings
 import io.mockk.*
 import org.json.JSONObject
@@ -122,7 +124,11 @@ class WatchPhoneRelayDefaultRoboTest:PhoneRoboBase(){
         val p=offer!!;val c=mockk<ChannelClient.Channel>();every{c.nodeId}returns node
         every{c.path}returns "/hv/v3/live/audio/${p.id}/${p.media}/${p.epoch}/${stream?:JSONObject(p.body).optString("stream","missing")}";return c
     }
-    private fun frame(direction:Int,sequence:Long,bytes:ByteArray)=DataOutputStream(watch).apply{writeInt(0x48565233);writeInt(direction);writeLong(sequence);writeInt(if(direction==1)16000 else 48000);writeInt(1);writeInt(bytes.size);write(bytes);flush()}
+    /** One Watch packet written with the shared codec (R41: IMA ADPCM on the wire): [bytes] cut or zero-padded to one 20 ms packet
+     *  (LiveDeviceInputRoboTest sends its 10 ms buffer through this helper by reflection; every caller here passes exactly one packet). */
+    private fun frame(direction:Int,sequence:Long,bytes:ByteArray)=WatchRelayAudio.write(DataOutputStream(watch),direction,LivePcmFrame(sequence,WatchRelayAudio.rateOf(direction),1,bytes.copyOf(WatchRelayAudio.FRAME_BYTES)))
+    /** What the Phone can hand of [bytes]: the shared codec's own decoding of that packet. */
+    private fun heard(direction:Int,bytes:ByteArray)=WatchRelayAudio.read(DataInputStream(ByteArrayInputStream(ByteArrayOutputStream().also{WatchRelayAudio.write(DataOutputStream(it),direction,LivePcmFrame(1,WatchRelayAudio.rateOf(direction),1,bytes))}.toByteArray())),direction).pcm
     @Test fun relayUsesFramelessCommandsAndKeepsMuteOffTheProviderChannel() {
         start()
         assertTrue(await { factories.get() == 1 })
@@ -151,19 +157,21 @@ class WatchPhoneRelayDefaultRoboTest:PhoneRoboBase(){
     @Test fun phoneOffPermissionDeniedStillOwnsProviderWithoutOpeningPhoneMicAndRealWatchBytesReachNativeInput(){
         start();assertTrue("Watch relay must construct the PHONE provider peer, not forward Watch SDP",await{factories.get()==1})
         assertEquals(0,microphoneStarts);assertFalse(recordEnabled);assertTrue(outputMuted);assertFalse(app.phoneMic.occupied)
-        val bytes=ByteArray(640){(it%127).toByte()};frame(1,1,bytes) // R40: one 20 ms 16 kHz Watch packet
+        val bytes=ByteArray(640){(it%127).toByte()};frame(1,1,bytes) // one 20 ms 16 kHz Watch packet
         val target=ByteBuffer.allocateDirect(320);val callback=inputCallback;assertNotNull("supported external input callback must be bound",callback)
         callback!!.onBuffer(target,AudioFormat.ENCODING_PCM_16BIT,1,16000,0,0)
-        val actual=ByteArray(320);target.duplicate().apply{clear();get(actual)};assertArrayEquals(bytes.copyOf(320),actual)
+        val actual=ByteArray(320);target.duplicate().apply{clear();get(actual)};assertArrayEquals(heard(1,bytes).copyOf(320),actual)
         assertFalse(app.settings.watchSettings().phoneLiveEnabled);assertTrue(app.settings.watchSettings().watchLiveEnabled)
         assertEquals(0,fake.speakRequests.get());assertTrue(fake.prompts.isEmpty())
     }
     @Test fun returnedProviderAudioUsesOnlyPairedWatchDownlinkAndStopNeverReplaysOrResubmits(){
         start();assertTrue("Phone media owner must exist",await{factories.get()==1});incoming("connected")
         assertTrue(await{app.live.state.value.ready});val bytes=ByteArray(960){(it%101).toByte()}
-        remoteSink!!.onData(ByteBuffer.wrap(bytes),16,48000,1,480,0)
-        assertTrue(await{downlink.size()>=988});val input=DataInputStream(ByteArrayInputStream(downlink.toByteArray()))
-        assertEquals(0x48565233,input.readInt());assertEquals(2,input.readInt());assertEquals(1L,input.readLong());assertEquals(48000,input.readInt());assertEquals(1,input.readInt());assertEquals(960,input.readInt());assertArrayEquals(bytes,ByteArray(960).also{input.readFully(it)})
+        remoteSink!!.onData(ByteBuffer.wrap(bytes),16,48000,1,480,0);remoteSink!!.onData(ByteBuffer.wrap(bytes),16,48000,1,480,0) // 20 ms of provider output
+        fun first()=runCatching{WatchRelayAudio.read(DataInputStream(ByteArrayInputStream(downlink.toByteArray())),WatchRelayAudio.DOWNLINK)}.getOrNull()
+        assertTrue(await{first()!=null});val f=first()!!
+        assertEquals(1L,f.sequence);assertEquals(WatchRelayAudio.DOWNLINK_RATE,f.sampleRate);assertEquals(1,f.channels);assertEquals(WatchRelayAudio.DOWNLINK_FRAME_BYTES,f.pcm.size)
+        assertTrue("provider audio, not silence",f.pcm.any{it!=0.toByte()})
         app.live.end();val count=downlink.size();remoteSink!!.onData(ByteBuffer.wrap(bytes),16,48000,1,480,0);settle();assertEquals(count,downlink.size());assertTrue(fake.prompts.isEmpty());assertEquals(0,microphoneStarts)
     }
     @Test fun missingRelayChannelExpiresAtThirtySecondsAndLateChannelCannotStartProvider(){
@@ -182,7 +190,7 @@ class WatchPhoneRelayDefaultRoboTest:PhoneRoboBase(){
     @Test fun wrongNodeRetiredStreamAndWrongDirectionNeverReachNativeInput(){
         start(false)
         app.liveWatch.audioChannel(channel(node="stranger"));app.liveWatch.audioChannel(channel(stream="retired"));settle()
-        verify(exactly=0){channels.getInputStream(any())};app.liveWatch.audioChannel(channel());assertTrue("Phone media owner must exist",await{factories.get()==1});frame(2,1,ByteArray(960){7})
+        verify(exactly=0){channels.getInputStream(any())};app.liveWatch.audioChannel(channel());assertTrue("Phone media owner must exist",await{factories.get()==1});frame(2,1,ByteArray(WatchRelayAudio.DOWNLINK_FRAME_BYTES){7})
         assertTrue(await{!app.live.active});assertTrue(fake.prompts.isEmpty());assertEquals(0,microphoneStarts)
     }
 }

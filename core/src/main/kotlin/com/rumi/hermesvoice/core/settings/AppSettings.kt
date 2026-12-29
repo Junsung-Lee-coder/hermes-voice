@@ -1,6 +1,7 @@
 package com.rumi.hermesvoice.core.settings
 
 import com.rumi.hermesvoice.core.KeyValueStore
+import com.rumi.hermesvoice.core.headset.VoiceOutput
 import com.rumi.hermesvoice.core.ResponsePlaybackSettings
 import com.rumi.hermesvoice.core.VoiceOrigin
 import kotlin.math.abs
@@ -151,9 +152,8 @@ data class WatchSettings(
      */
     val watchAutoNavigateToRouted: Boolean = false,
     /**
-     * The Phone's headset is the private output now ("Use headset" on and a personal headset connected): the Watch speaks no reply
-     * (it plays nothing and refuses any clip) while this is set. Written only by the Phone's headset state, never by the user's
-     * settings form; default OFF.
+     * While the Phone has a private output, the Watch stays silent and refuses incoming speech clips.
+     * Only the Phone's current output state writes this flag. The settings form preserves it. Default OFF.
      */
     val privateAudio: Boolean = false,
     /** Independent charging-only continuous wake requests; Phone-owned and OFF on migration. */
@@ -362,11 +362,11 @@ class WatchSettingsReplica(stored: String?) {
 }
 
 /**
- * Phone app settings. The two recipient-response switches are independent persistent booleans
- * that default OFF. There is deliberately no key for the FINAL response or the routing
- * acknowledgement: both always play and cannot be switched off.
+ * Phone app settings. The two recipient-response switches are independent and default OFF.
+ * Final answers and routing acknowledgements have no individual switch. They follow [voiceOutput],
+ * which stays in the install-local store along with any selected device's name and address.
  */
-class AppSettings(private val store: KeyValueStore) {
+class AppSettings(private val store: KeyValueStore, private val local: KeyValueStore = store) {
     var dashboardUrl: String
         get() = store.getString(KEY_DASHBOARD_URL).orEmpty()
         set(value) = store.putString(KEY_DASHBOARD_URL, value.trim())
@@ -486,6 +486,18 @@ class AppSettings(private val store: KeyValueStore) {
     /** Told after every [saveWatchSettings] with the snapshot it replaced and the one it saved (the Phone's wake arbitration reads the change). */
     @Volatile var onWatchSettingsSaved: (before: WatchSettings, after: WatchSettings) -> Unit = { _, _ -> }
 
+    /** A change also advances the Watch revision because it can change which Live modes are effective. */
+    var voiceOutput: VoiceOutput
+        get() = VoiceOutput.parse(runCatching { local.getString("voice_output") }.getOrNull())
+        @Synchronized set(value) {
+            if (value == voiceOutput) return
+            local.putString("voice_output", value.encode())
+            saveWatchSettings(watchSettings())
+        }
+
+    /** Use for Live decisions and publication. Read [watchSettings] for editing and saving preferences. */
+    fun effectiveWatchSettings(): WatchSettings = voiceOutput.effective(watchSettings())
+
     /** Phone appearance; DARK unless the user picks another mode. Unknown stored values read as DARK. */
     var themeMode: ThemeMode
         get() = ThemeMode.parse(store.getString(KEY_THEME_MODE))
@@ -510,9 +522,10 @@ class AppSettings(private val store: KeyValueStore) {
     val autoNavigationApplies: Boolean get() = routingEnabled && autoNavigateToRouted
 
     /**
-     * "Use headset" (Phone-owned, off by default and when missing): on, a connected personal headset takes this Phone's spoken
-     * answers and, when it has a microphone, this Phone's recordings. Never part of the Watch snapshot: the Watch's own
-     * microphone and speaker are unaffected. See [com.rumi.hermesvoice.core.headset.HeadsetPolicy].
+     * "Use headset" is Phone-only and defaults to OFF. With Default output, a connected personal headset
+     * takes spoken answers. The switch also selects its microphone when available, enables its controls
+     * and tones, and permits extra replies when that headset receives speech. The switch itself is never
+     * sent to the Watch. See [com.rumi.hermesvoice.core.headset.HeadsetPolicy].
      */
     var useHeadset: Boolean
         get() = store.getBoolean(KEY_USE_HEADSET, false)

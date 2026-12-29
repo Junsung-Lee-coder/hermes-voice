@@ -102,7 +102,7 @@ class SettingsHelpTest {
         assertTrue(SettingsHelp.wakePatterns().text.contains("An empty list restores the default"))
         val vad = SettingsHelp.vad().text
         assertTrue(vad.contains("not by understanding speech") && vad.contains("loud changing sound") && vad.contains("very soft speech"))
-        assertTrue(SettingsHelp.spokenReplies().text.contains("always play"))
+        assertTrue(SettingsHelp.spokenReplies().text.contains("follow Voice playback device"))
     }
 
     private val root: File = generateSequence(File(System.getProperty("user.dir")).absoluteFile) { it.parentFile }.first { File(it, "settings.gradle.kts").isFile }

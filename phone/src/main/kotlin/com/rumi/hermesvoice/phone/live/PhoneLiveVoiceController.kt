@@ -1,5 +1,7 @@
 package com.rumi.hermesvoice.phone.live
 
+import com.rumi.hermesvoice.core.headset.HeadsetText
+import com.rumi.hermesvoice.core.headset.VoiceRoute
 import com.rumi.hermesvoice.core.diag.LiveBound
 import com.rumi.hermesvoice.core.diag.LiveObservation
 import com.rumi.hermesvoice.core.diag.liveWait
@@ -527,7 +529,7 @@ class PhoneLiveVoiceController(private val app: PhoneApp) {
         catch (_: Exception) { null }
     }
     /** Live ON is the notification-backed resident service too: while either device's Live is on, this process stays foreground to receive session replies. It starts no call, provider audio or capture. */
-    internal fun residentWanted(): Boolean = app.bodyScope() != null && app.settings.watchSettings().let { it.phoneLiveEnabled || it.watchLiveEnabled }
+    internal fun residentWanted(): Boolean = app.bodyScope() != null && app.settings.effectiveWatchSettings().let { it.phoneLiveEnabled || it.watchLiveEnabled }
     internal fun syncResident() {
         val running = PhoneLiveVoiceService.running
         if (!residentWanted()) { running?.residentReleased(); residentRefusalOver(); return }
@@ -897,9 +899,13 @@ class PhoneLiveVoiceController(private val app: PhoneApp) {
         if (active && listenOnly && !autoStarting) end("Late reply playback ended; a new call starts", kind = "hangup")
         LiveStartTiming.after("listen_only_end_checked")
         if (active) return refused("busy")
-        val liveEnabled = app.settings.watchSettings().liveEnabled(device)
+        val liveEnabled = app.settings.effectiveWatchSettings().liveEnabled(device)
         LiveStartTiming.after("live_enabled_read")
         if (!liveEnabled) return refused("live_off")
+        if (app.headset.route() is VoiceRoute.Blocked) {
+            if (!autoStarting) mutable.value = PhoneLiveState(status = HeadsetText.LIVE_MISSING, origin = device)
+            return refused("output_missing")
+        }
         if(device==VoiceOrigin.PHONE&&unresolvedPhoneInput){if(!autoStarting)mutable.value=PhoneLiveState(status="Phone recorder release unconfirmed; restart the app before another microphone");return refused()}
         if (!autoStarting) { followGeneration++; follow.newManualCall(); resumeSession = null; resumeFence = null }
         LiveStartTiming.after("new_manual_call_checked")
@@ -1119,7 +1125,7 @@ class PhoneLiveVoiceController(private val app: PhoneApp) {
         val wake = wakeStart
         if (wake != null) {
             if (!wakeUnconsumed) return // repeated OS callbacks do not repeat admission or media effects.
-            if (!app.settings.watchSettings().liveEnabled(wake.origin) ||
+            if (!app.settings.effectiveWatchSettings().liveEnabled(wake.origin) ||
                 (wake.origin == VoiceOrigin.PHONE && ContextCompat.checkSelfPermission(app, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED)) {
                 Log.i(PHONE_LIVE_TAG, "wake admission refused origin=${wake.origin} reason=mode_or_permission")
                 end("Wake Live admission is no longer permitted", kind = "declined"); return
@@ -1140,7 +1146,7 @@ class PhoneLiveVoiceController(private val app: PhoneApp) {
             }
             Log.i(PHONE_LIVE_TAG, "wake admission accepted origin=${wake.origin} claim=${wake.claimId != null}")
             if (!current(token)) { if (isCurrent(token)) end("Live account scope changed", kind = "scope"); return }
-            if (!app.settings.watchSettings().liveEnabled(wake.origin)) { endForLiveOff("Live mode off"); return }
+            if (!app.settings.effectiveWatchSettings().liveEnabled(wake.origin)) { endForLiveOff("Live mode off"); return }
             app.outputHandoff.voiceActivated(wake.origin, wake.node, com.rumi.hermesvoice.core.voice.OutputActivation.LIVE_WAKE, callScope)
         } else if (!automaticCall) {
             app.outputHandoff.voiceActivated(origin, watchNode, com.rumi.hermesvoice.core.voice.OutputActivation.LIVE_MANUAL, callScope)
@@ -1561,7 +1567,7 @@ class PhoneLiveVoiceController(private val app: PhoneApp) {
                         // R146 F6: each refusal keeps its own cause; a route first found invalid here is the same route failure as any route loss.
                         when {
                             !current(token) -> end("Live account scope changed", kind = "scope")
-                            !app.settings.watchSettings().liveEnabled(origin) -> endForLiveOff("Live mode off; accepted Hermes work continues")
+                            !app.settings.effectiveWatchSettings().liveEnabled(origin) -> endForLiveOff("Live mode off; accepted Hermes work continues")
                             !sessionAudioAllowed() || (!listenOnly && ContextCompat.checkSelfPermission(app, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) ->
                                 end("Live resume no longer authorized; no speaker fallback", kind = "privacy")
                             !r.valid() -> endFailure("Live audio route/focus lost; no speaker fallback", LiveFailureStage.ROUTE_OR_FOCUS_LOST, kind = "explicit")
@@ -1655,7 +1661,7 @@ class PhoneLiveVoiceController(private val app: PhoneApp) {
                 val first = !mutable.value.started
                 mutable.update { it.copy(started = true,
                     billingNotice = if (first) transport?.authFallback?.billingNotice() else it.billingNotice,
-                    status = if (it.catalogueUnavailable) CATALOGUE_UNAVAILABLE else it.inputNotice.ifBlank { if (listenOnly) LISTEN_ONLY_STATUS else if (origin == VoiceOrigin.WATCH) { if(transport is WatchDirectLiveTransport) "Watch microphone/speaker · Watch network (direct)" else if(app.headset.output()!=null) "Watch microphone · Phone private Live output" else "Watch microphone/speaker · Phone network relay" } else if (it.inputActive) "Live · listening and speaking" else "Live connected · waiting for native microphone" }) }
+                    status = if (it.catalogueUnavailable) CATALOGUE_UNAVAILABLE else it.inputNotice.ifBlank { if (listenOnly) LISTEN_ONLY_STATUS else if (origin == VoiceOrigin.WATCH) { if(transport is WatchDirectLiveTransport) "Watch microphone/speaker · Watch network (direct)" else if(app.headset.route().privateEndpoint!=null) "Watch microphone · Phone private Live output" else "Watch microphone/speaker · Phone network relay" } else if (it.inputActive) "Live · listening and speaking" else "Live connected · waiting for native microphone" }) }
                 if (first) {
                     observation?.event("live_started")
                     app.diagnostics.log.record(DiagCode.LIVE_STARTED, diagOrigin(), stage = DiagStage.LIVE_START, ms = monotonicMs() - talkAtMs)
@@ -1997,7 +2003,7 @@ class PhoneLiveVoiceController(private val app: PhoneApp) {
     /** Still this call's pending notice. */
     private fun here(o: WorkOrder) = !o.dropped && current(o.token) && mutable.value.pending?.delegationId == o.request.delegationId
     /** Its call is over and nothing has taken the authority back, so the work goes on without it. */
-    private fun after(o: WorkOrder) = !o.dropped && !isCurrent(o.token) && app.bodyScope() == o.scope && app.existingWiring() === o.w && workGeneration == o.works && originGeneration(o.origin) == o.originWorks && app.settings.watchSettings().liveEnabled(o.origin)
+    private fun after(o: WorkOrder) = !o.dropped && !isCurrent(o.token) && app.bodyScope() == o.scope && app.existingWiring() === o.w && workGeneration == o.works && originGeneration(o.origin) == o.originWorks && app.settings.effectiveWatchSettings().liveEnabled(o.origin)
     /**
      * Resolve one notice. A captured selection uses exact identity and current user words.
      * A text wake still asks the router whether it needs work, with that selection as its only offered destination.
@@ -2015,7 +2021,7 @@ class PhoneLiveVoiceController(private val app: PhoneApp) {
         val id = request.delegationId
         val selected = directSelection
         val wakeDeadline = if (dialect == LiveDialect.FRAMELESS && LiveWakeSeed.owns(id)) wakeHandoff?.startedAt?.plus(WAKE_ROUTING_WINDOW_MS) else null
-        val order = WorkOrder(token, callId, request, w, scope, origin, watchNode, selected?.sessionId ?: mutable.value.boundSessionId, workGeneration, originGeneration(origin), app.settings.useHeadset, app.headset.output()?.id, selected,
+        val order = WorkOrder(token, callId, request, w, scope, origin, watchNode, selected?.sessionId ?: mutable.value.boundSessionId, workGeneration, originGeneration(origin), app.settings.useHeadset, app.headset.route().privateEndpoint?.id, selected,
             wakeDeadline)
         orders.values.forEach { it.dropped = true } // a newer notice replaces any request still being decided
         orders[id] = order
@@ -2386,7 +2392,7 @@ class PhoneLiveVoiceController(private val app: PhoneApp) {
                     val page = w.core.sessions.history(bound.sessionId, CATCHUP_PAGE)
                     if (app.bodyScope() != admittedScope || app.existingWiring() !== w) return@launch
                     withContext(Dispatchers.Main.immediate) {
-                        if (workGeneration == order.works && app.settings.useHeadset == admittedHeadset && app.headset.output()?.id == admittedPrivate) follow.bind(key, page, monotonicMs(), attached = current(token))
+                        if (workGeneration == order.works && app.settings.useHeadset == admittedHeadset && app.headset.route().privateEndpoint?.id == admittedPrivate) follow.bind(key, page, monotonicMs(), attached = current(token))
                         if (freshContext && current(token) && (selected == null || selectedNow(selected))) {
                             appendHydratedHistory(context.page(earlierContext(page), true))
                             followMessages(token, w, bound.sessionId, context, top(page))
@@ -2401,8 +2407,8 @@ class PhoneLiveVoiceController(private val app: PhoneApp) {
                     if (!selectionCurrent && selected?.watch != null) watchSelectionRefused = true
                     return app.bodyScope() == admittedScope && app.existingWiring() === w &&
                         workGeneration == order.works && originGeneration(order.origin) == order.originWorks &&
-                        selectionCurrent && app.settings.watchSettings().liveEnabled(order.origin) &&
-                        app.settings.useHeadset == admittedHeadset && app.headset.output()?.id == admittedPrivate &&
+                        selectionCurrent && app.settings.effectiveWatchSettings().liveEnabled(order.origin) &&
+                        app.settings.useHeadset == admittedHeadset && app.headset.route().privateEndpoint?.id == admittedPrivate &&
                         (admittedOrigin != VoiceOrigin.WATCH || admittedNode?.let { app.liveWatch.canReopen(it) } == true)
                 }
                 val confirmSelection = selected?.watch?.let { watch ->
@@ -3171,7 +3177,7 @@ class PhoneLiveVoiceController(private val app: PhoneApp) {
                         report.exclusive = report.exclusive && !inputTranscriptSeen && !outputTranscriptSeen && resultOutput == 0L
                         if (!automaticCall && rowId != null && rowId > 0) {
                             pending.turnOwnerAtOffer = app.outputHandoff.current()?.takeIf {
-                                it != app.outputHandoff.outputDevice(origin, watchNode) && !app.settings.watchSettings().liveEnabled(it.device)
+                                it != app.outputHandoff.outputDevice(origin, watchNode) && !app.settings.effectiveWatchSettings().liveEnabled(it.device)
                             }
                         }
                         report.arm(mediaSequence.get(), dialect == LiveDialect.PUBLIC)
@@ -3322,7 +3328,7 @@ class PhoneLiveVoiceController(private val app: PhoneApp) {
         // J91's attached manual conversation remains a live reader while the
         // other device uses Turn. Exact accepted-work debt always follows owner.
         return row != null && row > 0 && !automaticCall && session != null &&
-            mutable.value.boundSessionId == session && !app.settings.watchSettings().liveEnabled(owner.device) &&
+            mutable.value.boundSessionId == session && !app.settings.effectiveWatchSettings().liveEnabled(owner.device) &&
             follow.conversationRow(callScope, session, row)
     }
 
@@ -3557,8 +3563,14 @@ class PhoneLiveVoiceController(private val app: PhoneApp) {
         if(!active || origin==VoiceOrigin.PHONE || resumeFence!=null)
             end("Headset policy changed; start Live again to confirm the new route",kind="privacy")
     }
+    fun outputChanged() {
+        if (active || mutable.value.endReason == "idle") end("Playback device changed. Start Live again", kind = "privacy")
+        else if (app.headset.route() is VoiceRoute.Blocked) follow.revoke()
+        settingsChanged()
+    }
+
     fun settingsChanged() {
-        val settings = app.settings.watchSettings()
+        val settings = app.settings.effectiveWatchSettings()
         // Switching Live off revokes unfinished routing from that device. Accepted work keeps its output debt.
         for (device in VoiceOrigin.values()) if (!settings.liveEnabled(device)) originGeneration[device] = originGeneration(device) + 1
         val modeChanged = app.outputHandoff.modeChanged()
@@ -3637,7 +3649,7 @@ class PhoneLiveVoiceController(private val app: PhoneApp) {
                 // The same owner enabling Live takes over a silent manual-reader
                 // report. Its old context ACK is not proof of output on either device.
                 val transfer = meant == "handoff" && !pending.rejected && !pending.outputWitness &&
-                    pending.turnOwnerAtOffer?.let { it == app.outputHandoff.current() && app.settings.watchSettings().liveEnabled(it.device) } == true
+                    pending.turnOwnerAtOffer?.let { it == app.outputHandoff.current() && app.settings.effectiveWatchSettings().liveEnabled(it.device) } == true
                 follow.reportUnspoken(callScope, pending.session, row, offered,
                     preserveUnconfirmed = !liveOff && !pending.rejected && meant in UNCONFIRMED_RETURN_ENDS,
                     transfer = transfer, dispatchPending = pending.dispatched.isEmpty())
@@ -3758,6 +3770,12 @@ class PhoneLiveVoiceController(private val app: PhoneApp) {
         val handed = c.inputHandedMs?.takeIf { started }
         if (c.rtpSent != null || handed != null) log.record(DiagCode.LIVE_RTP_SENT, from, n = c.rtpSent?.let { count(it) }, ms = handed)
         c.rtpReceived?.let { log.record(DiagCode.LIVE_RTP_RECEIVED, from, n = count(it)) }
+        // R41: a started Watch relay's own end boundary and packet flow, so a Phone-side end is never again only "failure, unknown".
+        c.relay?.takeIf { started }?.let { r ->
+            log.record(DiagCode.LIVE_RELAY_END, from, n = r.end, ms = r.endMs)
+            log.record(DiagCode.LIVE_RELAY_UP, from, n = count(r.upPackets), ms = r.upGapMs)
+            log.record(DiagCode.LIVE_RELAY_DOWN, from, n = count(r.downPackets), ms = r.downWriteMs)
+        }
     }
     private companion object {
         const val WATCH_WAKE_CATALOGUE_WAIT_MS = 60_000L

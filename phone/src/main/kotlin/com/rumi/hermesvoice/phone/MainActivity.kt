@@ -1,5 +1,7 @@
 package com.rumi.hermesvoice.phone
 
+import com.rumi.hermesvoice.core.headset.HeadsetText
+import com.rumi.hermesvoice.core.headset.VoiceOutput
 import android.Manifest
 import com.rumi.hermesvoice.core.notify.ReplyAlertContent
 import android.content.Intent
@@ -705,6 +707,8 @@ internal fun TalkBar(
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
             state.failure?.let { ActionFailure(it) }
+            if (state.voiceStatus == HeadsetText.OUTPUT_MISSING)
+                Text(tr(state.voiceStatus), style = MaterialTheme.typography.labelMedium, textAlign = TextAlign.Center)
             state.live.billingNotice?.let { notice ->
                 Text(tr(notice), style = MaterialTheme.typography.labelMedium, textAlign = TextAlign.Center,
                     modifier = Modifier.fillMaxWidth().padding(bottom = 6.dp).testTag("live_billing_notice"))
@@ -1488,22 +1492,38 @@ internal fun SettingsTab(state: PhoneUiState, model: PhoneViewModel, recognizerA
             onChange = model::setLateReplyLiveMic)
         LiveIdleRow(state.watch.liveIdleSeconds, model::setLiveIdleSeconds)
         SectionTitle("Spoken replies", SettingsHelp.spokenReplies())
+        var permissionRevision by remember { mutableStateOf(0) }
+        val bluetoothPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {
+            model.bluetoothPermissionChanged()
+            permissionRevision++
+        }
+        // Permission affects Bluetooth discovery and headset input. Other devices remain usable if it is denied.
+        fun requestBluetooth() {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                ContextCompat.checkSelfPermission(context, Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED) {
+                bluetoothPermission.launch(Manifest.permission.BLUETOOTH_CONNECT)
+            }
+        }
+        if (state.voiceOutput == VoiceOutput.Watch) DisposableEffect(model, context) {
+            val handle = runCatching { WatchPresence.watch(context, model::refreshWatchStatus) }.getOrNull()
+            model.refreshWatchStatus()
+            onDispose { runCatching { handle?.close() } }
+        }
+        androidx.compose.runtime.key(permissionRevision) {
+            val platform = remember(context) { AndroidOutputPicker(context) }
+            VoiceOutputMenu(state.voiceOutput, state.watch, model.outputs, state.watchReachable, platform) { choice ->
+                model.setVoiceOutput(choice)
+                if (choice.needsBluetooth) requestBluetooth()
+            }
+        }
         SwitchRow("Play first response", state.playFirst, onChange = model::setPlayFirst)
         SwitchRow("Play middle responses", state.playMiddle, onChange = model::setPlayMiddle)
         SwitchRow("Speak later replies", state.speakLater,
             tag = "speak_later_replies", help = SettingsHelp.laterReplies(state.laterReplyWindowMinutes), onChange = model::setSpeakLaterReplies)
         LaterReplyWindowRow(state, model)
-        // Android 12+ needs the Bluetooth permission before a Bluetooth headset can be found or its microphone used; the answer only
-        // decides the Bluetooth part (a denied permission is told when a recording falls back to the Phone microphone).
-        val bluetoothPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {
-            model.bluetoothPermissionChanged()
-        }
         SwitchRow("Use headset", state.useHeadset, tag = "use_headset", help = SettingsHelp.useHeadset(), onChange = { on ->
             model.setUseHeadset(on)
-            if (on && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
-                ContextCompat.checkSelfPermission(context, Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED) {
-                bluetoothPermission.launch(Manifest.permission.BLUETOOTH_CONNECT)
-            }
+            if (on) requestBluetooth()
         })
         state.headsetControl?.let {
             Text(tr(compactHeadsetControlLine(it)), style = MaterialTheme.typography.bodySmall, modifier = Modifier.testTag("headset_control_status"))

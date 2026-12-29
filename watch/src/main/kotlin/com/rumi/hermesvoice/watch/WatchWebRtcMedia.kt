@@ -36,10 +36,27 @@ interface WatchLiveMedia : AutoCloseable {
     fun dropMicrophone(){mute(true)}
     /** R32: the setup step [connect] last entered, when the adapter reports its own (the setup observation only). */
     val setupStep:WatchLiveSetupStep? get()=null
+    /** R41: the relay adapter's fixed, content-free counts for the call's one relay observation; null for an adapter without them. */
+    val relay:WatchRelayCounters? get()=null
+}
+
+/** R41: packets captured and the longest wait for one from the recorder, how many held a nonzero sample and their time at speech
+ *  energy, packets written to the Phone and the longest single write. Counts and durations only, never audio. */
+data class WatchRelayCounters(val captured:Long,val readWaitMs:Long,val nonzero:Long,val speechMs:Long,val written:Long,val writeMs:Long)
+
+/** Whether the Watch's OS default network can carry its own WebRTC media: validated internet that is not the Bluetooth proxy through the
+ *  Phone. Android reports that proxy as validated internet, but it is a loopback interface with no address of its own, so ICE has no local
+ *  candidate there and waits without ever failing. Read only: nothing is requested or bound. */
+internal fun directMediaNetwork(context: Context): Boolean {
+    val connectivity = context.getSystemService(android.net.ConnectivityManager::class.java) ?: return false
+    val capabilities = connectivity.activeNetwork?.let { connectivity.getNetworkCapabilities(it) } ?: return false
+    return capabilities.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+        capabilities.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_VALIDATED) &&
+        !capabilities.hasTransport(android.net.NetworkCapabilities.TRANSPORT_BLUETOOTH)
 }
 
 /** B (Watch-direct experiment): the Watch's own WebRTC peer for an ordinary Watch-origin call (Watch microphone and speaker through this
- *  audio device module) on the Watch's OS default internet route as Android chose it, including the Phone-proxied Bluetooth uplink. It never
+ *  audio device module) on the Watch's OS default internet route as Android chose it, when [directMediaNetwork] holds. It never
  *  requests or binds a network, holds no credential and makes no Phone audio; the Phone turns [connect]'s offer into the session. Chosen only
  *  by the Phone's direct open; NEVER a fallback for the paired relay, and a failure is never followed by one. */
 class WatchWebRtcMedia(private val context: Context, private val listenOnly: Boolean = false) : WatchLiveMedia {
@@ -106,12 +123,9 @@ class WatchWebRtcMedia(private val context: Context, private val listenOnly: Boo
         connectStep = WatchLiveSetupStep.DIRECT_NETWORK
         observation?.watchStep(WatchLiveSetupStep.DIRECT_NETWORK)
         check(!closed.get()); deliver = event
-        // The OS default network exactly as Android chose it (Bluetooth via the Phone, Wi-Fi or LTE: any transport), validated for internet.
-        // Nothing is requested or bound here; before this check passes no WebRTC, audio device module, microphone or offer exists.
-        val connectivity = context.getSystemService(android.net.ConnectivityManager::class.java)
-        val capabilities = connectivity?.activeNetwork?.let { connectivity.getNetworkCapabilities(it) }
-        check(capabilities != null && capabilities.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
-            capabilities.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_VALIDATED)) { "Watch has no validated default internet route" }
+        // Checked again at the open: the network may have changed since Start. Before this check passes no WebRTC, audio device module,
+        // microphone or offer exists.
+        check(directMediaNetwork(context)) { "Watch has no validated Wi-Fi or LTE internet route" }
         connectStep = WatchLiveSetupStep.DIRECT_PEER
         observation?.watchStep(WatchLiveSetupStep.DIRECT_PEER)
         PeerConnectionFactory.initialize(PeerConnectionFactory.InitializationOptions.builder(context.applicationContext)

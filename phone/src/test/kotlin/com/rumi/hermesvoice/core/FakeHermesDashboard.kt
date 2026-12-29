@@ -41,6 +41,8 @@ class FakeHermesDashboard : AutoCloseable {
      * is asserted through this list.
      */
     val rawPrompts: MutableList<Pair<String, String>> = CopyOnWriteArrayList()
+    /** Optional sender label on the stored user row only, as in a shared thread. */
+    @Volatile var storedPromptPrefix = ""
     val wsProtocolHeaders: MutableList<String> = CopyOnWriteArrayList()
     val wsPaths: MutableList<String> = CopyOnWriteArrayList()
 
@@ -983,7 +985,7 @@ class FakeHermesDashboard : AutoCloseable {
                     val liveRouting = isLiveRouting(rawPrompt)
                     if (liveRouting) liveRouterPrompts += stored to rawPrompt else { rawPrompts += stored to rawPrompt; prompts += stored to prompt }
                     consumedImages += stored to (queuedImages.remove(runtime) ?: mutableListOf())
-                    addMessage(stored, "user", rawPrompt)
+                    addMessage(stored, "user", storedPromptPrefix + rawPrompt)
                     timeline += "submit:$stored"
                     turnModels += stored to (runtimes[stored] ?: profileDefault)
                     val behavior = if (liveRouting) liveRouterBehavior else turnBehavior(stored)

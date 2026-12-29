@@ -4,6 +4,8 @@ import com.rumi.hermesvoice.core.audio.AudioInputVerdict
 
 import com.rumi.hermesvoice.core.auth.*
 import com.rumi.hermesvoice.core.headset.BluetoothHeadset.DeviceClass
+import com.rumi.hermesvoice.core.headset.VoiceOutput
+import com.rumi.hermesvoice.core.headset.outputKey
 import com.rumi.hermesvoice.core.headset.HeadsetPolicy
 import com.rumi.hermesvoice.core.headset.HeadsetText
 import com.rumi.hermesvoice.core.headset.PrivateAudioMonitor
@@ -17,6 +19,7 @@ import java.util.Collections
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
@@ -63,6 +66,8 @@ class VoiceTurnOrchestratorTest {
         }
     }
 
+    private var laterAnswer: String? = null
+
     private inner class ScriptedTurn(
         private val events: Channel<RecipientEvent>,
         override val submitStatus: String,
@@ -75,6 +80,11 @@ class VoiceTurnOrchestratorTest {
                     if (event is RecipientEvent.Complete) return@withTimeout
                 }
             }
+        }
+
+        override suspend fun collectLater(windowMs: Long, onLater: suspend (RecipientEvent.Complete) -> Unit): LaterEnd {
+            laterAnswer?.let { onLater(RecipientEvent.Complete(it, "complete")) }
+            return LaterEnd.RELEASED
         }
 
         override fun release() {}
@@ -133,6 +143,241 @@ class VoiceTurnOrchestratorTest {
     private suspend fun waitFor(what: String, condition: () -> Boolean) {
         withTimeout(5_000) { while (!condition()) delay(5) }
         assertTrue(what, condition())
+    }
+
+    @Test fun playbackChoicesApplyToEveryRoleFromBothOrigins() = runBlocking {
+        val devices = FakeDevices(listOf(Gear.speaker, Gear.bleSpeaker, Gear.a2dp))
+        val named = VoiceOutput.Device(Gear.bleSpeaker.outputKey())
+        for (origin in VoiceOrigin.values()) for (choice in listOf(VoiceOutput.None, VoiceOutput.Default, VoiceOutput.Phone,
+            VoiceOutput.Watch, VoiceOutput.Headset, named)) {
+            timeline.clear()
+            played.clear()
+            val finals = mutableListOf<com.rumi.hermesvoice.core.notify.FinalReply>()
+            val core = VoiceTurnOrchestrator(speech, conversations, inputGate = passThrough,
+                config = { VoiceTurnConfig("router_session", allowlist, ResponsePlaybackSettings(true,true)) }, listener = playedListener,
+                headset = HeadsetPolicy({ false }, devices) { choice }, privateSink = sinkFor(VoiceOrigin.PHONE),
+                watchTarget = { PlaybackTarget(VoiceOrigin.WATCH, sinkFor(VoiceOrigin.WATCH)) }, finalReply = { finals.add(it) })
+            assertTrue(core.run(request("choice", origin)) is VoiceTurnOutcome.Completed)
+            if (choice == VoiceOutput.None) {
+                assertTrue(timeline.none { it.startsWith("speak:") || it.startsWith("play:") })
+                assertFalse(finals.single().quiet)
+                assertFalse(finals.single().heard)
+                continue
+            }
+            val target = when (choice) {
+                VoiceOutput.Default -> origin
+                VoiceOutput.Watch -> VoiceOrigin.WATCH
+                else -> VoiceOrigin.PHONE
+            }
+            val endpoint = when (choice) {
+                VoiceOutput.Headset -> Gear.a2dp
+                VoiceOutput.Phone -> Gear.speaker
+                named -> Gear.bleSpeaker
+                else -> null
+            }
+            assertEquals(listOf(SpokenRole.ACK, SpokenRole.FIRST, SpokenRole.MIDDLE, SpokenRole.FINAL), played.map { it.role })
+            assertTrue(played.all { it.device == target && it.headset == endpoint })
+            assertEquals(endpoint == Gear.a2dp || endpoint == Gear.bleSpeaker, finals.single().quiet)
+        }
+    }
+
+    @Test fun aMissingTargetNeverSynthesizesAndReplayUnderNoneGivesAReason() = runBlocking {
+        var choice: VoiceOutput = VoiceOutput.Headset
+        val core = VoiceTurnOrchestrator(speech, conversations, inputGate = passThrough, laterScope = this,
+            config = { VoiceTurnConfig("router_session", allowlist, playback) },
+            headset = HeadsetPolicy({ true }, FakeDevices()) { choice }, privateSink = sinkFor(VoiceOrigin.PHONE))
+        for (missing in listOf(VoiceOutput.Headset, VoiceOutput.Watch, VoiceOutput.Device(Gear.a2dp.outputKey()))) {
+            choice = missing
+            val outcome = core.run(request(missing.encode(), VoiceOrigin.PHONE))
+            assertEquals(HeadsetText.OUTPUT_MISSING, (outcome as VoiceTurnOutcome.DeliveredResponseFailed).note)
+        }
+        choice = VoiceOutput.None
+        var note = ""
+        core.replayAudio(core.unplayedReplies.value.first().identity) { heard, reason -> assertFalse(heard); note = reason }
+        assertEquals(HeadsetText.PLAYBACK_OFF, note)
+        assertTrue(timeline.none { it.startsWith("speak:") || it.startsWith("play:") })
+    }
+
+    @Test fun mutingAnAcknowledgementStillDeliversAndStopsSynthesisOfTheAnswer() = runBlocking {
+        var choice: VoiceOutput = VoiceOutput.Phone
+        val core = VoiceTurnOrchestrator(speech, conversations, inputGate = passThrough,
+            config = { VoiceTurnConfig("router_session", allowlist, playback) },
+            headset = HeadsetPolicy({ true }, FakeDevices()) { choice },
+            privateSink = sinkFor(VoiceOrigin.PHONE, CompletableDeferred(), SpokenRole.ACK))
+        val turn = async { core.run(request("mute-ack", VoiceOrigin.WATCH)) }
+        waitFor("ack started") { timeline.any { it.startsWith("play:phone:ACK") } }
+        choice = VoiceOutput.None
+        core.onVoiceOutputChanged()
+        assertTrue(withTimeout(5000) { turn.await() } is VoiceTurnOutcome.Completed)
+        assertTrue(timeline.any { it.startsWith("stopped:ACK") })
+        assertEquals(1, timeline.count { it.startsWith("speak:") })
+    }
+
+    @Test fun mutingTypedAudioAndManualReplayStopsBothWithoutFallingBack() = runBlocking {
+        var choice: VoiceOutput = VoiceOutput.Headset
+        val core = VoiceTurnOrchestrator(speech, conversations, inputGate = passThrough, laterScope = this,
+            config = { VoiceTurnConfig("router_session", allowlist, playback) },
+            headset = HeadsetPolicy({ true }, FakeDevices(listOf(Gear.speaker, Gear.a2dp))) { choice },
+            privateSink = sinkFor(VoiceOrigin.PHONE),
+            watchTarget = { PlaybackTarget(VoiceOrigin.WATCH, sinkFor(VoiceOrigin.WATCH, CompletableDeferred(), SpokenRole.FINAL)) })
+        val typed = CompletableDeferred<Boolean>()
+        assertTrue(core.speakTypedFinal("typed", sinkFor(VoiceOrigin.PHONE, CompletableDeferred(), SpokenRole.FINAL), "answer") {
+                heard, _, _ -> typed.complete(heard)
+        })
+        waitFor("typed audio") { "play:phone:FINAL:answer" in timeline }
+        choice = VoiceOutput.None
+        core.onVoiceOutputChanged()
+        assertFalse(withTimeout(5000) { typed.await() })
+        choice = VoiceOutput.Watch
+        core.onVoiceOutputChanged()
+        val replay = CompletableDeferred<Boolean>()
+        assertTrue(core.replayAudio(core.unplayedReplies.value.single().identity) { heard, _ -> replay.complete(heard) })
+        waitFor("watch replay") { "play:watch:FINAL:answer" in timeline }
+        choice = VoiceOutput.None
+        core.onVoiceOutputChanged()
+        assertFalse(withTimeout(5000) { replay.await() })
+        assertEquals(2, timeline.count { it == "stopped:FINAL:answer" })
+    }
+
+    @Test fun aChangeWhilePlayingWithdrawsTheWatchAndNoneCannotResume() = runBlocking {
+        for (next in listOf(VoiceOutput.None, VoiceOutput.Phone)) {
+            timeline.clear()
+            var choice: VoiceOutput = VoiceOutput.Default
+            val core = VoiceTurnOrchestrator(speech, conversations, inputGate = passThrough,
+                config = { VoiceTurnConfig("router_session", allowlist, playback) },
+                headset = HeadsetPolicy({ false }, FakeDevices()) { choice }, privateSink = sinkFor(VoiceOrigin.PHONE))
+            val task = async { core.run(request("change", VoiceOrigin.WATCH, sinkFor(VoiceOrigin.WATCH, CompletableDeferred(), SpokenRole.FINAL))) }
+            waitFor("final begun") { "play:watch:FINAL:final" in timeline }
+            choice = next
+            core.onVoiceOutputChanged()
+            if (next == VoiceOutput.None) {
+                choice = VoiceOutput.Phone
+                core.onVoiceOutputChanged()
+            }
+            assertTrue(withTimeout(5000) { task.await() } is VoiceTurnOutcome.Completed)
+            assertTrue("stopped:FINAL:final" in timeline)
+            assertEquals(next == VoiceOutput.Phone, "play:phone:FINAL:final" in timeline)
+        }
+    }
+
+    @Test fun losingANamedOutputBeforeOrDuringAReplyNeverMovesIt() = runBlocking {
+        for (before in listOf(true, false)) {
+            timeline.clear()
+            val devices = FakeDevices(listOf(Gear.speaker, Gear.a2dp, Gear.wiredHeadset))
+            val core = VoiceTurnOrchestrator(speech, conversations, inputGate = passThrough,
+                config = { VoiceTurnConfig("router_session", allowlist, playback) },
+                headset = HeadsetPolicy({ true }, devices) { VoiceOutput.Device(Gear.a2dp.outputKey()) },
+                privateSink = PlaybackSink { _, cue ->
+                    assertEquals(Gear.a2dp, cue.headset)
+                    if (before || cue.role == SpokenRole.FINAL) devices.connect(Gear.wiredHeadset)
+                    if (cue.role == SpokenRole.FINAL) throw HermesPlaybackException(HeadsetText.PLAYBACK_LOST)
+                })
+            assertTrue(core.run(request("lost", VoiceOrigin.WATCH)) is VoiceTurnOutcome.DeliveredResponseFailed)
+            assertEquals(!before, "speak:final" in timeline)
+            assertTrue(timeline.none { it.startsWith("play:") })
+        }
+    }
+
+    @Test fun defaultWithoutAHeadsetKeepsTheSendersSinkAndOrdinaryReplyAlerts() = runBlocking {
+        for (enabled in listOf(true, false)) for (origin in VoiceOrigin.values()) {
+            played.clear()
+            val alerts = mutableListOf<com.rumi.hermesvoice.core.notify.FinalReply>()
+            val sink = sinkFor(origin)
+            val core = VoiceTurnOrchestrator(speech, conversations, inputGate = passThrough,
+                config = { VoiceTurnConfig("router_session", allowlist, playback) }, listener = playedListener,
+                headset = HeadsetPolicy({ enabled }, FakeDevices()), privateSink = PlaybackSink { _, _ -> error("wrong sink") },
+                finalReply = { alerts.add(it) })
+            assertTrue(core.run(request("default", origin, sink)) is VoiceTurnOutcome.Completed)
+            assertEquals(listOf(SpokenRole.ACK, SpokenRole.FINAL), played.map { it.role })
+            assertTrue(played.all { it.device == origin && it.headset == null })
+            assertTrue(alerts.single().sink === sink)
+            assertFalse(alerts.single().quiet)
+        }
+    }
+
+    @Test fun defaultChecksATypedAnswersHeadsetAfterThePhoneMicrophoneIsReleased() = runBlocking {
+        val devices = FakeDevices(listOf(Gear.a2dp))
+        val ownership = AudioOwnership()
+        val core = VoiceTurnOrchestrator(speech, conversations, inputGate = passThrough, laterScope = this,
+            config = { VoiceTurnConfig("router_session", allowlist, playback) }, ownership = ownership,
+            headset = HeadsetPolicy({ true }, devices), listener = playedListener)
+        val claim = ownership.claimMicrophone(VoiceOrigin.PHONE)
+        val done = CompletableDeferred<Boolean>()
+        try {
+            assertTrue(core.speakTypedFinal("waiting", sinkFor(VoiceOrigin.PHONE), "typed") { ok, _, _ -> done.complete(ok) })
+            devices.disconnectAll()
+            delay(100)
+            assertFalse(done.isCompleted)
+            assertTrue(timeline.isEmpty())
+            devices.connect(Gear.wiredHeadphones)
+        } finally { claim.release() }
+        assertTrue(withTimeout(5000) { done.await() })
+        assertEquals(Gear.wiredHeadphones, played.single().headset)
+    }
+
+    @Test fun followupsWaitForThePlaybackDevicesMicrophoneOnly() = runBlocking {
+        val ownership = AudioOwnership()
+        for (choice in listOf(VoiceOutput.Phone, VoiceOutput.Watch)) {
+            val output = if (choice == VoiceOutput.Phone) VoiceOrigin.PHONE else VoiceOrigin.WATCH
+            val origin = VoiceOrigin.values().single { it != output }
+            val core = VoiceTurnOrchestrator(speech, conversations, inputGate = passThrough, ownership = ownership,
+                config = { VoiceTurnConfig("router_session", allowlist, playback) },
+                headset = HeadsetPolicy({ false }, FakeDevices()) { choice }, privateSink = sinkFor(VoiceOrigin.PHONE),
+                watchTarget = { PlaybackTarget(VoiceOrigin.WATCH, sinkFor(VoiceOrigin.WATCH)) })
+            val target = PlaybackTarget(origin, sinkFor(origin))
+            val blocked = ownership.claimMicrophone(output)
+            try {
+                assertFalse(core.speakFollowup(target, "session", 1, "blocked", startWithinMs = 50L, ownReply = true))
+            } finally { blocked.release() }
+            val other = ownership.claimMicrophone(origin)
+            try {
+                assertTrue(core.speakFollowup(target, "session", 2, "allowed", startWithinMs = 1000L, ownReply = true))
+            } finally { other.release() }
+            assertTrue("play:${output.name.lowercase()}:FINAL:allowed" in timeline)
+        }
+        assertFalse("speak:blocked" in timeline)
+    }
+
+    @Test fun laterArrivalsUseTheOutputOnlyWhenConsentedAndAvailable() = runBlocking {
+        laterAnswer = "later"
+        val devices = FakeDevices(listOf(Gear.speaker, Gear.a2dp))
+        for (enabled in listOf(true, false)) for (optedIn in listOf(true, false)) {
+            for (choice in listOf(VoiceOutput.None, VoiceOutput.Phone, VoiceOutput.Watch, VoiceOutput.Headset,
+                    VoiceOutput.Device(Gear.a2dp.outputKey()), VoiceOutput.Device(Gear.bleSpeaker.outputKey()))) {
+                played.clear()
+                timeline.clear()
+                coroutineScope {
+                    val core = VoiceTurnOrchestrator(speech, conversations, inputGate = passThrough,
+                        config = { VoiceTurnConfig("router_session", allowlist, playback) }, laterScope = this,
+                        listener = playedListener, laterEnabled = { optedIn },
+                        headset = HeadsetPolicy({ enabled }, devices) { choice }, privateSink = sinkFor(VoiceOrigin.PHONE),
+                        watchTarget = { PlaybackTarget(VoiceOrigin.WATCH, sinkFor(VoiceOrigin.WATCH)) })
+                    core.run(request("later", VoiceOrigin.WATCH))
+                }
+                val heard = when (choice) {
+                    VoiceOutput.None, VoiceOutput.Device(Gear.bleSpeaker.outputKey()) -> false
+                    VoiceOutput.Phone, VoiceOutput.Watch -> optedIn
+                    else -> enabled || optedIn
+                }
+                assertEquals(heard, "speak:later" in timeline)
+                val later = played.filter { it.later }
+                assertEquals(if (heard) 1 else 0, later.size)
+                if (heard) assertEquals(if (choice == VoiceOutput.Watch) VoiceOrigin.WATCH else VoiceOrigin.PHONE, later.single().device)
+            }
+        }
+    }
+
+    @Test fun selectingAnOutputDoesNotByItselfSpeakTypedOrLaterReplies() = runBlocking {
+        val devices = FakeDevices(listOf(Gear.speaker, Gear.a2dp))
+        for (choice in listOf(VoiceOutput.None, VoiceOutput.Phone, VoiceOutput.Watch, VoiceOutput.Headset, VoiceOutput.Device(Gear.a2dp.outputKey()))) {
+            val core = VoiceTurnOrchestrator(speech, conversations, inputGate = passThrough, laterScope = this,
+                config = { VoiceTurnConfig("router_session", allowlist, playback) },
+                headset = HeadsetPolicy({ false }, devices) { choice }, privateSink = sinkFor(VoiceOrigin.PHONE))
+            val target = PlaybackTarget(VoiceOrigin.PHONE, sinkFor(VoiceOrigin.PHONE))
+            assertFalse(core.speakTypedFinal("typed", target.sink, "typed") { _, _, _ -> error("unexpected") })
+            assertFalse(core.speakFollowup(target, "session", 1L, "later"))
+        }
+        assertTrue(timeline.isEmpty())
     }
 
     @Test fun aDuplicateOwnFinalStillHandsOffCanonicalCustody() = runBlocking {

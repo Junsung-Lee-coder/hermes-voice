@@ -138,6 +138,7 @@ class R10WatchMediaActualClassRoboTest {
         val network=mockk<Network>();val caps=mockk<NetworkCapabilities>()
         every{connectivity.activeNetwork}returns network;every{connectivity.getNetworkCapabilities(any())}returns caps
         every{caps.hasCapability(any())}returns true
+        every{caps.hasTransport(any())}answers{firstArg<Int>()==NetworkCapabilities.TRANSPORT_WIFI}
         mockkStatic(PeerConnectionFactory::class);mockkStatic(JavaAudioDeviceModule::class)
         every{PeerConnectionFactory.initialize(any())}just Runs
         module=mockk(relaxed=true);builder=mockk(relaxed=true);track=mockk(relaxed=true)

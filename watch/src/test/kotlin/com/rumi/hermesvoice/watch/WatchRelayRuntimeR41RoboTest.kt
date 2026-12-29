@@ -31,20 +31,21 @@ import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
 /**
- * R40: the real default Watch media (WatchChannelMedia: AudioRecord -> bounded queue -> the R39 whole-frame writer -> Wear stream;
- * Wear stream -> downlink reader -> AudioTrack) in sustained full duplex with the Phone over ONE shared link ([R40Link], a prospective
- * envelope, not a measured link speed). Platform doubles only, all on the link's own clock ([R40Link.time], real time without the pauses
- * of the test machine): the recorder produces 2 * rate bytes a second at the rate
- * the production asked for (READ_BLOCKING returns when the bytes exist); the player drains 2 * rate bytes a second from the buffer it
- * was built with and, like a WRITE_NON_BLOCKING AudioTrack, accepts no more than its free space. Its fill counts each frame from its
- * crossing of the link; how soon the Watch then hands it over is measured apart ([handover]). The Phone side decodes every uplink
- * byte with the real codec and writes 48 kHz mono 10 ms provider frames, each when due, through its own 32-frame bounded queue with the
- * field-by-field codec writer (WatchLiveTransport); an overflow there is the Phone's "Watch output congested" end.
+ * R41: the real default Watch media (WatchChannelMedia: AudioRecord -> bounded queue -> the R39 whole-packet writer -> Wear stream;
+ * Wear stream -> downlink reader -> AudioTrack) in sustained full duplex with the Phone over ONE shared link ([R40Link]) at a
+ * prospective constrained envelope (32 kB/s shared; R40 needed 132.2 kB/s), never a measured Wear link. Platform doubles only: the
+ * recorder produces 2 * rate bytes a second at the rate the production asked for; the player's platform minimum is 40 ms
+ * at whatever rate it is built for, it drains 2 * rate bytes a second and, like a WRITE_NON_BLOCKING AudioTrack, accepts no more than
+ * its free space. All run on the link's own clock ([R40Link.time], real time without the pauses of the test machine); the player's fill
+ * counts each packet from its crossing of the link, and how soon the Watch then hands it over is measured apart ([handover]). The Phone
+ * side writes each downlink packet when due with the shared codec through its own 320 ms bounded queue (an
+ * overflow there is the Phone's "Watch output congested" end) and reads the uplink with the same codec. What either end can carry of a
+ * packet is the shared codec's own decoding of it ([heard]), whatever the release's wire is.
  */
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34])
 @LooperMode(LooperMode.Mode.PAUSED)
-class WatchDuplexRelayR40RoboTest {
+class WatchRelayRuntimeR41RoboTest {
     private class Setup(message: String) : IllegalStateException(message)
     private lateinit var app: WatchApp
     private lateinit var media: WatchChannelMedia
@@ -63,6 +64,10 @@ class WatchDuplexRelayR40RoboTest {
     /** From each frame's crossing of the link to its write to the player, guarded by rendered. */
     private val handover = ArrayList<Long>()
 
+    private val downBytes = WatchRelayAudio.DOWNLINK_FRAME_BYTES
+    private val downNs = downBytes / 2 * 1_000_000_000L / WatchRelayAudio.DOWNLINK_RATE
+    private val downMs = downNs / 1_000_000
+
     private fun idle() = shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(50))
     private fun await(seconds: Long = 5, done: () -> Boolean): Boolean { val end = System.nanoTime() + seconds * 1_000_000_000; while (System.nanoTime() < end) { idle(); if (done()) return true; Thread.sleep(10) }; return done() }
     private fun now() = link!!.time
@@ -74,12 +79,20 @@ class WatchDuplexRelayR40RoboTest {
     /** A distinct, never-zero PCM16 sample per (stream, index): a hole, repeat or reorder cannot match. */
     private fun sample(stream: Int, s: Long): Int = ((((s + stream * 1_000_003L) * -7046029254386353131L) ushr 49).toInt() and 0x7fff).coerceAtLeast(1)
     private fun pcm(stream: Int, first: Long, bytes: Int) = ByteArray(bytes).also { b -> for (i in 0 until bytes / 2) { val v = sample(stream, first + i); b[2 * i] = v.toByte(); b[2 * i + 1] = (v ushr 8).toByte() } }
-    private fun downPcm(j: Int) = pcm(100, j * 480L, 960)
-    private fun downFrame(j: Int) = ByteArrayOutputStream().also { WatchRelayAudio.write(DataOutputStream(it), WatchRelayAudio.DOWNLINK, LivePcmFrame(j + 1L, 48000, 1, downPcm(j))) }.toByteArray()
+    private fun encode(direction: Int, frame: LivePcmFrame) = ByteArrayOutputStream().also { WatchRelayAudio.write(DataOutputStream(it), direction, frame) }.toByteArray()
+    /** The shared codec's own decoding of [frame]: what the far end can carry of it. */
+    private fun heard(direction: Int, frame: LivePcmFrame) = WatchRelayAudio.read(DataInputStream(ByteArrayInputStream(encode(direction, frame))), direction).pcm
+    private fun downPcm(j: Int) = pcm(100, j.toLong() * (downBytes / 2), downBytes)
+    private fun downPacket(j: Int) = LivePcmFrame(j + 1L, WatchRelayAudio.DOWNLINK_RATE, 1, downPcm(j))
+    private fun downFrame(j: Int) = encode(WatchRelayAudio.DOWNLINK, downPacket(j))
+    private val decodedDown = HashMap<Int, ByteArray>()
+    private fun downHeard(j: Int) = decodedDown.getOrPut(j) { heard(WatchRelayAudio.DOWNLINK, downPacket(j)) }
+    private fun upHeard(recording: Int, i: Int) = heard(WatchRelayAudio.UPLINK, LivePcmFrame(i + 1L, WatchRelayAudio.UPLINK_RATE, 1,
+        pcm(10 + recording, i.toLong() * WatchRelayAudio.FRAME_BYTES / 2, WatchRelayAudio.FRAME_BYTES)))
     private fun concat(parts: List<ByteArray>) = ByteArrayOutputStream().also { o -> parts.forEach { o.write(it) } }.toByteArray()
     private fun played() = synchronized(rendered) { rendered.toByteArray() }
     private fun lateHandovers() = synchronized(rendered) { handover.count { it > 80_000_000L } }
-    private fun account(name: String, vararg pairs: Pair<String, Any?>) = println("R40-ACCOUNT " + JSONObject().put("test", name).apply { pairs.forEach { (k, v) -> put(k, v) } })
+    private fun account(name: String, vararg pairs: Pair<String, Any?>) = println("R41-ACCOUNT " + JSONObject().put("test", name).apply { pairs.forEach { (k, v) -> put(k, v) } })
     private fun rate() = captureFormat!!.sampleRate
     private fun packetNs() = WatchRelayAudio.FRAME_BYTES / 2 * 1_000_000_000L / rate()
 
@@ -104,7 +117,7 @@ class WatchDuplexRelayR40RoboTest {
         every { anyConstructed<AudioRecord.Builder>().build() } returns record
         every { record.state } returns AudioRecord.STATE_INITIALIZED
         every { record.recordingState } returns AudioRecord.RECORDSTATE_RECORDING
-        every { record.audioSessionId } returns 40
+        every { record.audioSessionId } returns 41
         every { record.startRecording() } answers { stopped = false; recordings++; recordBase = recorded.get(); recordStart = now(); Unit }
         every { record.read(any<ByteArray>(), any(), any(), any()) } answers {
             if (stopped) return@answers AudioRecord.ERROR_INVALID_OPERATION
@@ -116,7 +129,7 @@ class WatchDuplexRelayR40RoboTest {
         }
         every { record.stop() } answers { stopped = true; Unit }
         every { record.release() } answers { released.incrementAndGet(); Unit }
-        mockkStatic(AudioTrack::class); every { AudioTrack.getMinBufferSize(any(), any(), any()) } returns 3840
+        mockkStatic(AudioTrack::class); every { AudioTrack.getMinBufferSize(any(), any(), any()) } answers { firstArg<Int>() / 25 * 2 } // 40 ms of mono PCM16
         mockkConstructor(AudioTrack.Builder::class); player = mockk(relaxed = true)
         every { anyConstructed<AudioTrack.Builder>().setAudioAttributes(any()) } answers { self as AudioTrack.Builder }
         every { anyConstructed<AudioTrack.Builder>().setAudioFormat(any()) } answers { playerFormat = firstArg(); self as AudioTrack.Builder }
@@ -151,60 +164,62 @@ class WatchDuplexRelayR40RoboTest {
     private inner class Phone(val provider: Boolean = true) {
         val uplink = ConcurrentLinkedQueue<LivePcmFrame>(); val fed = AtomicInteger(); val sent = AtomicInteger()
         @Volatile var congested = false; @Volatile var running = true
-        private val queue = ArrayBlockingQueue<LivePcmFrame>(32)
+        private val queue = ArrayBlockingQueue<LivePcmFrame>((320_000_000L / downNs).toInt())
         fun run(): Phone {
             stops += { running = false }
-            thread("r40-phone-up") { val input = DataInputStream(link!!.up.input); try { while (running) uplink += WatchRelayAudio.read(input, WatchRelayAudio.UPLINK) } catch (_: IOException) {} }
+            thread("r41-phone-up") { val input = DataInputStream(link!!.up.input); try { while (running) uplink += WatchRelayAudio.read(input, WatchRelayAudio.UPLINK) } catch (_: IOException) {} }
             if (!provider) return this
             val t0 = now()
             link!!.behind = { running && queue.isNotEmpty() && link!!.down.hasSpace() }
-            link!!.tick = { time -> while (running && !congested && t0 + fed.get() * 10_000_000L <= time) { val j = fed.get()
-                if (queue.offer(LivePcmFrame(j + 1L, 48000, 1, downPcm(j)))) fed.incrementAndGet() else congested = true } }
-            thread("r40-phone-down") { val out = DataOutputStream(link!!.down.output)
+            link!!.tick = { time -> while (running && !congested && t0 + fed.get() * downNs <= time) {
+                if (queue.offer(downPacket(fed.get()))) fed.incrementAndGet() else congested = true } }
+            thread("r41-phone-down") { val out = DataOutputStream(link!!.down.output)
                 try { while (running) { val f = queue.poll(20, TimeUnit.MILLISECONDS) ?: continue; WatchRelayAudio.write(out, WatchRelayAudio.DOWNLINK, f); sent.incrementAndGet() } } catch (_: IOException) {} }
             return this
         }
     }
-    /** Packets of one capture epoch: contiguous counters from 1, the recorder's exact bytes in order, the recorded format. */
+    /** Packets of one capture epoch: contiguous counters from 1, the recorder's bytes as the codec carries them, in order. */
     private fun assertExactUplink(frames: List<LivePcmFrame>, epoch: Long, recording: Int) {
         frames.forEachIndexed { i, f ->
             assertEquals("capture epoch", epoch, WatchRelayAudio.captureEpoch(f.sequence)); assertEquals("no sequence hole", i + 1L, WatchRelayAudio.counter(f.sequence))
             assertEquals(rate(), f.sampleRate); assertEquals(1, f.channels)
-            assertArrayEquals("exact microphone PCM, packet ${i + 1}", pcm(10 + recording, i.toLong() * WatchRelayAudio.FRAME_BYTES / 2, WatchRelayAudio.FRAME_BYTES), f.pcm)
+            assertArrayEquals("exact microphone audio, packet ${i + 1}", upHeard(recording, i), f.pcm)
         }
     }
-    private fun assertExactRendered(bytes: ByteArray) = assertArrayEquals("exact provider PCM rendered in order", concat((0..bytes.size / 960).map { downPcm(it) }).copyOf(bytes.size), bytes)
+    private fun assertExactRendered(bytes: ByteArray) = assertArrayEquals("exact provider audio rendered in order", concat((0..bytes.size / downBytes).map { downHeard(it) }).copyOf(bytes.size), bytes)
     private fun duplex(name: String, bytesPerSecond: Long): Triple<Long, Phone, Boolean> {
         connect(bytesPerSecond); val phone = Phone().run(); val began = now()
         elapse(RUN_MS) { failures.get() > 0 || phone.congested }
         val ranMs = (now() - began) / 1_000_000; val congested = phone.congested; val loss = media.lossStep
         phone.running = false; media.close(); idle()
         val l = link!!; val read = (recorded.get() - recordBase)
-        account(name, "envelope_bytes_per_s" to bytesPerSecond, "ran_ms" to ranMs, "capture_rate" to rate(), "packet_bytes" to WatchRelayAudio.FRAME_BYTES,
+        account(name, "envelope_bytes_per_s" to bytesPerSecond, "ran_ms" to ranMs, "capture_rate" to rate(), "packet_pcm_bytes" to WatchRelayAudio.FRAME_BYTES,
+            "player_rate" to playerFormat?.sampleRate, "player_buffer_bytes" to playerBuffer,
             "recorded_bytes" to read, "up_write_calls" to l.up.calls.get(), "up_bytes_written" to l.up.written.get(), "up_bytes_crossed" to l.up.crossed.get(),
-            "up_packets_decoded" to phone.uplink.size, "provider_frames" to phone.fed.get(), "down_frames_written" to phone.sent.get(),
+            "up_packets_decoded" to phone.uplink.size, "provider_packets" to phone.fed.get(), "down_packets_written" to phone.sent.get(),
             "down_write_calls" to l.down.calls.get(), "down_bytes_crossed" to l.down.crossed.get(), "rendered_bytes" to played().size,
             "handover_over_80ms" to lateHandovers(), "watch_loss" to loss?.name, "phone_downlink_congested" to congested)
         return Triple(ranMs, phone, congested)
     }
 
-    // ── sustained full duplex at the prospective envelope ────────────────────────────────────────────────────────
+    // ── sustained full duplex at a constrained shared envelope ──────────────────────────────────────────────────
 
-    @Test fun W01_sustainedDuplexAtTheEnvelopeKeepsTheWatchQueueBoundedAndEverySampleInOrderBothWays() {
-        val (ranMs, phone, congested) = duplex("W01", ENVELOPE)
-        assertEquals("no Watch loss at the envelope (n44 is CAPTURE_OVERFLOW)", null, media.lossStep)
-        assertFalse("the Phone's 32-frame downlink queue never overflowed", congested); assertEquals(0, failures.get())
+    @Test fun V01_atAConstrainedSharedEnvelopeTheWatchQueueStaysBoundedAndEverySampleArrivesInOrderBothWays() {
+        val (ranMs, phone, congested) = duplex("V01", ENVELOPE)
+        assertEquals("no Watch loss at the constrained envelope (n44 is CAPTURE_OVERFLOW)", null, media.lossStep)
+        assertFalse("the Phone's 320 ms downlink queue never overflowed", congested); assertEquals(0, failures.get())
         assertTrue("thread errors: ${errors.toList()}", errors.isEmpty())
         val frames = phone.uplink.toList(); assertExactUplink(frames, 0, 1)
         assertTrue("sustained uplink: ${frames.size} packets in $ranMs ms", frames.size >= ranMs * 1_000_000 / packetNs() * 85 / 100)
         val bytes = played(); assertExactRendered(bytes)
-        assertTrue("sustained downlink: ${bytes.size / 960} frames rendered in $ranMs ms", bytes.size / 960 >= ranMs / 10 * 85 / 100)
-        assertTrue("the Watch hands frames over within the player's 80 ms: ${lateHandovers()} of ${bytes.size / 960} were later", lateHandovers() <= bytes.size / 960 / 10)
-        assertTrue("only the bounded queue is in flight: ${phone.fed.get()} fed, ${bytes.size / 960} rendered", phone.fed.get() - bytes.size / 960 <= 34)
+        assertTrue("sustained downlink: ${bytes.size / downBytes} packets rendered in $ranMs ms", bytes.size / downBytes >= ranMs * 1_000_000 / downNs * 85 / 100)
+        assertTrue("the Watch hands packets over within the player's 80 ms: ${lateHandovers()} of ${bytes.size / downBytes} were later", lateHandovers() <= bytes.size / downBytes / 10)
+        val inFlightMs = (phone.fed.get() - bytes.size / downBytes) * downMs
+        assertTrue("only the bounded queue is in flight: ${phone.fed.get()} fed, ${bytes.size / downBytes} rendered ($inFlightMs ms)", inFlightMs <= 600)
     }
 
-    @Test fun W02_belowTheDuplexDemandTheCallEndsExplicitlyWithEveryDeliveredSampleExact() {
-        val (_, phone, congested) = duplex("W02", BELOW)
+    @Test fun V02_belowTheDuplexDemandTheCallEndsExplicitlyWithEveryDeliveredSampleExact() {
+        val (_, phone, congested) = duplex("V02", BELOW)
         assertTrue("a link below the duplex demand ends explicitly: Watch n44 or the Phone's downlink congestion (${media.lossStep})",
             congested || media.lossStep == WatchLiveSetupStep.CAPTURE_OVERFLOW)
         assertTrue("thread errors: ${errors.toList()}", errors.isEmpty())
@@ -213,65 +228,79 @@ class WatchDuplexRelayR40RoboTest {
 
     // ── formats and bounds ───────────────────────────────────────────────────────────────────────────────────────
 
-    @Test fun W03_theWatchRecordsSpeechGrade16kHzMonoIn20msPacketsAndPlaysThe48kHzDownlinkUnchanged() {
+    @Test fun V03_theWatchRecordsAndPlaysSpeechGrade16kHzMonoIn20msPacketsOnTheR41Wire() {
         connect(FAST); val phone = Phone().run()
-        assertTrue("duplex frames flowed", await { phone.uplink.size >= 5 && played().size >= 5 * 960 })
+        assertTrue("duplex packets flowed", await { phone.uplink.size >= 5 && played().size >= 5 * downBytes })
         val f = captureFormat!!
         assertEquals("AudioRecord at the speech-grade rate", 16000, f.sampleRate)
         assertEquals(AudioFormat.CHANNEL_IN_MONO, f.channelMask); assertEquals(AudioFormat.ENCODING_PCM_16BIT, f.encoding)
         val up = phone.uplink.first(); assertEquals("uplink header rate", 16000, up.sampleRate); assertEquals("a 20 ms packet", 640, up.pcm.size)
         assertEquals("the recorder buffer is still 40 ms of audio", 40, recorderBuffer * 1000 / (2 * f.sampleRate))
         assertEquals("one offer naming the current wire", listOf(WatchRelayAudio.OFFER), offers.toList())
-        assertNotEquals("not the raw 48 kHz relay", "phone-relay/pcm16/48000/mono", offers.single())
-        val p = playerFormat!!; assertEquals(48000, p.sampleRate); assertEquals(AudioFormat.CHANNEL_OUT_MONO, p.channelMask)
-        assertEquals("the player buffer is unchanged: 80 ms", 7680, playerBuffer)
+        assertNotEquals("not the R40 PCM relay", WATCH40_OFFER, offers.single()); assertNotEquals("not the raw 48 kHz relay", "phone-relay/pcm16/48000/mono", offers.single())
+        val p = playerFormat!!; assertEquals("the Watch plays the 16 kHz relay itself", 16000, p.sampleRate); assertEquals(AudioFormat.CHANNEL_OUT_MONO, p.channelMask)
+        assertEquals("the player buffer is twice the platform minimum: 80 ms", 80, playerBuffer * 1000 / (2 * p.sampleRate))
         assertEquals(null, media.lossStep)
     }
 
-    @Test fun W04_aStalledLinkEndsTheCallWithin320msOfQueuedAudioAsBefore() {
+    @Test fun V04_aStalledLinkEndsTheCallWithin320msOfQueuedAudioAsBefore() {
         connect(FAST, held = true) // the link is stalled before the first packet
         assertTrue("the call ends on the full queue", await { failures.get() == 1 })
         assertEquals(WatchLiveSetupStep.CAPTURE_OVERFLOW, media.lossStep)
-        val readMs = (recorded.get() - recordBase) * 1000 / (2 * rate()); val packetMs = packetNs() / 1_000_000; val bufferMs = 2048L * 1000 / (2 * rate())
-        assertTrue("bounded latency: $readMs ms read before the end (queue 320 ms + 2 packets + the link's send buffer)", readMs <= 320 + 2 * packetMs + bufferMs + 10)
+        val readMs = (recorded.get() - recordBase) * 1000 / (2 * rate()); val packetMs = packetNs() / 1_000_000
+        // The link's 2048-byte send buffer holds whole wire packets of whatever size the codec writes (R41: 192 bytes, 20 ms each).
+        val wire = encode(WatchRelayAudio.UPLINK, LivePcmFrame(1, WatchRelayAudio.UPLINK_RATE, 1, ByteArray(WatchRelayAudio.FRAME_BYTES))).size
+        val bufferMs = (2048L + wire - 1) / wire * packetMs
+        assertTrue("bounded latency: $readMs ms read before the end (queue 320 ms + 2 packets + the link's send buffer, $bufferMs ms)", readMs <= 320 + 2 * packetMs + bufferMs + 10)
         assertTrue(await { released.get() >= 1 }); assertEquals(false, microphone.last())
     }
 
-    // ── downlink partial, burst and EOF ──────────────────────────────────────────────────────────────────────────
+    // ── downlink partial, burst, EOF and an earlier wire ─────────────────────────────────────────────────────────
 
-    @Test fun W05_downlinkBytesSplitAnywhereAndABurstWithinThePlayerBufferRenderExactlyInOrder() {
+    @Test fun V05_downlinkBytesSplitAnywhereAndABurstWithinThePlayerBufferRenderExactlyInOrder() {
         connect(FAST); Phone(provider = false).run(); val out = link!!.down.output
-        out.write(concat((0 until 6).map { downFrame(it) })); out.flush() // 60 ms at once, inside the 80 ms player buffer
-        assertTrue("the burst rendered", await { played().size >= 6 * 960 })
+        val n = (60 / downMs).toInt() // 60 ms at once, inside the 80 ms player buffer
+        out.write(concat((0 until n).map { downFrame(it) })); out.flush()
+        assertTrue("the burst rendered", await { played().size >= n * downBytes })
         elapse(80) { false }
-        val split = concat((6 until 12).map { downFrame(it) }); var at = 0
+        val split = concat((n until 2 * n).map { downFrame(it) }); var at = 0
         while (at < split.size) { val len = minOf(5, split.size - at); out.write(split, at, len); at += len }
         out.flush()
-        assertTrue("the split frames rendered", await { played().size >= 12 * 960 })
-        assertArrayEquals(concat((0 until 12).map { downPcm(it) }), played())
+        assertTrue("the split packets rendered", await { played().size >= 2 * n * downBytes })
+        assertArrayEquals(concat((0 until 2 * n).map { downHeard(it) }), played())
         assertEquals(null, media.lossStep); assertEquals(0, failures.get())
     }
 
-    @Test fun W06_aDownlinkBurstBeyondThePlayerBufferEndsTheCallExplicitlyNeverDroppingSilently() {
+    @Test fun V06_aDownlinkBurstBeyondThePlayerBufferEndsTheCallExplicitlyNeverDroppingSilently() {
         connect(FAST); Phone(provider = false).run()
-        link!!.down.output.write(concat((0 until 12).map { downFrame(it) })) // 120 ms at once, beyond the 80 ms player buffer
+        val n = (120 / downMs).toInt() // 120 ms at once, beyond the 80 ms player buffer
+        link!!.down.output.write(concat((0 until n).map { downFrame(it) }))
         assertTrue("the call ends", await { failures.get() == 1 })
         assertEquals(WatchLiveSetupStep.OUTPUT_PLAYBACK, media.lossStep)
-        val bytes = played(); assertTrue(bytes.size < 12 * 960); assertExactRendered(bytes)
+        val bytes = played(); assertTrue(bytes.size < n * downBytes); assertExactRendered(bytes)
     }
 
-    @Test fun W07_aDownlinkEndingMidFrameEndsTheCallAndRendersNoPartialFrame() {
+    @Test fun V07_aDownlinkEndingMidPacketEndsTheCallAndRendersNoPartialPacket() {
         connect(FAST); Phone(provider = false).run(); val out = link!!.down.output
-        out.write(downFrame(0)); out.write(downFrame(1)); val cut = downFrame(2); out.write(cut, 0, 28 + 480); out.flush()
-        assertTrue(await { played().size >= 2 * 960 }); Thread.sleep(100); link!!.down.close()
+        out.write(downFrame(0)); out.write(downFrame(1)); val cut = downFrame(2); out.write(cut, 0, 28 + (cut.size - 28) / 2); out.flush()
+        assertTrue(await { played().size >= 2 * downBytes }); Thread.sleep(100); link!!.down.close()
         assertTrue("EOF ends the call", await { failures.get() == 1 })
         assertEquals(WatchLiveSetupStep.RELAY_DOWNLINK, media.lossStep)
-        assertArrayEquals("exactly the two whole frames", concat(listOf(downPcm(0), downPcm(1))), played())
+        assertArrayEquals("exactly the two whole packets", concat(listOf(downHeard(0), downHeard(1))), played())
+    }
+
+    @Test fun V08_anR40PcmDownlinkFrameIsRefusedAndNeverPlayed() {
+        connect(FAST); Phone(provider = false).run()
+        val r40 = ByteArrayOutputStream().also { DataOutputStream(it).apply { writeInt(R40_MAGIC); writeInt(WatchRelayAudio.DOWNLINK); writeLong(1); writeInt(48000); writeInt(1); writeInt(960); write(pcm(100, 0, 960)) } }.toByteArray()
+        link!!.down.output.write(r40); link!!.down.output.flush()
+        assertTrue("an earlier wire's frame ends the call, never read as audio", await { failures.get() == 1 })
+        assertEquals(WatchLiveSetupStep.RELAY_DOWNLINK, media.lossStep)
+        assertEquals("nothing of it reached the speaker", 0, played().size)
     }
 
     // ── Stop during duplex ───────────────────────────────────────────────────────────────────────────────────────
 
-    @Test fun W08_stopDuringSustainedDuplexWritesAndRendersNothingMoreAndReleasesTheDevices() {
+    @Test fun V09_stopDuringSustainedDuplexWritesAndRendersNothingMoreAndReleasesTheDevices() {
         connect(ENVELOPE); val phone = Phone().run(); elapse(1_000) { failures.get() > 0 }
         assertTrue("duplex flowed", phone.uplink.isNotEmpty() && played().isNotEmpty())
         assertEquals("the call is still up when Stop comes", null, media.lossStep)
@@ -286,11 +315,14 @@ class WatchDuplexRelayR40RoboTest {
     }
 
     companion object {
-        /** Prospective envelope: one link sharing 160 kB/s across both directions (R40 duplex demand 132.2 kB/s; T39 197.6 kB/s). */
-        const val ENVELOPE = 160_000L
-        /** Below the R40 duplex demand. */
-        const val BELOW = 110_000L
+        /** Prospective constrained envelope: one link sharing 32 kB/s across both directions (R40 duplex demand 132.2 kB/s). */
+        const val ENVELOPE = 32_000L
+        /** Below any 20 ms duplex speech relay this release could carry with its headers. */
+        const val BELOW = 12_000L
         const val FAST = 20_000_000L
         const val RUN_MS = 6_000L
+        /** The R40 pair's wire, which an R41 Watch must not offer or read. */
+        const val WATCH40_OFFER = "phone-relay/pcm16/up16000-20ms/down48000/mono"
+        const val R40_MAGIC = 0x48565233
     }
 }

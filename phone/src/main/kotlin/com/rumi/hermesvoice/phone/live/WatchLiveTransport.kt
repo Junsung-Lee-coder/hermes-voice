@@ -74,7 +74,7 @@ internal class WatchLiveTransport(
             waitingInputAdmission=false
             check(androidx.core.content.ContextCompat.checkSelfPermission(app,android.Manifest.permission.RECORD_AUDIO)==android.content.pm.PackageManager.PERMISSION_GRANTED){"Phone microphone permission unavailable"}
             val bound=privateBinding?:error("Headset input unavailable")
-            check(app.headset.output()?.belongsTo(bound)==true){"Headset input unavailable"}
+            check(app.headset.route().privateEndpoint?.belongsTo(bound)==true){"Headset input unavailable"}
             val target=LiveCaptureInput.headset(app)?:error("Headset input unavailable")
             check(!app.manualCapture.busy)
             phoneMic=app.phoneMic.takeManual()?:error("Phone microphone busy")
@@ -106,9 +106,25 @@ internal class WatchLiveTransport(
             return input
         }
     }
-    private val input=WatchRelayInput(::current){app.mainScope.launch{fail("Watch microphone stream stalled or has an unsupported native format",LiveFailureStage.WATCH_INPUT)}}
-    private val downlink=Channel<LivePcmFrame>(32)
+    private val input=WatchRelayInput(::current,::inputFailed)
+    private fun inputFailed(){
+        relayEnd(if(input.failure==WatchRelayInput.NATIVE_FORMAT)RELAY_NATIVE_FORMAT else RELAY_STALLED)
+        app.mainScope.launch{fail("Watch microphone stream stalled or has an unsupported native format",LiveFailureStage.WATCH_INPUT)}
+    }
+    private val downlink=Channel<LivePcmFrame>(16) // R41: 16 packets of 20 ms, the same 320 ms bound as 32 frames of 10 ms before
     private var downSequence=0L
+    /** R41: this downlink generation's 48 -> 16 kHz converter; null while no Watch speaker output is admitted. Sink thread and main. */
+    private val downGate=Any()
+    private var downConverter:WatchRelayDownlink?=null
+    private fun downlinkGeneration(open:Boolean)=synchronized(downGate){downConverter=if(open)downConverter?:WatchRelayDownlink() else null}
+    /** R41: this call's fixed relay evidence (see [LiveRelayCounters]): the first relay boundary that ended it, and packet flow after Started. */
+    private val relayEndCode=java.util.concurrent.atomic.AtomicInteger(RELAY_NONE);@Volatile private var relayEndNs=0L;@Volatile private var stoppedNs=0L
+    @Volatile private var startedNs=0L;@Volatile private var lastUpNs=0L;@Volatile private var upGapMaxNs=0L;@Volatile private var downWriteMaxNs=0L
+    private val upPackets=java.util.concurrent.atomic.AtomicLong();private val downPackets=java.util.concurrent.atomic.AtomicLong()
+    /** Only the first boundary while the relay still accepts counts: after Stop (silence) a late stream end is the Stop's, not a cause.
+     *  Lock-free: the native input and remote-sink threads call it, and never wait on this transport's monitor, which main may hold
+     *  while the end it starts stops those same threads. */
+    private fun relayEnd(code:Int){val now=System.nanoTime();if(accepting&&!closed&&relayEndCode.compareAndSet(RELAY_NONE,code))relayEndNs=now}
     @Volatile private var channel:ChannelClient.Channel?=null
     private var channelConsumed=false
     private var reader:Job?=null;private var writer:Job?=null;private var providerJob:Job?=null
@@ -129,18 +145,19 @@ internal class WatchLiveTransport(
     private fun inputLabel()=if(phoneInputSelected)"Headset" else "Watch"
     private fun privateSelected():Boolean {
         val bound=privateBinding?:return false
-        if(!app.headset.enabled)return false
+        if(!app.headset.enabled && !app.settings.voiceOutput.requiresExternal)return false
         if(app.headset.connected(bound))return true
-        val selected=app.headset.output()?:return false
+        val selected=app.headset.route().privateEndpoint?:return false
         return phoneInputSelected&&bound.address.isNotBlank()&&bound.address==selected.address&&selected.id==capture?.playbackDeviceId()
     }
     private fun outputCurrent()=current()&&privateOwned&&watchQuiesced&&!outputBlocked&&privateSelected()
     private fun beginPrivate(){
         if(privateOwned)return
-        val target=app.headset.output()?:return
+        val target=app.headset.route().privateEndpoint?:return
         privateBinding=target;privateOwned=true;outputToken=java.util.UUID.randomUUID().toString()
         // Sticky admission happens before control/network waits: neither queue may spill onto a Watch speaker.
         while(downlink.tryReceive().isSuccess){}
+        downlinkGeneration(false)
         if(opened)command("private",outputToken!!)
         if(opened)app.live.inputPending("New private output selected; original Watch microphone for this stream. Start a new Talk to verify headset input")
         app.live.outputPending("Waiting for Watch speaker stop confirmation; ${inputLabel()} input continues")
@@ -162,12 +179,14 @@ internal class WatchLiveTransport(
     private fun stopOutput(message:String){
         if(outputBlocked)return
         outputBlocked=true;pcm?.close();pcm=null
+        downlinkGeneration(false)
         while(downlink.tryReceive().isSuccess){}
         if(current())app.live.outputPending(message)
     }
     private fun decoded(frame:LivePcmFrame){
         if(!current()||!outputEnabled||outputBlocked)return
-        if(!WatchRelayAudio.valid(frame,WatchRelayAudio.DOWNLINK)){app.mainScope.launch{stopOutput("Live output format unavailable; no speaker fallback")};return}
+        // The pinned remote sink's provider output is 48 kHz mono; any other format stops output, never guessed or resampled (R41).
+        if(!frame.valid()||frame.sampleRate!=WatchRelayAudio.PROVIDER_RATE||frame.channels!=1){app.mainScope.launch{stopOutput("Live output format unavailable; no speaker fallback")};return}
         if(privateOwned){
             if(!privateAdmitted||!outputCurrent())return
             var player=pcm
@@ -178,8 +197,13 @@ internal class WatchLiveTransport(
             val admitted=player?:return
             if(!outputCurrent()||!admitted.write(frame))app.mainScope.launch{stopOutput("Phone private Live audio unavailable; ${inputLabel()} input continues, no replay or speaker fallback")}
         }else{
-            val packet=frame.copy(sequence=++downSequence)
-            if(!downlink.trySend(packet).isSuccess)app.mainScope.launch{fail("Watch output congested; Live stopped without replay",LiveFailureStage.WATCH_OUTPUT)}
+            // R41: the Watch hears 16 kHz: this generation's converter gives whole 20 ms packets (none, or a partial packet held back).
+            val packets=synchronized(downGate){downConverter?.push(frame.pcm)}?:return
+            for(coded in packets){
+                if(!downlink.trySend(LivePcmFrame(++downSequence,WatchRelayAudio.DOWNLINK_RATE,1,coded)).isSuccess){
+                    relayEnd(RELAY_DOWNLINK_CONGESTED);app.mainScope.launch{fail("Watch output congested; Live stopped without replay",LiveFailureStage.WATCH_OUTPUT)};return
+                }
+            }
         }
     }
     @Synchronized fun receiveAudio(c:ChannelClient.Channel):Boolean {
@@ -195,21 +219,30 @@ internal class WatchLiveTransport(
                 writer=app.mainScope.launch(Dispatchers.IO){
                     try{DataOutputStream(sink).use{out->for(frame in downlink){
                         if(!current())break
-                        if(!privateOwned&&!outputBlocked&&outputEnabled){check(current());WatchRelayAudio.write(out,WatchRelayAudio.DOWNLINK,frame)}
+                        if(!privateOwned&&!outputBlocked&&outputEnabled){
+                            check(current());val began=System.nanoTime()
+                            WatchRelayAudio.write(out,WatchRelayAudio.DOWNLINK,frame)
+                            if(startedNs!=0L){downPackets.incrementAndGet();val took=System.nanoTime()-began;if(took>downWriteMaxNs)downWriteMaxNs=took}
+                        }
                     }}}
                     catch(cancelled:CancellationException){throw cancelled}
-                    catch(error:Exception){withContext(Dispatchers.Main){fail("Watch output channel disconnected; no public fallback",LiveFailureStage.WATCH_OUTPUT,error=error)}}
+                    catch(error:Exception){relayEnd(RELAY_DOWNLINK_STREAM);withContext(Dispatchers.Main){fail("Watch output channel disconnected; no public fallback",LiveFailureStage.WATCH_OUTPUT,error=error)}}
                 }
                 DataInputStream(source).use{stream->while(current()){
                     val frame=WatchRelayAudio.read(stream,WatchRelayAudio.UPLINK)
                     check(!phoneInputSelected){"Unexpected Watch PCM while the Phone headset owns input; no simultaneous sources"}
                     check(current()&&input.offer(frame)){"Watch input generation, sequence or bounded buffer refused"}
+                    val now=System.nanoTime();val started=startedNs
+                    if(started!=0L){upPackets.incrementAndGet();val gap=now-maxOf(lastUpNs,started);if(gap>upGapMaxNs)upGapMaxNs=gap;lastUpNs=now}
                 }}
             }catch(timeout:TimeoutCancellationException){
                 setup.live?.event("live_step","stage" to DiagStage.LIVE_RELAY.wire,"bound" to LiveBound.CHANNEL_STREAMS.wire,"fail" to "timeout")
                 throw timeout
             }catch(cancelled:CancellationException){throw cancelled}
-            catch(error:Exception){withContext(Dispatchers.Main){fail("Watch input channel unavailable, malformed or congested; no Phone microphone fallback",LiveFailureStage.WATCH_INPUT,error=error)}}
+            catch(error:Exception){
+                relayEnd(if(error is java.io.IOException)RELAY_UPLINK_STREAM else RELAY_UPLINK_REFUSED)
+                withContext(Dispatchers.Main){fail("Watch input channel unavailable, malformed or congested; no Phone microphone fallback",LiveFailureStage.WATCH_INPUT,error=error)}
+            }
             finally{Wearable.getChannelClient(app).close(c)}
         }
         return true
@@ -223,13 +256,13 @@ internal class WatchLiveTransport(
     private var heartbeat:Job?=null;private var deadline:Job?=null
     @Volatile override var routeReady=false;private set
     private val sender=app.mainScope.launch{
-        try{for(bytes in queue)transmit(bytes)}catch(c:CancellationException){throw c}catch(error:Exception){fail("Watch control transport unavailable",LiveFailureStage.WATCH_CONTROL_TRANSPORT,error=error)}
+        try{for(bytes in queue)transmit(bytes)}catch(c:CancellationException){throw c}catch(error:Exception){relayEnd(RELAY_CONTROL);fail("Watch control transport unavailable",LiveFailureStage.WATCH_CONTROL_TRANSPORT,error=error)}
     }
     @Synchronized private fun command(op:String,body:String=""):Boolean {
         if(closed)return false
         val bytes=runCatching{WatchLiveWire.packet(id,media,epoch,++outputSequence,op,body)}.getOrNull()?:return false
         if(queue.trySend(bytes).isSuccess)return true
-        fail("Watch control queue full",LiveFailureStage.WATCH_CONTROL_QUEUE);return false
+        relayEnd(RELAY_CONTROL);fail("Watch control queue full",LiveFailureStage.WATCH_CONTROL_QUEUE);return false
     }
     override val dialect get() = provider?.dialect ?: com.rumi.hermesvoice.core.live.LiveDialect.PUBLIC
     override val authFallback get() = provider?.authFallback
@@ -239,7 +272,9 @@ internal class WatchLiveTransport(
     override suspend fun connect(history: JSONArray, startupContext: LiveStartupContext?, event: (String) -> Unit) {
         setup = currentCoroutineContext()[DiagTrace] ?: setup
         check(current()); this.history = history; this.startupContext = startupContext; events = event
-        beginPrivate();opened=true
+        beginPrivate()
+        check(privateOwned || !app.settings.voiceOutput.requiresExternal)
+        opened=true
         if(privateOwned&&!listenOnly){
             if(androidx.core.content.ContextCompat.checkSelfPermission(app,android.Manifest.permission.RECORD_AUDIO)!=android.content.pm.PackageManager.PERMISSION_GRANTED)
                 app.live.inputPending("Phone headset input permission unavailable; original Watch microphone")
@@ -249,7 +284,7 @@ internal class WatchLiveTransport(
         check(command("open",JSONObject().put("relay",true).put("stream",streamToken).put("muted",inputMuted).put("private",privateOwned).put("output",outputToken.orEmpty()).put("input_hold",inputHold.orEmpty()).put("automatic",automatic).put("listen_only",listenOnly).put("trigger",app.live.trigger).put("automatic_reason",app.live.automaticReason)
             .apply { if (app.live.quietAutomaticReply) put("quiet_failure", true) }.toString()))
         Log.i(PHONE_LIVE_TAG,"media open queued path=relay")
-        heartbeat=app.mainScope.launch{while(!closed){delay(1000);if(!current()){fail("Watch Live account or media scope ended",LiveFailureStage.WATCH_SCOPE,observed=false);break};privateChanged();command("ping")}}
+        heartbeat=app.mainScope.launch{while(!closed){delay(1000);if(!current()){relayEnd(RELAY_SCOPE);fail("Watch Live account or media scope ended",LiveFailureStage.WATCH_SCOPE,observed=false);break};privateChanged();command("ping")}}
         deadline=app.mainScope.launch{delay(LiveLifetime.CONNECT_MS);if(!ready.isCompleted)
             fail(setupTimeoutText(setup.stage), LiveFailureStage.WATCH_SETUP, setup.stage,
                 java.util.concurrent.TimeoutException(), bound=LiveBound.RELAY_CONNECT)}
@@ -257,7 +292,7 @@ internal class WatchLiveTransport(
     }
     fun receive(source:String,p:WatchLiveWire.Packet){
         if(closed||source!=node||p.id!=id||p.media!=media||p.epoch!=epoch||p.seq<=inputSequence)return
-        if(p.seq!=inputSequence+1){fail("Watch media sequence lost; no automatic reconnect",LiveFailureStage.WATCH_SEQUENCE);return}
+        if(p.seq!=inputSequence+1){relayEnd(RELAY_CONTROL);fail("Watch media sequence lost; no automatic reconnect",LiveFailureStage.WATCH_SEQUENCE);return}
         inputSequence=p.seq
         if(!current())return
         when(p.op){
@@ -311,8 +346,13 @@ internal class WatchLiveTransport(
             "focus"->if(p.body=="paused"||p.body=="resumed")app.live.watchFocusPaused(media,p.body=="paused")
             "listen_only"->app.live.watchListenOnly(media)
             "suspend"->app.live.end("Watch Live idle; replies from its conversations can still resume Live",kind="idle")
-            "end","refused"->fail(p.body.take(300).ifBlank{"Watch Live stopped"},if(p.op=="refused")LiveFailureStage.WATCH_REFUSED else LiveFailureStage.WATCH_END,observed=p.op=="refused",watch=p.refusal)
+            "end","refused"->{relayEnd(RELAY_WATCH_ENDED);fail(p.body.take(300).ifBlank{"Watch Live stopped"},if(p.op=="refused")LiveFailureStage.WATCH_REFUSED else LiveFailureStage.WATCH_END,observed=p.op=="refused",watch=p.refusal)}
         }
+    }
+    private companion object {
+        /** [com.rumi.hermesvoice.core.diag.DiagCode.LIVE_RELAY_END]'s fixed relay boundaries. */
+        const val RELAY_NONE=0;const val RELAY_STALLED=1;const val RELAY_NATIVE_FORMAT=2;const val RELAY_UPLINK_REFUSED=3;const val RELAY_UPLINK_STREAM=4
+        const val RELAY_DOWNLINK_CONGESTED=5;const val RELAY_DOWNLINK_STREAM=6;const val RELAY_WATCH_ENDED=7;const val RELAY_SCOPE=8;const val RELAY_CONTROL=9
     }
     /** A setup failure (before Watch confirms) is observed once, type-only, before `ready` can resume the waiting connect inline,
      * so whichever side ends Live keeps it; the exception carries this specific reason instead of a generic one. Order is unchanged. */
@@ -328,7 +368,13 @@ internal class WatchLiveTransport(
     }
     override fun observeActivity(listener:(Boolean)->Unit){activity=listener}
     override fun observeMicrophone(listener:(Boolean)->Unit){microphone=listener}
-    override suspend fun counters():LiveMediaCounters?=provider?.counters()
+    /** The provider's numbers plus, once Started, this relay's own (end boundary, Watch packets and waits, Watch writes). */
+    override suspend fun counters():LiveMediaCounters?=provider?.counters()?.let{c->
+        val started=startedNs;val end=when{relayEndNs!=0L->relayEndNs;stoppedNs!=0L->stoppedNs;else->System.nanoTime()}
+        val trailing=if(started==0L)0L else (end-maxOf(lastUpNs,started)).coerceAtLeast(0L)
+        c.copy(relay=LiveRelayCounters(relayEndCode.get(),if(started==0L)null else ((end-started)/1_000_000).coerceAtLeast(0L),upPackets.get(),
+            maxOf(upGapMaxNs,trailing)/1_000_000,downPackets.get(),downWriteMaxNs/1_000_000))
+    }
     /** Watch speaker over the Phone-owned stream once output is enabled; a private Phone output only once admitted and the Watch quiesced. */
     override fun outputReady()=current()&&outputEnabled&&!outputBlocked&&routeReady&&(!privateOwned||(privateAdmitted&&outputCurrent()))
     override fun wakePending(pending: Boolean) { command("wake_pending", pending.toString()) }
@@ -336,12 +382,18 @@ internal class WatchLiveTransport(
     override fun send(json:String)=!closed&&provider?.send(json)==true
     override fun dropMicrophone(){mute(true);micDropped=true;releasePhoneInput();if(opened)command("listen_only")}
     override fun mute(muted:Boolean){if(micDropped&&!muted)return;inputMuted=muted;input.mute(muted);capture?.mute(muted);provider?.mute(muted);if(opened)command("mute",muted.toString())}
-    override fun output(enabled:Boolean){privateChanged();outputEnabled=enabled;provider?.output(enabled);command("output",enabled.toString())}
-    override fun silence(){accepting=false;outputEnabled=false;heartbeat?.cancel();releasePhoneInput();input.close();provider?.silence();stopOutput("Live audio stopped");command("silence")}
+    override fun output(enabled:Boolean){
+        privateChanged();outputEnabled=enabled
+        if(enabled&&startedNs==0L)startedNs=System.nanoTime() // the controller enables output exactly at the provider's session.started
+        downlinkGeneration(enabled&&!privateOwned&&!outputBlocked)
+        provider?.output(enabled);command("output",enabled.toString())
+    }
+    override fun silence(){if(stoppedNs==0L)stoppedNs=System.nanoTime();accepting=false;outputEnabled=false;downlinkGeneration(false);heartbeat?.cancel();releasePhoneInput();input.close();provider?.silence();stopOutput("Live audio stopped");command("silence")}
     override fun close(){
         startupContext = null
         if(closed)return
-        command("close");closed=true;accepting=false;routeReady=false;heartbeat?.cancel();deadline?.cancel()
+        if(stoppedNs==0L)stoppedNs=System.nanoTime()
+        command("close");closed=true;accepting=false;routeReady=false;heartbeat?.cancel();deadline?.cancel();downlinkGeneration(false)
         releasePhoneInput();held.cancel();inputAdmission.cancel();input.close();providerJob?.cancel();provider?.close();provider=null
         reader?.cancel();writer?.cancel();channel?.let{Wearable.getChannelClient(app).close(it)};channel=null
         downlink.close();queue.close();channelReady.cancel();ready.cancel();pcm?.close();pcm=null

@@ -159,7 +159,7 @@ class WavRecorder(private val maxSeconds: Int = 120, private val records: Record
  * app is closed with no background relay running) the utterance is not played and fails as a
  * playback error; losing it ends the utterance the same way. Volume and Do Not Disturb are the system's.
  *
- * "Use headset": a cue that carries a [PlaybackCue.headset] plays on THAT output only. It fails (nothing played, focus, player
+ * A cue that carries a [PlaybackCue.headset] plays on THAT output only. It fails (nothing played, focus, player
  * and file released) when the device is not connected at the start, when Android won't take it as the preferred output, when
  * Android's readback shows the player on a different output, and when the device disconnects while it plays
  * ([HeadsetDevices.watch], registered only around the clip). It never falls back to the speaker. The app does not touch
@@ -213,7 +213,7 @@ class PhoneSpeakerSink(
         var deadline: Runnable? = null
         var player: PlayerPort? = null
         var closed = false
-        // A personal-output clip is silenced first; every end of the player goes through here once.
+        // A bound clip is silenced first; every end of the player goes through here once.
         fun closePlayer(stop: Boolean) {
             val current = player ?: return
             if (closed) return
@@ -237,6 +237,11 @@ class PhoneSpeakerSink(
                             if (!continuation.isActive) return
                             closePlayer(stop = true)
                             continuation.resumeWithException(failure(detail, reason, transient))
+                        }
+                        fun notPlayable(error: Throwable) {
+                            closePlayer(stop = false)
+                            val io = error is java.io.IOException
+                            continuation.resumeWithException(failure("phone playback failed: ${error.javaClass.simpleName}", if (io) "player_io" else "player_error", transient = io))
                         }
                         continuation.invokeOnCancellation {
                             if (Looper.myLooper() == Looper.getMainLooper()) closePlayer(stop = true) else main.post { closePlayer(stop = true) }
@@ -270,17 +275,21 @@ class PhoneSpeakerSink(
                             confirmed = true
                             deadline?.let { main.removeCallbacks(it) }
                             tick?.let { main.removeCallbacks(it) }
-                            if (devices.mediaSilent()) return fail(HeadsetText.VOLUME_ZERO, "volume_zero")
+                            if (devices.mediaSilent(bound)) return fail(HeadsetText.VOLUME_ZERO, "volume_zero")
                             if (cue.beforeOffer?.invoke() == false) return fail("audio offer revoked", "revoked")
                             if (runCatching { created.setMuted(false) }.isFailure) fail(HeadsetText.PLAYBACK_UNROUTED, "unrouted")
                         }
                         if (bound != null) {
                             if (runCatching { created.setMuted(true) }.isFailure) return@suspendCancellableCoroutine fail(HeadsetText.PLAYBACK_UNROUTED, "unrouted")
+                            // The clip comes before the output: a player without a source takes neither an output nor a route watch.
+                            runCatching { created.open(file.absolutePath) }.exceptionOrNull()?.let { return@suspendCancellableCoroutine notPlayable(it) }
                             if (!created.setPreferredDevice(bound.id)) return@suspendCancellableCoroutine fail(HeadsetText.PLAYBACK_UNROUTED, "route_rejected", transient = true)
                             watch = devices.watch { evaluate() }
                             // It may have gone between the first check and the watch.
                             if (devices.outputs().none { it.sameDevice(bound) }) return@suspendCancellableCoroutine fail(HeadsetText.PLAYBACK_LOST, "headset_lost")
-                            routeWatch = runCatching { created.watchRoute({ evaluate() }, { fail(HeadsetText.PLAYBACK_LOST, "headset_lost") }) }.getOrNull()
+                            routeWatch = runCatching { created.watchRoute({ evaluate() }, {
+                                if (bound.type != android.media.AudioDeviceInfo.TYPE_BUILTIN_SPEAKER) fail(HeadsetText.PLAYBACK_LOST, "headset_lost")
+                            }) }.getOrNull()
                                 ?: return@suspendCancellableCoroutine fail(HeadsetText.PLAYBACK_UNROUTED, "unrouted")
                             // A loss delivered while the subscription was being made already ended it: nothing may start after it.
                             if (closed || !continuation.isActive) return@suspendCancellableCoroutine
@@ -310,7 +319,7 @@ class PhoneSpeakerSink(
                                 evaluate()
                             }, onCompleted = {
                                 if (bound != null && !confirmed && continuation.isActive) {
-                                    // Finished before the personal output was ever proven: nothing was audible, so it did not play.
+                                    // Finished before the requested output was ever confirmed: nothing was audible, so it did not play.
                                     fail(HeadsetText.PLAYBACK_UNROUTED, "unrouted", transient = true)
                                 } else {
                                     closePlayer(stop = false)
@@ -327,10 +336,7 @@ class PhoneSpeakerSink(
                                 }
                             })
                         } catch (error: Exception) {
-                            closePlayer(stop = false)
-                            val message = "phone playback failed: ${error.javaClass.simpleName}"
-                            val io = error is java.io.IOException
-                            continuation.resumeWithException(failure(message, if (io) "player_io" else "player_error", transient = io))
+                            notPlayable(error)
                         }
                     }
                 } finally {

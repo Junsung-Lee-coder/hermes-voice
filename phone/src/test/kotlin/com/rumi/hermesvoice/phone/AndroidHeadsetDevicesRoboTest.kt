@@ -2,11 +2,14 @@ package com.rumi.hermesvoice.phone
 
 import android.Manifest
 import android.bluetooth.BluetoothAdapter
+import android.bluetooth.BluetoothA2dp
+import android.bluetooth.BluetoothProfile
 import android.bluetooth.BluetoothClass
 import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothManager
 import android.content.Context
 import android.content.ContextWrapper
+import android.content.Intent
 import android.media.AudioDeviceInfo
 import android.media.AudioManager
 import android.os.Build
@@ -18,6 +21,8 @@ import com.google.android.gms.wearable.Wearable
 import com.rumi.hermesvoice.core.InMemoryKeyValueStore
 import com.rumi.hermesvoice.core.headset.HeadsetPolicy
 import com.rumi.hermesvoice.core.headset.MicChoice
+import com.rumi.hermesvoice.core.headset.OutputKey
+import com.rumi.hermesvoice.core.headset.OutputKind
 import com.rumi.hermesvoice.core.settings.AppSettings
 import io.mockk.*
 import kotlinx.coroutines.runBlocking
@@ -97,6 +102,66 @@ class AndroidHeadsetDevicesRoboTest {
         every { reported.deviceClass } returns code
         every { remote.bluetoothClass } returns reported
         every { adapter.getRemoteDevice(address) } returns remote
+    }
+
+    @Test fun theReportedClassTellsASpeakerFromEarphones() {
+        shadowOf(RuntimeEnvironment.getApplication()).grantPermissions(Manifest.permission.BLUETOOTH_CONNECT)
+        val devices = AndroidHeadsetDevices(context)
+        val expected = mapOf(BluetoothClass.Device.AUDIO_VIDEO_LOUDSPEAKER to true, BluetoothClass.Device.AUDIO_VIDEO_PORTABLE_AUDIO to true,
+            BluetoothClass.Device.AUDIO_VIDEO_HIFI_AUDIO to true, BluetoothClass.Device.AUDIO_VIDEO_VIDEO_DISPLAY_AND_LOUDSPEAKER to true,
+            BluetoothClass.Device.AUDIO_VIDEO_HEADPHONES to false, BluetoothClass.Device.AUDIO_VIDEO_WEARABLE_HEADSET to false,
+            BluetoothClass.Device.AUDIO_VIDEO_CAR_AUDIO to false, BluetoothClass.Device.AUDIO_VIDEO_UNCATEGORIZED to false)
+        expected.entries.forEachIndexed { index, (code, speaker) ->
+            val address = "11:22:33:44:55:0$index"
+            bluetoothClass(address, code)
+            assertEquals("class $code", speaker, devices.isSpeaker(OutputKey(OutputKind.BLUETOOTH, address, "A")))
+        }
+        assertFalse("a masked address has no class", devices.isSpeaker(OutputKey(OutputKind.BLUETOOTH, "XX:XX:XX:XX:55:00", "A")))
+    }
+
+    @Test fun noBluetoothConnectPermissionNeverOpensAProfileProxy() {
+        shadowOf(RuntimeEnvironment.getApplication()).denyPermissions(Manifest.permission.BLUETOOTH_CONNECT)
+        val platform = AndroidOutputPicker(context)
+        val handle = platform.watchA2dp { fail("no binding") }
+        assertTrue(platform.connectedA2dp().isEmpty())
+        handle.close()
+        assertEquals(0, bluetoothServiceRequests)
+        verify(exactly = 0) { adapter.getProfileProxy(any(), any(), any()) }
+    }
+
+    @Test fun theSettingsProfileReleasesOnDisposeAndAlsoOnLateServiceConnection() {
+        shadowOf(RuntimeEnvironment.getApplication()).grantPermissions(Manifest.permission.BLUETOOTH_CONNECT)
+        val listener = slot<BluetoothProfile.ServiceListener>()
+        every { adapter.getProfileProxy(any(), capture(listener), BluetoothProfile.A2DP) } returns true
+        every { adapter.closeProfileProxy(BluetoothProfile.A2DP, any()) } returns Unit
+        val remote = mockk<BluetoothDevice>()
+        every { remote.address } returns "11:22:33:44:55:66"
+        every { remote.name } returns "Buds"
+        val profile = mockk<BluetoothProfile>()
+        every { profile.connectedDevices } returns mutableListOf(remote)
+        val platform = AndroidOutputPicker(context)
+        var updates = 0
+        val handle = platform.watchA2dp { updates++ }
+        listener.captured.onServiceConnected(BluetoothProfile.A2DP, profile)
+        assertEquals("Buds", platform.connectedA2dp().single().name)
+        assertEquals("11:22:33:44:55:66", platform.connectedA2dp().single().address)
+        fun broadcast() {
+            context.sendBroadcast(Intent(BluetoothA2dp.ACTION_CONNECTION_STATE_CHANGED))
+            shadowOf(android.os.Looper.getMainLooper()).idle()
+        }
+        broadcast()
+        assertEquals(2, updates)
+        handle.close()
+        broadcast()
+        assertEquals(2, updates)
+        assertTrue(platform.connectedA2dp().isEmpty())
+        verify(exactly = 1) { adapter.closeProfileProxy(BluetoothProfile.A2DP, profile) }
+
+        platform.watchA2dp { updates++ }.close()
+        listener.captured.onServiceConnected(BluetoothProfile.A2DP, profile)
+        verify(exactly = 2) { adapter.closeProfileProxy(BluetoothProfile.A2DP, profile) }
+        assertEquals(2, updates)
+        assertTrue(platform.connectedA2dp().isEmpty())
     }
 
     @Test fun knownCarProfilesDoNotPublishPrivateAudio() = runBlocking {

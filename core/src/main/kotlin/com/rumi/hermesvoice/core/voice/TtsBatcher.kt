@@ -124,6 +124,7 @@ internal class ChunkedSpeech(
     private val speech: HermesSpeechGateway,
     val text: String,
     private val scope: CoroutineScope,
+    private val beforeSynthesis: () -> Unit = {},
     private val onSynthesized: (index: Int, count: Int, chars: Int, ms: Long, bytes: Int, failure: String?) -> Unit = { _, _, _, _, _, _ -> },
 ) {
     val chunks: List<String> = TtsBatcher.split(text)
@@ -175,6 +176,7 @@ internal class ChunkedSpeech(
         val started = System.nanoTime()
         fun ms() = (System.nanoTime() - started) / 1_000_000
         try {
+            beforeSynthesis()
             val audio = speech.speak(chunk)
             onSynthesized(index, chunks.size, chunk.length, ms(), audio.bytes.size, null)
             Result.success(audio)

@@ -1,5 +1,6 @@
 package com.rumi.hermesvoice.phone
 
+import com.rumi.hermesvoice.core.headset.VoiceRoute
 import android.os.SystemClock
 import android.util.Log
 import com.google.android.gms.wearable.CapabilityClient
@@ -26,6 +27,22 @@ internal class PhoneOutputHandoff(private val app: PhoneApp) : TurnOutput {
     private var lastTurnTarget: PlaybackTarget? = null
     private var acks: WatchAckRegistry? = null
     private var nodeHint: String? = null
+    @Volatile private var lastWatch: String? = null
+    internal var reachableNodes: suspend () -> List<String> = {
+        Wearable.getCapabilityClient(app).getCapability(WatchLinkPaths.CAPABILITY_WATCH, CapabilityClient.FILTER_REACHABLE)
+            .await().nodes.map { it.id }
+    }
+
+    override suspend fun reachableWatch(): PlaybackTarget? = withTimeoutOrNull(3_000) {
+        val nodes = try { reachableNodes() }
+        catch (c: CancellationException) { throw c }
+        catch (_: Exception) { return@withTimeoutOrNull null }
+        val owner = current()
+        val node = lastWatch?.takeIf { it in nodes } ?: nodes.firstOrNull { owner?.matches(it) == true }
+            ?: nodes.firstOrNull() ?: return@withTimeoutOrNull null
+        lastWatch = node
+        target(outputDevice(VoiceOrigin.WATCH, node), node)
+    }
     private var liveMode: Boolean? = null
     private val turnRevisions = java.util.WeakHashMap<VoiceTurnRequest, Long>()
     private val revision = MutableStateFlow(0L)
@@ -53,7 +70,7 @@ internal class PhoneOutputHandoff(private val app: PhoneApp) : TurnOutput {
         this.route = route
         this.acks = acks
         this.phoneSink = phoneSink
-        current()?.let { route.accept(target(it)); liveMode = app.settings.watchSettings().liveEnabled(it.device) }
+        current()?.let { route.accept(target(it)); liveMode = app.settings.effectiveWatchSettings().liveEnabled(it.device) }
     }
 
     @Synchronized fun target(owner: OutputOwner, node: String? = knownNode(owner), onWatchSent: (() -> Unit)? = null): PlaybackTarget {
@@ -91,7 +108,8 @@ internal class PhoneOutputHandoff(private val app: PhoneApp) : TurnOutput {
             nextOwner
         }
         nodeHint = node
-        liveMode = app.settings.watchSettings().liveEnabled(device)
+        if (device == VoiceOrigin.WATCH && node != null) lastWatch = node
+        liveMode = app.settings.effectiveWatchSettings().liveEnabled(device)
         val output = if (sink == null) target(owner, node) else PlaybackTarget(device, sink)
         if (turnRoute != null) lastTurnTarget = output
         route?.accept(output)
@@ -117,7 +135,7 @@ internal class PhoneOutputHandoff(private val app: PhoneApp) : TurnOutput {
     fun turnOrigin(request: VoiceTurnRequest) = outputDevice(request.origin, request.originNodeId.ifBlank { null })
 
     fun liveTurnOwner(owner: OutputOwner?, origin: OutputOwner): OutputOwner? = owner?.takeIf {
-        it != origin && app.settings.watchSettings().liveEnabled(it.device)
+        it != origin && app.settings.effectiveWatchSettings().liveEnabled(it.device) && app.headset.route() !is VoiceRoute.Blocked
     }
 
     override fun canOweLaterReplyToLive(request: VoiceTurnRequest): Boolean = request.namespace != null &&
@@ -142,7 +160,7 @@ internal class PhoneOutputHandoff(private val app: PhoneApp) : TurnOutput {
     }
 
     @Synchronized fun modeChanged(): Boolean {
-        val updated = current()?.let { app.settings.watchSettings().liveEnabled(it.device) }
+        val updated = current()?.let { app.settings.effectiveWatchSettings().liveEnabled(it.device) }
         if (updated == liveMode) return false
         liveMode = updated
         modeRevision.value++
@@ -163,6 +181,7 @@ internal class PhoneOutputHandoff(private val app: PhoneApp) : TurnOutput {
         route?.clear()
         lastTurnTarget = null
         nodeHint = null
+        lastWatch = null
         policyChanged()
         active.clear(); aliases.clear(); receipts.clear(); turnRevisions.clear(); receiptScope = null
         liveMode = null
@@ -190,7 +209,7 @@ internal class PhoneOutputHandoff(private val app: PhoneApp) : TurnOutput {
             val policyCurrent = { stamp == revision.value &&
                 (!moved || (modeStamp == modeRevision.value && inputStamp == inputPolicyRevision.value)) }
             val inputCurrent = { app.replyInput.state().let { it.textRevision == inputRevision && it.playable } }
-            val turnConsent = { reply.headsetOnly || app.laterConsent.enabled || app.headset.output() != null }
+            val turnConsent = { reply.headsetOnly || app.laterConsent.enabled || app.headset.speaksExtra() }
             if (!policyCurrent()) continue
             if ((liveOwner != null && reply.role != SpokenRole.FINAL) || (liveOwner == null && reply.later && !turnConsent())) {
                 val reason = if (liveOwner != null) "interim" else "consent"
@@ -242,11 +261,11 @@ internal class PhoneOutputHandoff(private val app: PhoneApp) : TurnOutput {
             val current = { policyCurrent() && app.bodyScope() == scope && (!moved || inputCurrent()) &&
                 (!later || turnConsent()) }
             val confirmed = { played.set(true); heard(identity, token) }
-            val output = if (app.headset.output() == null) device else VoiceOrigin.PHONE
+            val output = app.headset.route().device(device) ?: device
             decision(output, "turn", source, "ready")
             try {
                 val complete = playUntilChanged(stamp, modeStamp.takeIf { moved },
-                    consentStamp.takeIf { later && app.headset.output() == null }, inputStamp.takeIf { moved }) {
+                    consentStamp.takeIf { later && !app.headset.speaksExtra() }, inputStamp.takeIf { moved }) {
                     play(later, current, confirmed)
                 }
                 if (complete == true && !played.get()) confirmed()

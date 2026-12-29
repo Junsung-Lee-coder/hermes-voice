@@ -36,6 +36,8 @@ internal class WatchRelayInput(private val current:()->Boolean,private val faile
     private var nextFrameNs=0L;private var lastFrameNs=System.nanoTime()
     private val silence=ByteArray(bufferBytes)
     init{check(WatchRelayAudio.FRAME_BYTES==2*bufferBytes)}
+    /** R41: why it last called failed, for the call's one relay end observation: [STALLED] or [NATIVE_FORMAT]; 0 before any. */
+    @Volatile var failure=0;private set
     fun offer(frame:LivePcmFrame):Boolean=synchronized(gate){
         if(closed||!current())return@synchronized false
         if(!WatchRelayAudio.valid(frame,WatchRelayAudio.UPLINK))return@synchronized false
@@ -53,7 +55,7 @@ internal class WatchRelayInput(private val current:()->Boolean,private val faile
     }
     fun arm(active:Boolean)=synchronized(gate){armed=active;lastFrameNs=System.nanoTime()}
     override fun fill(buffer:ByteBuffer,format:Int,channels:Int,rate:Int):Long {
-        if(format!=AudioFormat.ENCODING_PCM_16BIT||channels!=1||rate!=inputRate||buffer.capacity()!=bufferBytes){failed();return 0}
+        if(format!=AudioFormat.ENCODING_PCM_16BIT||channels!=1||rate!=inputRate||buffer.capacity()!=bufferBytes){failure=NATIVE_FORMAT;failed();return 0}
         // The vendor's external-input thread has no AudioRecord.read to pace it. Bound it to real 10 ms media time.
         val now=System.nanoTime();val wait=nextFrameNs-now
         if(wait>0)LockSupport.parkNanos(minOf(wait,10_000_000L))
@@ -71,8 +73,9 @@ internal class WatchRelayInput(private val current:()->Boolean,private val faile
             // Silence is only mute/jitter padding, never substituted capture or evidence of Watch audio.
             starved=armed&&!closed&&!muted&&current()&&System.nanoTime()-lastFrameNs>1_000_000_000L
         }
-        if(starved)failed()
+        if(starved){failure=STALLED;failed()}
         return System.nanoTime() // Phone arrival/consumption time, not a claimed remote hardware capture timestamp
     }
     override fun close()=synchronized(gate){closed=true;frames.clear();half=null}
+    companion object {const val STALLED=1;const val NATIVE_FORMAT=2}
 }

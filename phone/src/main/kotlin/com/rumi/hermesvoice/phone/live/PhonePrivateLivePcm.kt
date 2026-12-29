@@ -44,7 +44,7 @@ internal class PhonePrivateLivePcm(private val app:PhoneApp,private val deviceId
             throw error
         }
     }
-    private fun selected() = selectedPolicy?.invoke() ?: (app.headset.output()?.id == deviceId)
+    private fun selected() = selectedPolicy?.invoke() ?: (app.headset.route().privateEndpoint?.id == deviceId)
     private fun allowed()=!closed&&!ownPaused&&noisyDeadline==null&&current()&&(callFocus?.held()!=false)&&selected()
     /** A write racing a temporary pause is discarded while its output is still authorized. */
     private fun pausedFrame():Boolean {

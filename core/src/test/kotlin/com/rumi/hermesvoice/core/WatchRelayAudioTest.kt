@@ -6,13 +6,17 @@ import org.junit.Assert.*
 import java.io.*
 
 class WatchRelayAudioTest {
-    private fun frame(seq:Long=1,bytes:Int=960)=LivePcmFrame(seq,48000,1,ByteArray(bytes){(it%127).toByte()})
-    /** R40: the Watch microphone uplink is 16 kHz mono in 20 ms packets; the provider downlink stays 48 kHz mono. */
-    private fun uplink(seq:Long=1,bytes:Int=640)=LivePcmFrame(seq,16000,1,ByteArray(bytes){(it%127).toByte()})
-    private fun of(direction:Int)=if(direction==1)uplink() else frame()
+    /** One 20 ms packet of each direction's own rate: a speech-band 440 Hz tone (R41: both directions are 16 kHz mono). */
+    private fun of(direction:Int,seq:Long=1,bytes:Int=WatchRelayAudio.FRAME_BYTES)=LivePcmFrame(seq,WatchRelayAudio.rateOf(direction),1,ByteArray(bytes).also{b->
+        for(i in 0 until bytes/2){val v=Math.round(8000*Math.sin(2*Math.PI*440*i/WatchRelayAudio.rateOf(direction))).toInt();b[2*i]=v.toByte();b[2*i+1]=(v shr 8).toByte()}})
     private fun encoded(direction:Int,frame:LivePcmFrame)=ByteArrayOutputStream().also{WatchRelayAudio.write(DataOutputStream(it),direction,frame)}.toByteArray()
-    @Test fun bothDirectionsPreserveSampleIdentityAndNeverAcceptTheOppositeDirection(){
-        for(direction in 1..2){val f=of(direction);val bytes=encoded(direction,f);val read=WatchRelayAudio.read(DataInputStream(ByteArrayInputStream(bytes)),direction);assertEquals(f.sequence,read.sequence);assertArrayEquals(f.pcm,read.pcm)
+    private fun samples(pcm:ByteArray)=IntArray(pcm.size/2){((pcm[2*it].toInt() and 255) or (pcm[2*it+1].toInt() shl 8)).toShort().toInt()}
+    private fun snrDb(a:ByteArray,b:ByteArray):Double{val x=samples(a);val y=samples(b);var s=0.0;var e=0.0;for(i in x.indices){s+=x[i].toDouble()*x[i];e+=(x[i]-y[i]).toDouble()*(x[i]-y[i])};return 10*Math.log10(s/maxOf(e,1e-9))}
+    @Test fun bothDirectionsKeepSequenceAndSpeechAndNeverAcceptTheOppositeDirection(){
+        for(direction in 1..2){val f=of(direction);val bytes=encoded(direction,f);val read=WatchRelayAudio.read(DataInputStream(ByteArrayInputStream(bytes)),direction)
+            assertEquals(f.sequence,read.sequence);assertEquals(f.sampleRate,read.sampleRate);assertEquals(f.pcm.size,read.pcm.size)
+            assertTrue("speech survives the wire: ${snrDb(f.pcm,read.pcm)} dB",snrDb(f.pcm,read.pcm)>=20.0)
+            assertArrayEquals("decoding is deterministic",read.pcm,WatchRelayAudio.read(DataInputStream(ByteArrayInputStream(bytes)),direction).pcm)
             assertThrows(IllegalArgumentException::class.java){WatchRelayAudio.read(DataInputStream(ByteArrayInputStream(bytes)),3-direction)}}
     }
     @Test fun addressBindsAllFourGenerationsAndRejectsTraversalExtraTokensAndOtherProtocols(){
@@ -21,13 +25,15 @@ class WatchRelayAudioTest {
     }
     @Test fun inputAndOutputBoundsFormatsAndTruncationAreFailClosedBeforeAllocation(){
         for(direction in 1..2){
+            val good=encoded(direction,of(direction))
             for(size in listOf(0,1,7681,Int.MAX_VALUE)){
-                val out=ByteArrayOutputStream();DataOutputStream(out).apply{writeInt(0x48565233);writeInt(direction);writeLong(1);writeInt(of(direction).sampleRate);writeInt(1);writeInt(size)}
-                assertThrows(IllegalArgumentException::class.java){WatchRelayAudio.read(DataInputStream(ByteArrayInputStream(out.toByteArray())),direction)}
+                // The real header with only its payload size changed: refused before any payload is allocated or read.
+                val header=good.copyOf(28);header[24]=(size ushr 24).toByte();header[25]=(size ushr 16).toByte();header[26]=(size ushr 8).toByte();header[27]=size.toByte()
+                assertThrows(IllegalArgumentException::class.java){WatchRelayAudio.read(DataInputStream(ByteArrayInputStream(header)),direction)}
             }
-            val bytes=encoded(direction,of(direction));assertThrows(EOFException::class.java){WatchRelayAudio.read(DataInputStream(ByteArrayInputStream(bytes.copyOf(bytes.size-1))),direction)}
+            assertThrows(EOFException::class.java){WatchRelayAudio.read(DataInputStream(ByteArrayInputStream(good.copyOf(good.size-1))),direction)}
         }
-        assertFalse(WatchRelayAudio.valid(uplink().copy(sampleRate=24000),1));assertFalse(WatchRelayAudio.valid(frame().copy(channels=2),2));assertFalse(WatchRelayAudio.valid(uplink(bytes=638),1))
+        assertFalse(WatchRelayAudio.valid(of(1).copy(sampleRate=24000),1));assertFalse(WatchRelayAudio.valid(of(2).copy(channels=2),2));assertFalse(WatchRelayAudio.valid(of(1,bytes=638),1))
     }
     @Test fun captureMuteEpochAndPerEpochSequenceCannotAliasEachOther(){
         val first=WatchRelayAudio.sequence(0,1);val resumed=WatchRelayAudio.sequence(2,1)

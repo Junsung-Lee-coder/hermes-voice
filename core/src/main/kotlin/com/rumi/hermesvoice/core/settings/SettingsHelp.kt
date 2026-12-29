@@ -19,6 +19,7 @@ data class HelpTopic(val id: String, val title: String, val paragraphs: List<Str
 }
 
 object SettingsHelp {
+    const val VOICE_OUTPUT = "voice_output"
     const val SPOKEN_REPLIES = "spoken_replies"
     const val LATER_REPLIES = "later_replies"
     const val USE_HEADSET = "use_headset"
@@ -37,7 +38,7 @@ object SettingsHelp {
     const val WATCH_CHARGING = "watch_wake_while_charging"
     const val SESSION_MARKER = "session_marker"
 
-    val topicIds: List<String> = listOf(SPOKEN_REPLIES, LATER_REPLIES, USE_HEADSET, ROUTING, PHONE_NAVIGATION, WATCH_NAVIGATION, WATCH, BACKGROUND_RELAY,
+    val topicIds: List<String> = listOf(SPOKEN_REPLIES, VOICE_OUTPUT, LATER_REPLIES, USE_HEADSET, ROUTING, PHONE_NAVIGATION, WATCH_NAVIGATION, WATCH, BACKGROUND_RELAY,
         WAKE_PHRASE, WAKE_PATTERNS, STANDBY, VAD, WAITING, DIAGNOSTICS, PHONE_CHARGING, WATCH_CHARGING, SESSION_MARKER)
 
     fun liveIdle() = HelpTopic("live_idle", "Live idle grace", listOf(
@@ -56,42 +57,36 @@ object SettingsHelp {
     ))
 
     fun live(device: String) = HelpTopic("${device.lowercase()}_live_enabled", "$device Live", listOf(
-        "OFF keeps recording, transcription, Hermes and reply speech unchanged. ON makes this device’s Talk and enabled microphone entrypoints use Live. Changing the setting never starts the microphone. Phone and Watch modes are independent.",
+        "Phone and Watch Live have separate switches. When this switch is on and Voice playback device allows Live here, Talk and wake phrases start Live. Otherwise they send ordinary voice requests. Changing the setting never starts the microphone.",
         "Live sends audio to OpenAI and is billed while connected, including silence and mute. The host keeps the API key. End stops Live audio, not an already submitted Hermes task. A failed Phone call is not retried; a Watch call refreshes an expired sign-in and tries once more.",
         "With a conversation selected when the call starts, work goes to that conversation in your current words, without the routing agent. With none selected, Live uses this account's registered routing agent to normalize the request and choose an eligible conversation, ask a question or find no work. The app rechecks the agent's destination and sends only its normalized request once; the role-labelled transcript remains separate context. Live can discuss small talk and simple questions directly. Live uses no separate TTS. End stops this call's audio; replies from a conversation that took work can still come back, as Live idle grace explains.",
         "Besides the call's audio, Live gets a wake request, the bound conversation's visible recent messages and arriving replies, your latest Live text (at most 24 messages from the past 24 hours) and, with no conversation selected, the titles and voice names of your conversations. Debug builds made with profile context also send short excerpts of the profile's SOUL.md, USER.md and MEMORY.md. Canonical history, alerts and unread remain separate.",
-        if (device == "Watch") "Watch Live uses real Watch microphone/speaker audio. An ordinary call runs on its own WebRTC connection from the Watch, over the Watch's default internet route (Bluetooth through the Phone, Wi-Fi or LTE); the Phone keeps the sign-in and asks for the session. With a private or headset route the call uses the paired Wear channel and the Phone's network instead; a failed direct call never falls back to that relay. Phone Live mode may be OFF, and a Watch call never uses the Phone microphone or input permission unless you chose a verified Phone headset input. No backend key is stored on Watch. A private Phone headset has exclusive output priority: Watch microphone and work continue, while provider audio plays only on that Phone headset. Output admission failure retains input/text and never enables a public speaker. Phone/relay loss stops Live without direct-Watch, Phone-mic or TTS fallback. With no conversation selected when the call starts, the routing agent decides where work goes. You don't need to name a conversation or use a set sentence; the routing agent chooses it and Phone rechecks that choice before sending." else "Private headset output needs a positively confirmed Android communication route. If unavailable or disconnected, Live stops without a speaker fallback."
+        if (device == "Watch") "Watch Live uses real Watch microphone/speaker audio. An ordinary call on Wi-Fi or LTE runs on its own WebRTC connection from the Watch; the Phone keeps the sign-in and asks for the session. When the Watch is online only through the Phone's Bluetooth, or with a private or headset route, the call uses the paired Wear channel and the Phone's network instead; a failed direct call never falls back to that relay. Phone Live mode may be OFF, and a Watch call never uses the Phone microphone or input permission unless you chose a verified Phone headset input. No backend key is stored on Watch. A private Phone headset has exclusive output priority: Watch microphone and work continue, while provider audio plays only on that Phone headset. Output admission failure retains input/text and never enables a public speaker. Phone/relay loss stops Live without direct-Watch, Phone-mic or TTS fallback. With no conversation selected when the call starts, the routing agent decides where work goes. You don't need to name a conversation or use a set sentence; the routing agent chooses it and Phone rechecks that choice before sending." else "Private headset output needs a positively confirmed Android communication route. If unavailable or disconnected, Live stops without a speaker fallback."
+    ))
+
+    fun voiceOutput() = HelpTopic(VOICE_OUTPUT, "Voice playback device", listOf(
+        "Default follows the last accepted voice or Live request. Use headset can redirect it to a connected headset. None turns off all speech, including acknowledgements and Replay.",
+        "Choose the Phone speaker, Watch, any personal earphones, or one connected device by name. If it is unavailable, the reply stays in the chat and no other device plays it.",
+        "If Android is using another Bluetooth device, switch Android’s audio output to the device you chose. Tap Change output when the button is available.",
+        "Phone allows Live only on the Phone. Watch allows it only on the Watch. None disables Live on both. Talk and wake phrases send ordinary voice requests where Live is off. Your Live switches stay saved.",
     ))
 
     fun spokenReplies() = HelpTopic(SPOKEN_REPLIES, "Spoken replies", listOf(
-        "Live ON uses Live output audio for conversation messages and replies, never separate synthesis. These recording/STT/reply-speech options apply to operations admitted with Live OFF.",
-        "With Live OFF, the routing acknowledgement and the final reply always play. They play on whichever device, this phone or the Watch, " +
-            "sent the most recent accepted voice or Live request; text messages don't change that.",
+        "Live calls use their own audio. The response switches below apply to ordinary voice requests, including those sent when the playback device limits Live.",
+        "With Live off, acknowledgements and final replies follow Voice playback device. None keeps replies in text.",
         "\"Play first response\" and \"Play middle responses\" choose whether those earlier replies are spoken as well. " +
             "Both are saved on this phone.",
-        "With \"Use headset\" on and a headset connected, this phone's answers are spoken through the headset whatever " +
-            "these choices are, including, unless Phone Live is on, answers to messages you type.",
+        "When Use headset is on and speech goes to that headset, it also reads later replies and, unless Phone Live is on, answers to messages you type.",
     ))
 
     fun useHeadset() = HelpTopic(USE_HEADSET, "Use headset", listOf(
-        "Off by default, and set on this phone. Off leaves audio exactly as it is: Android's own headset routing still applies, " +
-            "this app neither forces nor blocks it.",
-        "On, while a headset is connected to this phone (wired headphones or headset, a USB headset, or a Bluetooth headset), every " +
-            "answer that is spoken is spoken only through that headset: answers to a request you spoke on this phone or on the " +
-            "Watch, later replies in that conversation (even with \"Speak later replies\" off), and, unless Phone Live is on, answers to messages you type. " +
-            "Nothing is played on the Watch's speaker or on this phone's speaker then, and the Watch is asked to stay silent, " +
-            "stopping any answer it was about to play or was playing. It doesn't lengthen how long a conversation is followed. " +
-            "With no headset connected nothing changes. Android can't always tell earbuds from a Bluetooth speaker: an audio device " +
-            "Android calls a headset or headphones counts, a car, a speaker or the phone's own speaker does not.",
+        "Off by default. This switch controls the microphone, buttons and tones. It chooses where speech plays only with Voice playback device set to Default.",
+        "With Default and this switch on, every answer goes only to the connected personal headset (wired, USB or Bluetooth). The Watch and this phone's speaker stay silent. When speech goes to this headset, the switch also enables later replies even with Speak later replies off and, unless Phone Live is on, answers to messages you type. Car kits are excluded. Android cannot always distinguish a speaker from earphones.",
         "The Watch is asked, not assumed: this phone counts the Watch as silent only after the Watch confirms it. A Watch that is " +
             "out of reach, an old Watch app, or one that hasn't reported yet is not counted, and answers still never play on it " +
             "while this phone is private; the Watch's confirmation can lag behind. An answer taken off the Watch's speaker may have " +
             "been partly heard there, and is spoken again from where it was not yet confirmed.",
-        "If the headset is unplugged or disconnects before or while an answer plays, that answer stops and is not moved to any " +
-            "speaker and does not start again when the headset returns; you get the text and a quiet new-reply notification instead. " +
-            "While this is on and a headset is connected the new-reply notification makes no sound of its own on this phone or the " +
-            "Watch; a paired watch or the system may still mirror it. Turning this off while an answer plays lets that answer " +
-            "finish on the same headset. It never changes the volume, Do Not Disturb or another app's audio, and Stop still stops.",
+        "If the headset playing a reply disconnects, playback stops and does not start again when the headset returns. The text stays in chat. New-reply notifications are quiet on both devices while speech goes to an external output. Turning this switch off lets a reply already on the headset finish there. It never changes the volume, Do Not Disturb or another app's audio.",
         "Microphone: on, when the connected headset has a microphone, recordings made on this phone (the mic button and after the " +
             "wake phrase) use it, and the screen says which microphone is used. A headset without a microphone, a missing " +
             "Bluetooth permission, or a headset that can't be reached falls back to this phone's microphone and says so. If the " +
@@ -139,7 +134,7 @@ object SettingsHelp {
             "How long: the window is chosen on this phone (1 minute to 3 days, 30 minutes by default). It is read when a voice " +
                 "request has been delivered and applies to that request's follow only: changing it later doesn't shorten or " +
                 "extend a request that is already being followed, only the next ones.",
-            "A later reply plays on the device of your latest voice request or Live request; if that device changed since the request and has Live on, it comes through Live. It waits while a voice request is being answered and " +
+            "With Default, a later reply plays on the device of your latest voice request or Live request; if that device changed since the request and has Live on, it comes through Live. It waits while a voice request is being answered and " +
                 "while the device it will play on records; a recording started on this phone stops it first (it plays again " +
                 "afterwards). It doesn't wait for the other device: a reply may play on the other device while one records, and " +
                 "nothing keeps the two apart acoustically.",
@@ -324,6 +319,6 @@ object SettingsHelp {
             "broadcast or physical delivery. A timeout while opening a session is reported as a timeout, not as in use.",
     ))
 
-    fun all(laterReplyWindowMinutes: Int): List<HelpTopic> = listOf(spokenReplies(), laterReplies(laterReplyWindowMinutes), useHeadset(), routing(),
+    fun all(laterReplyWindowMinutes: Int): List<HelpTopic> = listOf(spokenReplies(), voiceOutput(), laterReplies(laterReplyWindowMinutes), useHeadset(), routing(),
         phoneNavigation(), watchNavigation(), watch(), backgroundRelay(), wakePhrase(), wakePatterns(), standby(), vad(), waiting(), diagnostics(), chargingWake("Phone"), chargingWake("Watch"), sessionMarker())
 }

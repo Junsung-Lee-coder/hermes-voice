@@ -8,6 +8,7 @@ import android.os.Looper
 import com.rumi.hermesvoice.core.FakeDevices
 import com.rumi.hermesvoice.core.Gear
 import com.rumi.hermesvoice.core.HermesPlaybackException
+import com.rumi.hermesvoice.core.HermesPlaybackTransientException
 import com.rumi.hermesvoice.core.SpokenAudio
 import com.rumi.hermesvoice.core.SpokenRole
 import com.rumi.hermesvoice.core.VoiceOrigin
@@ -158,6 +159,68 @@ class PhonePrivateSpeakerRouteTest {
         assertEquals("device watch closed", 0, devices.watching)
         assertNotNull(shadowOf(audio).lastAbandonedAudioFocusRequest)
         assertFalse("file removed", java.io.File(player.path ?: "/none").exists())
+    }
+
+    @Test fun builtInSpeakerIgnoresHeadsetVolumeAndUnplugNoiseButStillRequiresExactReadback() {
+        devices.silent = true
+        val run = start(cue(Gear.speaker))
+        val player = playing()
+        assertEquals(true, player.mutedAtPlay)
+        assertTrue("preferred:${Gear.speaker.id}" in player.log)
+        player.started!!()
+        assertEquals(0, player.unmutes)
+        player.routed = Gear.speaker.id
+        player.routeListener!!()
+        assertEquals(listOf(Gear.speaker.id), player.unmutedWhileRoutedTo)
+        devices.disconnectAll()
+        player.noisyListener!!()
+        assertEquals(0, player.released)
+        player.completed!!()
+        assertTrue(run.result().isSuccess)
+    }
+
+    // MediaPlayer before setDataSource: native_setOutputDevice and enableAudioDeviceCallback both answer NO_INIT.
+    private class SourceFirstPlayer(val strict: StrictPlayer) : PlayerPort by strict {
+        var source: String? = null
+        var hears = false
+        override fun open(path: String) { source = path; strict.log += "open" }
+        override fun setPreferredDevice(deviceId: Int) = strict.setPreferredDevice(deviceId) && source != null
+        override fun watchRoute(onChange: () -> Unit, onNoisy: () -> Unit): AutoCloseable {
+            hears = source != null
+            return strict.watchRoute(onChange, onNoisy)
+        }
+    }
+
+    @Test fun aClipForOneOutputHasItsSourceBeforeTheOutputAndTheRouteWatchAreAskedFor() {
+        for (output in listOf(Gear.speaker, Gear.a2dp)) {
+            val strict = StrictPlayer(output.id)
+            val player = SourceFirstPlayer(strict)
+            val fixed = PhoneSpeakerSink(RuntimeEnvironment.getApplication(), devices, PlayerFactory { player })
+            val finished = AtomicInteger()
+            val run = scope.async { runCatching {
+                fixed.playConfirmed(SpokenAudio(ByteArray(64), "audio/mpeg"), cue(output)) { finished.incrementAndGet() }
+            } }
+            pump("play on ${output.name}, or its refusal") { strict.started != null || run.isCompleted }
+            assertEquals(listOf("mute:true", "open", "preferred:${output.id}", "watch", "play"), strict.log)
+            assertTrue("route changes are reported", player.hears)
+            assertEquals("the opened clip is the one played", player.source, strict.path)
+            strict.started!!()
+            assertEquals(1, strict.unmutes)
+            strict.completed!!()
+            assertTrue(run.result().isSuccess)
+            assertEquals(1, finished.get())
+        }
+    }
+
+    @Test fun aClipThatCannotBeOpenedEndsWithoutAStartAndLeavesNothingBehind() {
+        val strict = StrictPlayer(Gear.speaker.id)
+        val broken = object : PlayerPort by strict { override fun open(path: String) = throw java.io.IOException("unreadable") }
+        val fixed = PhoneSpeakerSink(RuntimeEnvironment.getApplication(), devices, PlayerFactory { broken })
+        val run = scope.async { runCatching { fixed.playConfirmed(SpokenAudio(ByteArray(64), "audio/mpeg"), cue(Gear.speaker)) {} } }
+        assertTrue("worth another try", run.result().exceptionOrNull() is HermesPlaybackTransientException)
+        assertFalse("play" in strict.log)
+        assertEquals(1, strict.released)
+        assertEquals(0, devices.watching)
     }
 
     @Test fun P01_aPrivateClipIsMutedBeforeTheNativePlayerStartsAndUnmutedOnlyAfterTheExactOutputIsNamed() {
@@ -522,6 +585,25 @@ class PhonePrivateSpeakerRouteTest {
         override fun release() { strict.release(); real.release() }
     }
 
+    @Test fun aRealNoisyBroadcastDoesNotStopThePinnedSpeaker() {
+        val app = RuntimeEnvironment.getApplication()
+        val player = StrictPlayer(Gear.speaker.id)
+        val hybrid = PhoneSpeakerSink(app, devices, PlayerFactory { attributes: AudioAttributes ->
+            HybridPlayer(player, AndroidPlayer(app, attributes))
+        })
+        val run = scope.async { runCatching {
+            hybrid.playConfirmed(SpokenAudio(ByteArray(64), "audio/mpeg"), cue(Gear.speaker)) {}
+        } }
+        pump("play") { player.started != null }
+        player.started!!()
+        assertEquals(1, player.unmutes)
+        app.sendBroadcast(Intent(AudioManager.ACTION_AUDIO_BECOMING_NOISY))
+        shadowOf(Looper.getMainLooper()).idle()
+        assertEquals(0, player.released)
+        player.completed!!()
+        assertTrue(run.result().isSuccess)
+    }
+
     @Test fun P23_aRealBecomingNoisyBroadcastThroughTheProductionAdapterMutesAndStopsTheSinkWhileReadbackIsStale() {
         val app = RuntimeEnvironment.getApplication()
         val stricts = mutableListOf<StrictPlayer>()
@@ -648,6 +730,22 @@ class PhonePrivateSpeakerRouteTest {
         assertEquals("the start did not unmute", 0f, shadow.leftVolume, 0f)
         shadow.invokeCompletionListener()
         assertEquals(listOf("started", "completed"), events)
+        player.release()
+        file.delete()
+    }
+
+    @Test fun A05_theAndroidPlayerAdapterTakesTheClipOnceWhenItIsOpenedBeforeItPlays() {
+        val player = AndroidPlayer(RuntimeEnvironment.getApplication(), attributes())
+        val file = java.io.File(RuntimeEnvironment.getApplication().cacheDir, "adapter-open.mp3").apply { writeBytes(ByteArray(16)) }
+        ShadowMediaPlayer.addMediaInfo(DataSource.toDataSource(file.absolutePath), ShadowMediaPlayer.MediaInfo(1000, -1))
+        val shadow = shadowOf(inner(player))
+        player.open(file.absolutePath)
+        assertEquals(ShadowMediaPlayer.State.INITIALIZED, shadow.state)
+        val events = mutableListOf<String>()
+        // A second setDataSource would throw: the player has left its idle state.
+        player.play(file.absolutePath, { events += "started" }, { events += "completed" }, { what, extra -> events += "error:$what/$extra" })
+        shadow.invokePreparedListener()
+        assertEquals(listOf("started"), events)
         player.release()
         file.delete()
     }

@@ -75,7 +75,7 @@ class WatchDeviceInputRoboTest {
             val failures=f("failures") as java.util.concurrent.atomic.AtomicInteger
             val uplink=f("uplink") as java.io.ByteArrayOutputStream
             if(wrong){assertTrue(await{failures.get()==1});assertEquals(0,uplink.size())}
-            else{assertTrue(await{uplink.size()>=28+com.rumi.hermesvoice.core.live.WatchRelayAudio.FRAME_BYTES});io.mockk.verify{record.setPreferredDevice(input)}}
+            else{assertTrue(await{runCatching{com.rumi.hermesvoice.core.live.WatchRelayAudio.read(java.io.DataInputStream(java.io.ByteArrayInputStream(uplink.toByteArray())),com.rumi.hermesvoice.core.live.WatchRelayAudio.UPLINK)}.isSuccess});io.mockk.verify{record.setPreferredDevice(input)}}
         }finally{d.cleanup()}
     }
     @Test fun stopRejectsLateFallbackAndNeverReopensCapture(){open();live.end();packet("input_watch",hold);packet("answer","phone-relay-ready");verifyNoInput();assertFalse(live.state.value.active)}

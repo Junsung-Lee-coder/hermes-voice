@@ -32,7 +32,8 @@ class PendingSendsTest {
         val other = pending(3, "ok", session = "sB", delivered = true)
         val history = listOf(row(10, "user", "ok"), row(11, "user", "ok"))
         val active = setOf(1L, 2L, 3L)
-        assertEquals(listOf(submitting, other), PendingSends.reconcile(listOf(accepted, submitting, other), "sA", history, active))
+        assertEquals(listOf(submitting.copy(claimedRowIds = setOf(11L)), other),
+            PendingSends.reconcile(listOf(accepted, submitting, other), "sA", history, active))
         val beforeAcceptance = accepted.copy(delivered = false)
         assertEquals(listOf(beforeAcceptance, submitting, other), PendingSends.reconcile(listOf(beforeAcceptance, submitting, other), "sA", history, active))
     }
@@ -70,6 +71,106 @@ class PendingSendsTest {
     @Test fun `the server may wrap the typed text with attachment references`() {
         val left = PendingSends.reconcile(listOf(pending(1, "see this")), "sA", listOf(row(11, "user", "@file:attachments/a.txt\nsee this")))
         assertTrue(left.isEmpty())
+    }
+
+    @Test fun `Discord and Slack sender labels leave the original words`() {
+        val words = "오, 되네? 최고!!"
+        for (label in listOf("[Sam] ", "[Sam | Slack user <@U123>] ", "[홍 길동] ")) {
+            assertTrue(label, PendingSends.reconcile(listOf(pending(1, words)), "sA", listOf(row(11, "user", label + words))).isEmpty())
+        }
+    }
+
+    @Test fun `files with and without words match past the reference warnings and attached context`() {
+        val file = OutgoingAttachment("note.txt", "text/plain", "note".toByteArray())
+        val warnings = "\n\n--- Context Warnings ---\n- truncated"
+        for (label in listOf("", "[Sam] ")) for (warning in listOf("", warnings)) {
+            for (words in listOf("see file", "")) {
+                val ref = if (words.isEmpty()) "@file:attachments/note-2.txt" else "@file:attachments/note.txt"
+                val body = if (words.isEmpty()) ref else "$ref\n$words"
+                val stored = "$label$body$warning\n\n--- Attached Context ---\n\n📄 $ref (1 tokens)\n```\nnote\n```"
+                val sent = pending(1, words, attachments = listOf(file))
+                assertTrue(stored, PendingSends.reconcile(listOf(sent), "sA", listOf(row(11, "user", stored))).isEmpty())
+            }
+        }
+    }
+
+    @Test fun `images with and without words match the trailing image line even below a label alone`() {
+        val image = OutgoingAttachment("x.png", "image/png", byteArrayOf(1))
+        val ref = "@image:/uploads/upload_x.png"
+        for ((words, stored) in listOf("see image" to "see image\n$ref", "see image" to "[Sam] see image\n$ref",
+            "" to ref, "" to "[Sam] \n$ref")) {
+            val sent = pending(1, words, attachments = listOf(image))
+            assertTrue(stored, PendingSends.reconcile(listOf(sent), "sA", listOf(row(11, "user", stored))).isEmpty())
+        }
+    }
+
+    @Test fun `only outer references and full context headings are removed`() {
+        val words = "first\n@file:literal\nlast --- Attached Context ---"
+        val stored = "[Sam] @file:one\n@file:two\n$words\n@image:three\n@image:four\n\n--- Context Warnings ---\n- warning"
+        val sends = listOf(pending(1, "first last"), pending(2, words))
+        assertEquals(listOf(1L), ids(PendingSends.reconcile(sends, "sA", listOf(row(11, "user", stored)))))
+    }
+
+    @Test fun `exact rows are reserved across all sends before reducing labels in either order`() {
+        val sends = listOf(pending(1, "foo"), pending(2, "[x] foo"))
+        for (order in listOf(sends, sends.reversed())) {
+            assertEquals(listOf(1L), ids(PendingSends.reconcile(order, "sA", listOf(row(11, "user", "[x] foo")))))
+            for (texts in listOf(listOf("[x] foo", "[Sam] foo"), listOf("[Sam] foo", "[x] foo"))) {
+                val history = listOf(row(11, "user", texts[0]), row(12, "user", texts[1]))
+                assertTrue(PendingSends.reconcile(order, "sA", history).isEmpty())
+            }
+        }
+    }
+
+    @Test fun `only one valid label is removed and typed references survive a label`() {
+        for (words in listOf("[x] foo", "@file:literal words", "@file:literal\nfoo")) {
+            val history = listOf(row(11, "user", "[Sam] $words"))
+            assertTrue(words, PendingSends.reconcile(listOf(pending(1, words)), "sA", history).isEmpty())
+        }
+        for (stored in listOf("[Sam] [x] foo", "[x|y] foo", "[x\ny] foo", "[[x]] foo", "[x]foo", "before [x] foo")) {
+            assertEquals(stored, listOf(1L), ids(PendingSends.reconcile(listOf(pending(1, "foo")), "sA", listOf(row(11, "user", stored)))))
+        }
+    }
+
+    @Test fun `a labelled row still has to be a newer user row in this conversation`() {
+        val sends = listOf(pending(1, "ok"), pending(2, "ok", session = "sB"))
+        val old = listOf(row(10, "user", "[Sam] ok"), row(11, "assistant", "[Sam] ok"))
+        assertEquals(sends, PendingSends.reconcile(sends, "sA", old))
+        assertEquals(listOf(2L), ids(PendingSends.reconcile(sends, "sA", old + row(12, "user", "[Sam] ok"))))
+    }
+
+    @Test fun `one labelled row replaces only the first equal send even on a second read`() {
+        val sends = listOf(pending(1, "ok", delivered = true), pending(2, "ok", delivered = true))
+        val history = listOf(row(11, "user", "[Sam] ok"))
+        val left = PendingSends.reconcile(sends, "sA", history)
+        assertEquals(listOf(2L), ids(left))
+        assertEquals(left, PendingSends.reconcile(left, "sA", history))
+        assertTrue(PendingSends.reconcile(left, "sA", history + row(12, "user", "[Sam] ok")).isEmpty())
+    }
+
+    @Test fun `acceptance preserves the first claim and an older page can supply the missing row`() {
+        val sends = listOf(pending(1, "ok", delivered = true), pending(2, "ok"))
+        val newest = listOf(row(12, "user", "[Sam] ok"))
+        val left = PendingSends.reconcile(sends, "sA", newest, setOf(2L))
+        val accepted = PendingSends.markDelivered(left, 2)
+        assertEquals(setOf(12L), accepted.single().claimedRowIds)
+        assertEquals(listOf(2L), ids(PendingSends.reconcile(accepted, "sA", newest)))
+        assertTrue(PendingSends.reconcile(accepted, "sA", listOf(row(11, "user", "[Sam] ok")) + newest).isEmpty())
+    }
+
+    @Test fun `a submit awaiting acceptance reserves just one row across both matching passes`() {
+        val sends = listOf(pending(1, "ok"), pending(2, "ok", delivered = true))
+        val history = listOf(row(11, "user", "ok"), row(12, "user", "[Sam] ok"))
+        val active = setOf(1L, 2L)
+        assertEquals(sends, PendingSends.reconcile(sends, "sA", history.takeLast(1), active))
+        assertEquals(listOf(1L), ids(PendingSends.reconcile(sends, "sA", history, active)))
+    }
+
+    @Test fun `a labelled literal file line goes to a text send before an attachment-only send`() {
+        val file = OutgoingAttachment("a.txt", "text/plain", byteArrayOf(1))
+        val sends = listOf(pending(1, "", attachments = listOf(file)), pending(2, "@file:attachments/a.txt"))
+        val history = listOf(row(11, "user", "[Sam] @file:attachments/a.txt"))
+        assertEquals(listOf(1L), ids(PendingSends.reconcile(sends, "sA", history)))
     }
 
     @Test fun `whitespace differences do not hide a match`() {

@@ -1,5 +1,6 @@
 package com.rumi.hermesvoice.phone
 
+import com.rumi.hermesvoice.core.headset.HeadsetText
 import com.rumi.hermesvoice.core.diag.FieldTrace
 import com.rumi.hermesvoice.core.diag.DiagSource
 import com.rumi.hermesvoice.field.AndroidFieldTrace
@@ -29,6 +30,8 @@ import com.rumi.hermesvoice.core.background.HoldReason
 import com.rumi.hermesvoice.core.background.WakeHolds
 import com.rumi.hermesvoice.core.headset.HeadsetMicRoute
 import com.rumi.hermesvoice.core.headset.HeadsetPolicy
+import com.rumi.hermesvoice.core.headset.VoiceOutput
+import com.rumi.hermesvoice.core.headset.VoiceRoute
 import com.rumi.hermesvoice.core.settings.AppSettings
 import com.rumi.hermesvoice.core.voice.TurnRouting
 import com.rumi.hermesvoice.core.voice.AssembledRoute
@@ -108,7 +111,7 @@ class PhoneApp : Application() {
     })
 
     private val settingsStore by lazy { SharedPreferencesKeyValueStore(prefs(AppSettings.PREFERENCES_NAME)) }
-    val settings: AppSettings by lazy { AppSettings(settingsStore) }
+    val settings: AppSettings by lazy { AppSettings(settingsStore, localStore) }
     val sharedVoiceSettings = MutableStateFlow<com.rumi.hermesvoice.core.settings.WatchSettings?>(null)
 
     /** This install's own flags (the relay opt-in, notifications asked), excluded from backup and transfer. */
@@ -426,13 +429,13 @@ class PhoneApp : Application() {
     /** The "not sent" states owed to Watch nodes until they acknowledge them; app-wide, so a rebuilt core keeps them. */
     val watchFailureOutbox: com.rumi.hermesvoice.core.watchlink.WatchFailureOutbox by lazy { com.rumi.hermesvoice.core.watchlink.WatchFailureOutbox(localStore) }
 
-    /**
-     * "Use headset" (Phone-only, off by default): the live audio endpoints, the one policy over them and the preference, and the
-     * choice of microphone for each new recording. Nothing here polls or runs as a service; endpoint changes are watched only
-     * around one playback or one recording.
-     */
     val headsetDevices: AndroidHeadsetDevices by lazy { AndroidHeadsetDevices(this) }
-    val headset: HeadsetPolicy by lazy { HeadsetPolicy({ settings.useHeadset }, headsetDevices) }
+    /**
+     * One Phone policy over the live endpoints, the device-local playback choice and "Use headset"
+     * (off by default). It selects the microphone for each new recording and the output for each clip.
+     * Device changes are observed through callbacks while needed, without polling or a dedicated service.
+     */
+    val headset: HeadsetPolicy by lazy { HeadsetPolicy({ settings.useHeadset }, headsetDevices) { settings.voiceOutput } }
     val headsetMic: HeadsetMicRoute by lazy { HeadsetMicRoute(headset, AndroidCommsLink(this)) }
     val recordFactory: RecordFactory by lazy { AndroidRecords.factory(this) }
 
@@ -459,14 +462,15 @@ class PhoneApp : Application() {
     }
 
     /**
-     * Tells the core and the Watch when the headset is the private output (the setting on and a personal headset output connected),
-     * so no reply is spoken on the Watch's or the Phone's speaker then. Started with the core; the device watch exists only while the setting is on.
+     * Tells the core and the Watch when a connected external Phone output takes speech so that neither
+     * built-in speaker plays the reply. Started with the app. The device callback is held while "Use headset"
+     * is enabled or an external output is selected.
      */
     val privateAudio: PrivateAudioHub by lazy {
         PrivateAudioHub(settings, headset, appScope,
             publish = { snapshot -> WatchSettingsSync.publish(this, snapshot) },
             onCore = { active ->
-                playbackPrivate.value = active
+                displayedRoute.value = settings.voiceOutput to headset.route()
                 mainScope.launch { liveWatch.privateChanged() }
                 wiring?.core?.orchestrator?.onPrivateOutputChanged(active)
             })
@@ -508,7 +512,7 @@ class PhoneApp : Application() {
             ContextCompat.registerReceiver(this, qaReceiver, android.content.IntentFilter(QA_ACTION), ContextCompat.RECEIVER_EXPORTED)
         }
         // Live ON is this process's normal condition: a process Android created asks for its resident, with no microphone type while hidden and no call. A refusal is said.
-        runCatching { if (settings.watchSettings().let { it.phoneLiveEnabled || it.watchLiveEnabled } && bodyScope() != null) live.syncResident() }
+        runCatching { if (settings.effectiveWatchSettings().let { it.phoneLiveEnabled || it.watchLiveEnabled } && bodyScope() != null) live.syncResident() }
         mainScope.launch { proactiveFollow.start() }
         publishCurrentLiveAccount()
     }
@@ -687,7 +691,7 @@ class PhoneApp : Application() {
         _relayStatus.value = relay.onVisible(microphoneWanted = false, microphonePermission = false)
         // The app's own wake flow resumes next: the background listening gives the microphone back first.
         phoneWake.onAppShown()
-        if (settings.useHeadset) privateAudio.refresh() // permission may have changed in Android Settings
+        if (settings.useHeadset || settings.voiceOutput.requiresExternal) privateAudio.refresh() // permission may have changed in Android Settings
         headsetMedia.refresh()
         live.onForeground()
     }
@@ -1267,7 +1271,7 @@ class PhoneApp : Application() {
     }
 
     private val currentRoute = MutableStateFlow<PlaybackRoute?>(null)
-    private val playbackPrivate = MutableStateFlow(false)
+    private val displayedRoute = MutableStateFlow<Pair<VoiceOutput, VoiceRoute>>(VoiceOutput.Default to VoiceRoute.LastDevice)
 
     /** Counts conversations created by voice turns (Phone or Watch origin), so the UI can reload its list. */
     val conversationsCreated = MutableStateFlow(0)
@@ -1351,11 +1355,29 @@ class PhoneApp : Application() {
         routedOpen.tryEmit(storedSessionId)
     }.also { navigation -> navigation.bindsNewChat = { origin -> origin == VoiceOrigin.PHONE && newChatShown } }
 
-    /** The admitted output route, with the Phone shown while its headset is the private output. */
+    internal fun voiceOutputChanged() {
+        wiring?.core?.orchestrator?.onVoiceOutputChanged()
+        displayedRoute.value = settings.voiceOutput to headset.route()
+        live.outputChanged()
+        privateAudio.refresh()
+        headsetMedia.refresh()
+        recordingCues.recheck()
+        connectionCue.refresh()
+        val saved = settings.watchSettings()
+        sharedVoiceSettings.value = saved
+        appScope.launch { runCatching { WatchSettingsSync.publish(this@PhoneApp, saved) } }
+    }
+
+    /**
+     * The admitted output for display. Bound Phone endpoints appear as Phone. Default has no target
+     * before the first accepted request, even if a headset is already connected.
+     */
     @OptIn(ExperimentalCoroutinesApi::class)
     val playbackDevice: StateFlow<VoiceOrigin?> = currentRoute
         .flatMapLatest { route -> route?.device ?: flowOf(null) }
-        .combine(playbackPrivate) { device, headsetOutput -> if (device != null && headsetOutput) VoiceOrigin.PHONE else device }
+        .combine(displayedRoute) { device, (choice, output) ->
+            if (device == null && choice == VoiceOutput.Default) null else output.device(device)
+        }
         .stateIn(appScope, SharingStarted.Eagerly, null)
 
     /** Turn ids, stages and where each utterance was confirmed played; no transcript or audio. */
@@ -1399,6 +1421,7 @@ class PhoneApp : Application() {
             log("later reply turn=${turnId.take(12)} played=$played ${if (played) "device" else "reason"}=$detail")
             laterReplies.value = when {
                 played -> "Later reply played on the ${if (detail == "watch") "Watch" else "phone"}"
+                detail == HeadsetText.OUTPUT_MISSING -> detail
                 detail == "queued for Live" -> "Later reply queued for Live"
                 else -> null
             }

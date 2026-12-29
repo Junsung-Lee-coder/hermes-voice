@@ -95,6 +95,10 @@ internal class WatchChannelMedia(private val app:WatchApp,private val node:Strin
     /** R32: the step and error of the first loss this media reported through [failed] (the setup observation only). */
     @Volatile var lossStep:WatchLiveSetupStep?=null;private set
     @Volatile var lossError:Throwable?=null;private set
+    /** R41: this media's relay counts (see [WatchRelayCounters]), updated per packet in constant time. */
+    private val captured=java.util.concurrent.atomic.AtomicLong();private val written=java.util.concurrent.atomic.AtomicLong()
+    private val capturedAudio=LivePcmMeter();@Volatile private var readWaitMaxNs=0L;@Volatile private var writeMaxNs=0L
+    override val relay:WatchRelayCounters get()=WatchRelayCounters(captured.get(),readWaitMaxNs/1_000_000,capturedAudio.chunks,capturedAudio.speechMs,written.get(),writeMaxNs/1_000_000)
     private fun lose(step:WatchLiveSetupStep,error:Throwable?=null){if(allowed()){lossStep=step;lossError=error;silence();app.scope.launch{if(current()&&!closed.get())failed()}}}
     override suspend fun connect(signal:suspend(String)->String,event:(String)->Unit)=liveWait(LiveBound.CONNECT,LiveLifetime.CONNECT_MS){
         val observation=coroutineContext[DiagTrace]?.live
@@ -131,7 +135,11 @@ internal class WatchChannelMedia(private val app:WatchApp,private val node:Strin
                 val sequence=synchronized(captureGate){
                     if(!muted&&!interrupted&&item.version==captureVersion&&item.epoch==captureEpoch)WatchRelayAudio.sequence(captureEpoch,++wireCounter) else null
                 }
-                if(sequence!=null&&!interrupted&&allowed()){encoded.reset();WatchRelayAudio.write(encoder,WatchRelayAudio.UPLINK,item.frame.copy(sequence=sequence));encoded.writeTo(outgoing);outgoing.flush()}
+                if(sequence!=null&&!interrupted&&allowed()){
+                    encoded.reset();WatchRelayAudio.write(encoder,WatchRelayAudio.UPLINK,item.frame.copy(sequence=sequence))
+                    val began=System.nanoTime();encoded.writeTo(outgoing);outgoing.flush();val took=System.nanoTime()-began
+                    written.incrementAndGet();if(took>writeMaxNs)writeMaxNs=took
+                }
             }}catch(c:CancellationException){throw c}catch(error:Exception){lose(WatchLiveSetupStep.RELAY_UPLINK,error)}
         }
         check(signal(WatchRelayAudio.OFFER)=="phone-relay-ready")
@@ -231,13 +239,15 @@ internal class WatchChannelMedia(private val app:WatchApp,private val node:Strin
                 microphone?.invoke(true)
                 var sequence=0L
                 while(allowed()&&!muted&&captureVersion==version){
-                    val bytes=ByteArray(WatchRelayAudio.FRAME_BYTES);var filled=0
+                    val bytes=ByteArray(WatchRelayAudio.FRAME_BYTES);var filled=0;val began=System.nanoTime()
                     while(filled<bytes.size&&allowed()&&!muted&&captureVersion==version){val n=record.read(bytes,filled,bytes.size-filled,AudioRecord.READ_BLOCKING);check(n>0&&n<=bytes.size-filled);filled+=n}
                     if(filled!=bytes.size||!allowed()||muted||captureVersion!=version)break
+                    val waited=System.nanoTime()-began;if(waited>readWaitMaxNs)readWaitMaxNs=waited
                     step=WatchLiveSetupStep.CAPTURE_ROUTE;check(routed()) {"Watch capture route changed; no microphone splice"};step=WatchLiveSetupStep.CAPTURE_READ
                     dialogue(bytes,true)
                     val frame=LivePcmFrame(WatchRelayAudio.sequence(epoch,++sequence),WatchRelayAudio.UPLINK_RATE,1,bytes)
                     if(!queue.trySend(Captured(version,epoch,frame)).isSuccess){lose(WatchLiveSetupStep.CAPTURE_OVERFLOW);break}
+                    captured.incrementAndGet();capturedAudio.count(bytes,1,WatchRelayAudio.UPLINK_RATE)
                 }
             }catch(c:CancellationException){throw c}
             catch(error:SecurityException){if(captureVersion==version)lose(step,error)}
@@ -262,7 +272,7 @@ internal class WatchChannelMedia(private val app:WatchApp,private val node:Strin
             val minimum=AudioTrack.getMinBufferSize(WatchRelayAudio.DOWNLINK_RATE,AudioFormat.CHANNEL_OUT_MONO,AudioFormat.ENCODING_PCM_16BIT);check(minimum>0)
             val prepared=AudioTrack.Builder().setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION).setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build())
                 .setAudioFormat(AudioFormat.Builder().setEncoding(AudioFormat.ENCODING_PCM_16BIT).setSampleRate(WatchRelayAudio.DOWNLINK_RATE).setChannelMask(AudioFormat.CHANNEL_OUT_MONO).build())
-                .setTransferMode(AudioTrack.MODE_STREAM).setBufferSizeInBytes(maxOf(minimum*2,WatchRelayAudio.DOWNLINK_FRAME_BYTES*4)).build()
+                .setTransferMode(AudioTrack.MODE_STREAM).setBufferSizeInBytes(maxOf(minimum*2,WatchRelayAudio.DOWNLINK_FRAME_BYTES*2)).build() // a 40 ms floor at 16 kHz, as before
             if(!allowed()||interrupted||privateOwned||!outputEnabled||!outputCurrent()){prepared.release();return@synchronized}
             player=prepared;check(prepared.state==AudioTrack.STATE_INITIALIZED);prepared.play();track=prepared
         }

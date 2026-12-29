@@ -500,7 +500,9 @@ object VoiceOutcomeText {
             "Delivered to ${outcome.route.destination.alias}" + if (outcome.route.created) " (new conversation)" else ""
         VoiceTurnOutcome.Stopped -> "Stopped"
         is VoiceTurnOutcome.DeliveredUnattributed -> "Delivered to ${outcome.route.destination.alias}"
-        is VoiceTurnOutcome.DeliveredResponseFailed -> "Delivered to ${outcome.route.destination.alias}"
+        is VoiceTurnOutcome.DeliveredResponseFailed ->
+            outcome.note?.takeIf { it == com.rumi.hermesvoice.core.headset.HeadsetText.OUTPUT_MISSING }
+                ?: "Delivered to ${outcome.route.destination.alias}"
         is VoiceTurnOutcome.RoutingRejected -> "Not delivered: routing rejected (${outcome.reason})"
         is VoiceTurnOutcome.NotDelivered -> {
             // Before the submission started nothing reached Hermes: that is "not sent". From the submission on, whether it arrived is not known here.

@@ -14,6 +14,7 @@ import androidx.lifecycle.viewModelScope
 import com.rumi.hermesvoice.core.ChatSendResult
 import com.rumi.hermesvoice.core.HermesAuthRequiredException
 import com.rumi.hermesvoice.core.VoiceOrigin
+import com.rumi.hermesvoice.core.headset.VoiceOutput
 import com.rumi.hermesvoice.core.attachments.AttachmentRef
 import com.rumi.hermesvoice.core.attachments.FilePreview
 import com.rumi.hermesvoice.core.attachments.PreviewKind
@@ -211,7 +212,8 @@ data class PhoneUiState(
     val createClosedRequest: Long = 0,
     /** Speak later replies (Settings; informed opt-in, off by default). */
     val speakLater: Boolean = false,
-    /** Use headset (Settings; Phone-only, off by default): a connected headset takes the Phone's spoken answers and recordings. */
+    val voiceOutput: VoiceOutput = VoiceOutput.Default,
+    /** Phone-only, off by default. Controls headset recording and, with Default output, spoken answers. */
     val useHeadset: Boolean = false,
     /** Which microphone the current or last recording really used, when "Use headset" is on and a headset is connected (null: nothing to say). */
     val micNotice: String? = null,
@@ -708,6 +710,7 @@ class PhoneViewModel(application: Application) : AndroidViewModel(application), 
         routingEnabled = app.settings.routingEnabled,
         autoNavigate = app.settings.autoNavigateToRouted,
         speakLater = app.laterConsent.enabled,
+        voiceOutput = app.settings.voiceOutput,
         useHeadset = app.settings.useHeadset,
         laterReplyWindowMinutes = app.settings.laterReplyWindowMinutes,
         )
@@ -1995,7 +1998,7 @@ class PhoneViewModel(application: Application) : AndroidViewModel(application), 
      */
     fun startHandsFree(silenceMs: Long, claimId: String? = null, held: MicrophoneClaim? = null,
                        captureEnded: (() -> Unit)? = null): Boolean {
-        if (app.settings.watchSettings().phoneLiveEnabled) {
+        if (app.settings.effectiveWatchSettings().phoneLiveEnabled) {
             held?.release()
             return app.live.start(wakeTurn = true, wakeClaimId = claimId, captureEnded = captureEnded)
         }
@@ -2083,7 +2086,7 @@ class PhoneViewModel(application: Application) : AndroidViewModel(application), 
 
     /** The recognizer heard the whole request with the wake phrase: one end pulse, then send it as text. */
     fun sendRecognizedRequest(text: String, claimId: String? = null, held: MicrophoneClaim? = null) {
-        if (app.settings.watchSettings().phoneLiveEnabled) {
+        if (app.settings.effectiveWatchSettings().phoneLiveEnabled) {
             held?.release()
             app.live.start(recognizedText = text, wakeTurn = true, wakeClaimId = claimId); return // transfer the exact episode, never release before Live admission.
         }
@@ -2190,11 +2193,23 @@ class PhoneViewModel(application: Application) : AndroidViewModel(application), 
         _state.update { it.copy(speakLater = on) }
     }
 
+    internal val outputs get() = app.headset
+
+    fun setVoiceOutput(choice: VoiceOutput) {
+        if (choice == app.settings.voiceOutput) return
+        app.settings.voiceOutput = choice
+        app.voiceOutputChanged()
+        _state.update {
+            it.copy(voiceOutput = choice, watch = app.settings.watchSettings(),
+                voiceStatus = if (it.voiceStatus == HeadsetText.OUTPUT_MISSING) "" else it.voiceStatus)
+        }
+    }
+
     fun bluetoothPermissionChanged() = app.privateAudio.refresh()
 
     /**
-     * "Use headset" (off by default; Phone-only). It governs new spoken answers and new recordings; an accepted
-     * recording or a playback already on the headset is never changed by toggling it.
+     * "Use headset" governs new recordings and the Default output for new answers. An accepted
+     * recording or a reply already playing on the headset keeps its binding when the switch changes.
      */
     fun setUseHeadset(on: Boolean) {
         if(app.settings.useHeadset!=on) app.live.headsetPolicyChanging()

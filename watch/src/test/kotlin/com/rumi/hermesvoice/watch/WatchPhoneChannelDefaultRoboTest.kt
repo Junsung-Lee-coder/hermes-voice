@@ -8,7 +8,9 @@ import android.media.AudioTrack
 import android.os.Looper
 import com.google.android.gms.tasks.Tasks
 import com.google.android.gms.wearable.*
+import com.rumi.hermesvoice.core.live.LivePcmFrame
 import com.rumi.hermesvoice.core.live.WatchLiveWire
+import com.rumi.hermesvoice.core.live.WatchRelayAudio
 import com.rumi.hermesvoice.core.settings.WatchSettings
 import io.mockk.*
 import kotlinx.coroutines.Job
@@ -82,16 +84,20 @@ class WatchPhoneChannelDefaultRoboTest {
         assertTrue(await{sent.mapNotNull{WatchLiveWire.parse(it)}.any{it.op=="offer"}});packet("answer","phone-relay-ready");packet("event","{\"type\":\"session.started\",\"session\":{\"id\":\"fixture\"}}")
         assertTrue(await{live.state.value.active&&!live.state.value.pending})
     }
+    /** One relay packet with the shared codec, and the codec's own decoding of it: what the far end can carry (R41: IMA ADPCM). */
+    private fun encoded(direction:Int,bytes:ByteArray)=ByteArrayOutputStream().also{WatchRelayAudio.write(DataOutputStream(it),direction,LivePcmFrame(1,WatchRelayAudio.rateOf(direction),1,bytes))}.toByteArray()
+    private fun heard(direction:Int,bytes:ByteArray)=WatchRelayAudio.read(DataInputStream(ByteArrayInputStream(encoded(direction,bytes))),direction).pcm
+    private fun firstUplink()=runCatching{WatchRelayAudio.read(DataInputStream(ByteArrayInputStream(uplink.toByteArray())),WatchRelayAudio.UPLINK)}.getOrNull()
     @Test fun noWatchInternetDefaultCapturesRealWatchPcmToPhoneAndReturnedFramesReachWatchSpeaker(){
-        start();permits.release();assertTrue(await{uplink.size()>=28+640&&reads.get()>0})
-        val input=DataInputStream(ByteArrayInputStream(uplink.toByteArray()));assertEquals(0x48565233,input.readInt());assertEquals(1,input.readInt());assertEquals(1L,input.readLong());assertEquals(16000,input.readInt());assertEquals(1,input.readInt());assertEquals(640,input.readInt());assertArrayEquals(microphone.copyOf(640),ByteArray(640).also{input.readFully(it)})
-        packet("output","true");val bytes=ByteArray(960){(it%107).toByte()};DataOutputStream(phone).apply{writeInt(0x48565233);writeInt(2);writeLong(1);writeInt(48000);writeInt(1);writeInt(960);write(bytes);flush()}
-        assertTrue(await{played.isNotEmpty()});assertArrayEquals(bytes,played.first());assertTrue(live.state.value.inputActive)
+        start();permits.release();assertTrue(await{firstUplink()!=null&&reads.get()>0})
+        val up=firstUplink()!!;assertEquals(1L,up.sequence);assertEquals(16000,up.sampleRate);assertEquals(1,up.channels);assertArrayEquals(heard(WatchRelayAudio.UPLINK,microphone.copyOf(640)),up.pcm)
+        packet("output","true");val bytes=ByteArray(WatchRelayAudio.DOWNLINK_FRAME_BYTES){(it%107).toByte()};phone.write(encoded(WatchRelayAudio.DOWNLINK,bytes));phone.flush()
+        assertTrue(await{played.isNotEmpty()});assertArrayEquals(heard(WatchRelayAudio.DOWNLINK,bytes),played.first());assertTrue(live.state.value.inputActive)
         assertFalse(app.settings.value.phoneLiveEnabled);assertFalse(app.voice.capturing)
     }
     @Test fun privateOutputAdmissionSuppressesWatchSpeakerWithoutSwitchingAwayFromWatchMicrophone(){
         start();packet("private","private-output");packet("output","true");permits.release();assertTrue(await{reads.get()>0})
-        DataOutputStream(phone).apply{writeInt(0x48565233);writeInt(2);writeLong(1);writeInt(48000);writeInt(1);writeInt(960);write(ByteArray(960){3});flush()};idle();assertTrue(played.isEmpty());assertTrue(live.state.value.active)
+        phone.write(encoded(WatchRelayAudio.DOWNLINK,ByteArray(WatchRelayAudio.DOWNLINK_FRAME_BYTES){3}));phone.flush();idle();assertTrue(played.isEmpty());assertTrue(live.state.value.active)
         live.end();packet("answer","old");idle();assertFalse(live.state.value.active);assertEquals(1,opens.get())
     }
 }
