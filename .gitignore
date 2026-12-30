@@ -36,6 +36,7 @@ secrets/
 google-services.json
 
 # Logs, databases and temporary files
+__pycache__/
 *.log
 logs/
 *.db

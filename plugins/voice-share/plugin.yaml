@@ -1,0 +1,4 @@
+name: voice-share
+version: 1.0.2
+description: Share the current conversation with Hermes Voice and mirror app questions in chat.
+provides_hooks: [pre_llm_call]

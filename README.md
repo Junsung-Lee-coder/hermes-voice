@@ -24,7 +24,7 @@ This source is Phone **version 103** (`0.1.78-live-dev`) and Watch **version 101
 - **Voice requests**: tap **Talk** on the Phone, or press and hold for one second on the Watch. Speech is transcribed and answers are spoken with the speech providers configured on your dashboard.
 - **Live mode** (off by default): a real-time spoken conversation with GPT-Live on either device, which hands actual work to Hermes. See [Live mode](#live-mode).
 - **Voice routing** (on by default): a voice request goes to the conversation selected when recording starts. With none selected, Hermes picks or creates one.
-- **Sessions made elsewhere**: a session started in the terminal, Desktop or Discord shows up here once it is marked on the server. See [Sessions made elsewhere](#sessions-made-elsewhere).
+- **Sessions made elsewhere**: a session started in the terminal, Desktop or Discord shows up here once it is marked on the server. The optional `voice-share` plugin lets you mark it in chat. See [Sessions made elsewhere](#sessions-made-elsewhere).
 - **Hands-free options** (off by default): a wake phrase, listening in the background, and later replies read aloud.
 - **Private headset output** with recording controls on the headset (off by default). See [Headset mode](#headset-mode).
 - **One place for settings**: the Phone holds the settings for both devices and syncs the Watch's to it. Theme and text size apply to the Phone.
@@ -124,7 +124,7 @@ Hermes keeps two labels on every session. `source` says which client the session
 
 What follows from that:
 
-- **Using a session made elsewhere.** Someone with write access to the Hermes database sets that session's `created_source` to `recorder-phone`. The [marker guide](docs/created-source-marker.md) has the backup, commands, checks and rollback. On the next **Refresh** or launch the Phone adds the session with its existing history and gives it a voice alias made from its title. The app copies, renames and sends nothing for that, and changes neither `source` nor Discord routing. The Watch shows a session after the Phone has added it.
+- **Using a session made elsewhere.** With the optional [voice-share plugin](plugins/voice-share/README.md), type `/voice-share` in the chat to set the marker or `/voice-unshare` to remove it. If you have write access to the Hermes database, you can also set the session's `created_source` to `recorder-phone` by hand. The [marker guide](docs/created-source-marker.md) has the backup, commands, checks and rollback. On the next **Refresh** or launch the Phone adds the session with its existing history and gives it a voice alias made from its title. The app copies, renames and sends nothing for that, and changes neither `source` nor Discord routing. The Watch shows a session after the Phone has added it.
 - **What the marker means.** It makes a session eligible; it does not mean this app created it. Setting it by hand replaces the record of where the session began, so do it only for sessions you mean to use here, and keep a backup. Do not mark scheduled-job, Kanban, sub-agent, routing or other internal sessions.
 - **After a reinstall.** If the app's local record is gone, for example after its data was cleared, conversations it created are no longer listed until they are marked by hand.
 - **Taking the marker off.** The next send or voice request to that session is refused and it leaves the list. Its alias and place are kept, and it returns when the marker does. A request that was already accepted is not cancelled.
@@ -221,6 +221,7 @@ Two Gradle properties change debug builds. Both are off unless you pass them:
 | `phone/` | Android app (Jetpack Compose): sign-in, conversations, chat, voice, Live, settings, headset controls, Watch bridge. Has its own Android tests |
 | `watch/` | Wear OS app (Compose for Wear OS): conversation reader, voice, Live, optional wake phrase, playback. Has its own Android tests |
 | `android-shared/` | Android code compiled into both apps: reply notifications and the debug field trace |
+| `plugins/voice-share/` | Optional Hermes plugin for sharing conversations with Hermes Voice |
 | `scripts/` | `core-jvm-check.sh`, the Gradle-free core compile check |
 | `android-test-harness/` | Test-only Gradle additions for the Robolectric tests |
 | `docs/` | [Marker guide](docs/created-source-marker.md) for server administrators, and README artwork |
