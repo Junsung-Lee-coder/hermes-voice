@@ -57,9 +57,8 @@ data class NewChatTurn(val id: Long, val text: String, val phase: NewChatPhase, 
  * routing session ([com.rumi.hermesvoice.core.HermesVoiceCore.routeTyped]); its decision is carried out by the app's existing validated
  * executors: a route opens that conversation, a create goes through the journalled create/created_source/registry path
  * ([com.rumi.hermesvoice.core.sessions.AppSessionRepository.createForTurn]), and the router's request is then sent through [TextSends] (its
- * typed-last custody and destination acceptance). Typed input never goes through the voice orchestrator: no acknowledgement or answer is
- * spoken for it and it is never a voice acceptance. The router's own acceptance of the typed words is a typed acceptance (typed-last); a
- * question or "no work" is shown, never turned into a failure. Nothing is ever resent or created again by this class.
+ * typed-last custody and destination acceptance). Router acceptance is typed input, with no voice acknowledgement.
+ * The router's question is a reply. Neither a question nor "no work" is a failure.
  *
  * An outcome that arrives after its New chat is no longer on screen (the user went back, opened another conversation, or a later New chat
  * replaced it) is not lost: it is said on the screen's existing line beside Talk, and a definitively unsent request (its submit never

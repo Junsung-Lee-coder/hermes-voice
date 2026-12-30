@@ -185,7 +185,7 @@ data class PhoneUiState(
     val themeMode: ThemeMode = ThemeMode.DARK,
     /** This phone's text size as a percent of the Android system font scale (80..140, default 100). */
     val fontScalePercent: Int = PhoneDisplaySettings.DEFAULT,
-    /** Where spoken acks and replies play: the device of the latest accepted voice request. */
+    /** Current playback target for acknowledgements and spoken replies. */
     val playbackDevice: VoiceOrigin? = null,
     /** Whether the Watch app is reachable over the Data Layer; null until checked. */
     val watchReachable: Boolean? = null,
@@ -2182,13 +2182,8 @@ class PhoneViewModel(application: Application) : AndroidViewModel(application), 
     /** A permission answer came back: background listening re-checks the platform's state. */
     fun onPermissionsChanged() = app.phoneWake.onEligibilityChanged()
 
-    /**
-     * The informed opt-in to speak later replies (off by default). Off also ends every follow and any
-     * later reply waiting or playing now.
-     */
     fun setSpeakLaterReplies(on: Boolean) {
         app.laterConsent.enabled = on
-        if (!on) app.stopLaterReplies()
         app.laterConsentChanged()
         _state.update { it.copy(speakLater = on) }
     }
@@ -2212,7 +2207,7 @@ class PhoneViewModel(application: Application) : AndroidViewModel(application), 
      * recording or a reply already playing on the headset keeps its binding when the switch changes.
      */
     fun setUseHeadset(on: Boolean) {
-        if(app.settings.useHeadset!=on) app.live.headsetPolicyChanging()
+        if (app.settings.useHeadset != on && !app.settings.voiceOutput.explicit) app.live.headsetPolicyChanging()
         app.settings.useHeadset = on
         app.privateAudio.refresh()
         app.headsetMedia.refresh()

@@ -4,10 +4,16 @@ import android.Manifest
 import android.app.NotificationManager
 import android.os.Looper
 import com.google.android.gms.tasks.Tasks
-import com.google.android.gms.wearable.ChannelClient
 import com.google.android.gms.wearable.DataItem
+import com.google.android.gms.wearable.ChannelClient
 import com.google.android.gms.wearable.Wearable
 import com.rumi.hermesvoice.core.FakeHermesDashboard
+import com.rumi.hermesvoice.core.ChatSendResult
+import com.rumi.hermesvoice.core.chat.DispatchedSend
+import com.rumi.hermesvoice.core.chat.PendingSend
+import com.rumi.hermesvoice.core.headset.outputKey
+import com.rumi.hermesvoice.core.net.OutgoingAttachment
+import com.rumi.hermesvoice.core.sessions.AppSources
 import com.rumi.hermesvoice.core.FakeDevices
 import com.rumi.hermesvoice.core.Gear
 import com.rumi.hermesvoice.core.SpokenRole
@@ -434,42 +440,284 @@ class PhoneOutputHandoffRoboTest : PhoneRoboBase() {
         assertFalse(played.any { it.text == "After Stop" })
     }
 
-    @Test fun typedAdmissionKeepsTheSameDeviceFinalAndLaterReplyPlaying() {
+    private fun typedInput() {
+        val scope = app.bodyScope()!!
+        app.replyInput.acceptedTyped(scope, requireNotNull(app.replyInput.beginTyped(scope)), OutputOwner(phone))
+        app.live.inputModeChanged()
+    }
+
+    @Test fun defaultTypedAdmissionSilencesSameDeviceFinalAndLaterEvenAfterAnotherVoice() {
         modes(phoneLive = true)
         val session = conversation("turn")
         fake.turnBehavior = { if (it == session) "hold" else "start_first" }
-        val finishPlayback = CompletableDeferred<Unit>()
-        val starts = AtomicInteger()
-        val sink = PlaybackSink { _, cue ->
-            if (cue.role == SpokenRole.FINAL && !cue.later) {
-                starts.incrementAndGet()
-                finishPlayback.await()
-            }
-            played += cue
-        }
-        val done = launchTurn(session, phone, "turn-during-typed", "Own final", sink = sink)
+        val done = launchTurn(session, phone, "turn-during-typed", "Own final")
         assertTrue(await { fake.heldTurns.containsKey(session) })
-        fun acceptTypedSend() {
-            val scope = app.bodyScope()!!
-            val typed = requireNotNull(app.replyInput.beginTyped(scope))
-            app.replyInput.acceptedTyped(scope, typed)
-            app.live.inputModeChanged()
-            assertTrue(app.replyInput.state().text)
-        }
-        acceptTypedSend()
+        typedInput()
+        assertTrue(app.replyInput.state().text)
+        val before = fake.speakRequests.get()
         fake.finishHeldTurn(session)
-        assertTrue(await { starts.get() == 1 })
-        acceptTypedSend()
-        modes()
-        settle()
-        finishPlayback.complete(Unit)
         assertTrue(await { done.isCompleted })
-        assertEquals(1, starts.get())
-        assertTrue(played.any { it.device == phone && it.role == SpokenRole.FINAL && it.text == "Own final" })
-        modes(phoneLive = true)
         later(session, "Same device later", "same-device-later")
-        assertTrue(await { played.any { it.device == phone && it.later && it.text == "Same device later" } })
+        settle()
+        assertEquals(before, fake.speakRequests.get())
+        turn(conversation("next"), phone)
+        later(session, "Old subscription", "stale")
+        settle()
+        assertEquals(listOf("New answer"), played.filter { it.role == SpokenRole.FINAL }.map { it.text })
         assertNoLiveOutput()
+    }
+
+    @Test fun storageFailureAloneLeavesAnOwnVoiceAnswerPlayable() = runBlocking {
+        modes()
+        val request = scopedRequest()
+        val session = conversation("own")
+        val handoff = app.outputHandoff
+        handoff.voiceActivated(phone, null, OutputActivation.TURN, request.namespace)
+        handoff.submitted(request)
+        val input = app.replyInput
+        SessionReplyInput::class.java.getDeclaredField("safe").apply { isAccessible = true }.setBoolean(input, false)
+        assertFalse(input.state().playable)
+        val reply = AutomaticReply(request, session, null, "", SpokenRole.FINAL, 1, "Own answer",
+            app.live.clockNow() + 2_000, false)
+        val result = handoff.deliver(reply) { moved, current, confirmed ->
+            assertFalse(moved)
+            assertTrue(current())
+            confirmed()
+            true
+        }
+        assertEquals(AutomaticReplyResult.PLAYED, result)
+    }
+
+    @Test fun pendingTypedSubmitHoldsOwnAnswerUntilProvenNotSent() {
+        modes()
+        val session = conversation("held")
+        fake.turnBehavior = { "hold" }
+        val done = launchTurn(session, phone, "held", "Released")
+        assertTrue(await { fake.heldTurns.containsKey(session) })
+        val scope = app.bodyScope()!!
+        val token = app.replyInput.beginTyped(scope)
+        app.live.inputModeChanged()
+        fake.finishHeldTurn(session)
+        settle()
+        assertFalse(done.isCompleted)
+        assertFalse(played.any { it.role == SpokenRole.FINAL })
+        app.replyInput.finishedTyped(scope, token, ChatSendResult.Failed("refused"))
+        app.live.inputModeChanged()
+        assertTrue(await { done.isCompleted })
+        assertEquals(1, played.count { it.text == "Released" })
+    }
+
+    private fun recordingOutputs(): ConcurrentLinkedQueue<PlayRequest> {
+        connectedEarphones()
+        val core = app.wiring().core
+        val sink = PlaybackSink { _, cue -> played += cue }
+        VoiceTurnOrchestrator::class.java.getDeclaredField("privateSink").apply { isAccessible = true }.set(core.orchestrator, sink)
+        app.outputHandoff.installed(core.orchestrator.playbackRoute, core.watchAcks, sink)
+        app.outputHandoff.reachableNodes = { listOf(node) }
+        val watchClips = ConcurrentLinkedQueue<PlayRequest>()
+        val data = Wearable.getDataClient(app)
+        val channels = Wearable.getChannelClient(app)
+        // The app publishes to the Watch meanwhile: a call between every {} and its answer breaks this thread's recording,
+        // so the answers are made first.
+        val stored = Tasks.forResult(mockk<DataItem>(relaxed = true))
+        val channel = mockk<ChannelClient.Channel>()
+        val opened = Tasks.forResult(channel)
+        val closed = Tasks.forResult<Void>(null)
+        every { data.putDataItem(any()) } returns stored
+        every { channels.close(channel) } returns closed
+        every { channels.openChannel(node, match { it.startsWith(WatchLinkPaths.PLAY_PREFIX) }) } returns opened
+        every { channels.getOutputStream(channel) } answers {
+            val output: OutputStream = object : ByteArrayOutputStream() {
+                override fun close() {
+                    val clip = PlayRequest.fromFrame(LinkFrame.decode(toByteArray()))
+                    watchClips += clip
+                    core.watchAcks.onPlayedMessage(node, PlayedAck(clip.turnId, clip.sequence, ok = true).encode())
+                }
+            }
+            Tasks.forResult(output)
+        }
+        return watchClips
+    }
+
+    @Test fun realTextSendsUseTheChosenOutputForSharedAnswersAndLaterReplies() {
+        val watchClips = recordingOutputs()
+        modes(phoneLive = true, watchLive = true, consent = false)
+        val wiring = app.wiring()
+        app.outputHandoff.voiceActivated(watch, node, OutputActivation.TURN, app.bodyScope())
+        for ((index, choice) in listOf(VoiceOutput.Default, VoiceOutput.None, VoiceOutput.Phone, VoiceOutput.Watch,
+            VoiceOutput.Headset, VoiceOutput.Device(Gear.a2dp.outputKey())).withIndex()) {
+            app.settings.useHeadset = choice == VoiceOutput.Default
+            app.settings.voiceOutput = choice
+            app.voiceOutputChanged()
+            val session = conversation("typed$index")
+            val answer = "Shared answer $index"
+            val uid = "typed-$index"
+            fake.turnBehavior = { if (it == session) "hold" else "start_first" }
+            fake.scripts[session] = { listOf("message.complete" to JSONObject().put("status", "complete").put("text", answer).put("message_uid", uid)) }
+            val id = app.textSends.ids.incrementAndGet()
+            val file = OutgoingAttachment("notes.txt", "text/plain", "shared".toByteArray())
+            val send = DispatchedSend(id, session, "question", listOf(file))
+            val before = fake.speakRequests.get()
+            app.textSends.start(wiring.core.chat, PendingSend(send, 0), app.asyncActionOrigin(wiring))
+            assertTrue(await { fake.heldTurns.containsKey(session) && app.textSends.activeSend(id)?.delivered == true })
+            val messages = fake.rows.getValue(session).messages
+            val user = messages.last { it.optString("role") == "user" }
+            user.put("content", "[Sam] " + user.optString("content"))
+            fake.finishHeldTurn(session, uid)
+            assertTrue(await { id !in app.textSends.activeIds() })
+            if (choice.explicit) {
+                assertTrue(await { app.outputHandoff.told(app.outputHandoff.identity(app.bodyScope(), session, null, uid)) })
+                later(session, "Later $index", "late-$index")
+                assertTrue(await { app.outputHandoff.told(app.outputHandoff.identity(app.bodyScope(), session, null, "late-$index")) })
+                assertEquals(before + 2, fake.speakRequests.get())
+                if (choice == VoiceOutput.Watch) {
+                    assertEquals(listOf(false, true), watchClips.map { it.later })
+                    assertTrue(played.isEmpty())
+                } else {
+                    assertEquals(listOf(answer, "Later $index"), played.map { it.text })
+                    assertTrue(played.all { it.headset == if (choice == VoiceOutput.Phone) Gear.speaker else Gear.a2dp })
+                    assertTrue(watchClips.isEmpty())
+                }
+            } else {
+                settle()
+                assertEquals(before, fake.speakRequests.get())
+            }
+            assertTrue(media.isEmpty())
+            played.clear()
+            watchClips.clear()
+        }
+    }
+
+    @Test fun explicitOutputsKeepVoiceFinalAndFollowDuringTypedInputWithSwitchesOff() {
+        val watchClips = recordingOutputs()
+        modes(consent = false)
+        val model = PhoneViewModel(app)
+        for ((index, choice) in listOf(VoiceOutput.Phone, VoiceOutput.Watch, VoiceOutput.Headset).withIndex()) {
+            app.settings.voiceOutput = choice
+            app.voiceOutputChanged()
+            val session = conversation("voice$index")
+            fake.turnBehavior = { if (it == session) "hold" else "start_first" }
+            val done = launchTurn(session, phone, "voice-turn-$index", "Own $index")
+            assertTrue(await { fake.heldTurns.containsKey(session) })
+            typedInput()
+            assertTrue(app.replyInput.state().playable)
+            fake.finishHeldTurn(session)
+            assertTrue(await { done.isCompleted })
+            model.setSpeakLaterReplies(true)
+            model.setSpeakLaterReplies(false)
+            later(session, "Later $index", "v-late-$index")
+            assertTrue(await { app.outputHandoff.told(app.outputHandoff.identity(app.bodyScope(), session, null, "v-late-$index")) })
+            if (choice == VoiceOutput.Watch) {
+                assertEquals(2, watchClips.count { it.deferrable || it.later })
+                assertTrue(played.isEmpty())
+            } else {
+                val finals = played.filter { it.role == SpokenRole.FINAL }
+                assertEquals(listOf("Own $index", "Later $index"), finals.map { it.text })
+                assertTrue(finals.all { it.headset == if (choice == VoiceOutput.Phone) Gear.speaker else Gear.a2dp })
+                assertTrue(watchClips.isEmpty())
+            }
+            played.clear()
+            watchClips.clear()
+        }
+    }
+
+    @Test fun typedNewChatClarificationUsesTheChosenDeviceOnce() {
+        recordingOutputs()
+        app.settings.voiceOutput = VoiceOutput.Phone
+        app.voiceOutputChanged()
+        fake.sourceScripts[AppSources.ROUTER] = { prompt ->
+            val ref = Regex("\"ref\":\"([^\"]+)\"").find(prompt)!!.groupValues[1]
+            listOf(FakeHermesDashboard.complete(JSONObject().put("ref", ref).put("action", "clarify")
+                .put("question", "Which project?").toString()))
+        }
+        app.newChatSends.start(app.asyncActionOrigin(app.wiring()), "clarification", app.textSends.ids.incrementAndGet(),
+            "Please check", emptyList())
+        assertTrue(await { played.isNotEmpty() })
+        settle()
+        assertEquals("Which project?", played.single().text)
+        assertEquals(Gear.speaker, played.single().headset)
+    }
+
+    @Test fun typedSendOnTheActiveConversationIsToldOnceByLiveWithoutTts() {
+        recordingOutputs()
+        app.settings.voiceOutput = VoiceOutput.Phone
+        modes(phoneLive = true, consent = false)
+        val session = conversation("active")
+        assertTrue(app.live.start())
+        assertTrue(await { app.live.state.value.ready })
+        app.live.bindSession(session)
+        assertTrue(await { app.live.state.value.boundSessionId == session })
+        val wiring = app.wiring()
+        val id = app.textSends.ids.incrementAndGet()
+        fake.turnBehavior = { if (it == session) "hold" else "start_first" }
+        fake.scripts[session] = { listOf("message.complete" to JSONObject().put("status","complete")
+            .put("text", "Typed during the call").put("message_uid", "live-typed")) }
+        val send = DispatchedSend(id, session, "question", emptyList())
+        app.textSends.start(wiring.core.chat, PendingSend(send, 0), app.asyncActionOrigin(wiring))
+        assertTrue(await { fake.heldTurns.containsKey(session) && app.textSends.activeSend(id)?.delivered == true })
+        fake.finishHeldTurn(session, "live-typed")
+        assertTrue(await { media.single().told("Typed during the call") == 1 && id !in app.textSends.activeIds() })
+        app.live.onSessionMessages(app.bodyScope()!!, runBlocking { wiring.core.sessions.history(session) })
+        settle()
+        assertEquals(1, media.single().told("Typed during the call"))
+        app.live.end(kind = "hangup")
+        settle()
+        assertTrue(played.isEmpty())
+        assertEquals(0, fake.speakRequests.get())
+    }
+
+    @Test fun typedSendToAnotherConversationWaitsForTheLiveCall() {
+        recordingOutputs()
+        app.settings.voiceOutput = VoiceOutput.Phone
+        modes(phoneLive = true, consent = false)
+        val liveSession = conversation("call")
+        val session = conversation("different")
+        assertTrue(app.live.start())
+        assertTrue(await { app.live.state.value.ready })
+        app.live.bindSession(liveSession)
+        assertTrue(await { app.live.state.value.boundSessionId == liveSession })
+        fake.scripts[session] = { listOf(FakeHermesDashboard.complete("Other answer")) }
+        val wiring = app.wiring()
+        val id = app.textSends.ids.incrementAndGet()
+        val send = DispatchedSend(id, session, "question", emptyList())
+        app.textSends.start(wiring.core.chat, PendingSend(send, 0), app.asyncActionOrigin(wiring))
+        assertTrue(await { id !in app.textSends.activeIds() })
+        settle()
+        assertTrue(played.isEmpty())
+        assertEquals(0, media.single().told("Other answer"))
+        app.live.end(kind = "hangup")
+        assertTrue(await { played.isNotEmpty() })
+        assertEquals("Other answer", played.single().text)
+    }
+
+    @Test fun explicitToDefaultRetiresAnOlderVoiceAnswerBeforeVoiceResumes() {
+        recordingOutputs()
+        app.settings.voiceOutput = VoiceOutput.Phone
+        modes()
+        val session = conversation("old")
+        fake.turnBehavior = { if (it == session) "hold" else "start_first" }
+        val done = launchTurn(session, phone, "old-voice", "Retired")
+        assertTrue(await { fake.heldTurns.containsKey(session) })
+        typedInput()
+        app.settings.voiceOutput = VoiceOutput.Default
+        app.voiceOutputChanged()
+        assertTrue(app.replyInput.state().text)
+        turn(conversation("fresh"), phone)
+        fake.finishHeldTurn(session)
+        assertTrue(await { done.isCompleted })
+        assertEquals(listOf("New answer"), played.filter { it.role == SpokenRole.FINAL }.map { it.text })
+    }
+
+    @Test fun explicitPhoneReturnsDelegatedResultsAfterHangupWithTypedLast() {
+        connectedEarphones()
+        app.settings.voiceOutput = VoiceOutput.Phone
+        modes(phoneLive = true, consent = false)
+        val key = debt(conversation("delegated"), phone)
+        typedInput()
+        answer(key)
+        assertTrue(await { media.size == 2 && media.last().told("Earlier result") == 1 })
+        assertEquals(phone, media.last().device)
+        assertEquals(0, fake.speakRequests.get())
     }
 
     @Test fun watchLiveDebtPlaysOnceOnThePhoneInTurnMode() {
@@ -558,7 +806,11 @@ class PhoneOutputHandoffRoboTest : PhoneRoboBase() {
         assertEquals(before,fake.speakRequests.get())
     }
 
-    @Test fun anOwedFinalReturnsToTurnModeOnItsOriginalWatchNode() {
+    @Test fun anOwedFinalReturnsToTurnModeOnItsOriginalWatchNode() = returningWatchFinal(false)
+
+    @Test fun defaultTypedInputRetiresAnOwedFinalEvenBackOnItsOriginalWatch() = returningWatchFinal(true)
+
+    private fun returningWatchFinal(typed: Boolean) {
         modes(watchLive = true, consent = false)
         val session = conversation("watch-turn-return")
         fake.turnBehavior = { if (it == session) "hold" else "start_first" }
@@ -573,11 +825,14 @@ class PhoneOutputHandoffRoboTest : PhoneRoboBase() {
 
         val scope = app.bodyScope()!!
         app.outputHandoff.voiceActivated(watch, node, OutputActivation.TURN, scope, sink = PlaybackSink { _, cue -> played += cue })
-        val typed = requireNotNull(app.replyInput.beginTyped(scope))
-        app.replyInput.acceptedTyped(scope, typed)
-        app.live.inputModeChanged()
-        assertTrue(app.replyInput.state().text)
+        if (typed) typedInput()
         app.live.end(kind = "hangup")
+        if (typed) {
+            settle()
+            assertFalse(played.any { it.role == SpokenRole.FINAL })
+            assertEquals(1, media.size)
+            return
+        }
 
         assertTrue(await { played.any { it.role == SpokenRole.FINAL } })
         settle()
@@ -1045,6 +1300,7 @@ class PhoneOutputHandoffRoboTest : PhoneRoboBase() {
         every { data.putDataItem(any()) } returns Tasks.forResult(mockk<DataItem>(relaxed = true))
         val channel = mockk<ChannelClient.Channel>()
         val channels = Wearable.getChannelClient(app)
+        every { channels.close(channel) } returns Tasks.forResult(null)
         every { channels.openChannel(node, match { it.startsWith(WatchLinkPaths.PLAY_PREFIX) }) } returns Tasks.forResult(channel)
         every { channels.getOutputStream(channel) } answers {
             val output: OutputStream = object : ByteArrayOutputStream() {

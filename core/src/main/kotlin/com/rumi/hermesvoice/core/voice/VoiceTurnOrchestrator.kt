@@ -144,7 +144,7 @@ class VoiceTurnRequest(
      */
     val microphone: MicrophoneClaim? = null,
     /**
-     * This request was made by voice (every request here is), so its final recipient gets the leading voice marker ([VoiceTurnPrompt]).
+     * Only requests made by voice get the leading voice marker ([VoiceTurnPrompt]).
      * Frozen with the request: never read from the selected conversation, the playback device or a global flag.
      */
     val sentByVoice: Boolean = true,
@@ -425,9 +425,8 @@ class VoiceTurnOrchestrator(
     private val finalReply: (com.rumi.hermesvoice.core.notify.FinalReply) -> Unit = {},
     /**
      * The Phone's [com.rumi.hermesvoice.core.headset.HeadsetPolicy]. Null retains ordinary last-sender playback.
-     * Under Default, "Use headset" binds speech to a connected personal headset. When this switch is on
-     * and speech goes to that headset it also permits typed answers and later replies, even with the
-     * separate later-reply option off.
+     * Under Default, "Use headset" binds voice replies to a connected personal headset.
+     * Choosing an output explicitly also enables typed answers and later replies.
      */
     private val headset: com.rumi.hermesvoice.core.headset.HeadsetPolicy? = null,
     /**
@@ -484,6 +483,7 @@ class VoiceTurnOrchestrator(
     private val replyQueue = ArrayList<Utterance>()
 
     private val followers = java.util.concurrent.ConcurrentHashMap.newKeySet<Job>()
+    private val followStops = java.util.concurrent.atomic.AtomicLong()
 
     /** Later replies that arrived and are not reported yet, over all follows (bounded by [LATER_PENDING_MAX]). */
     private val laterPending = java.util.concurrent.atomic.AtomicInteger()
@@ -492,7 +492,10 @@ class VoiceTurnOrchestrator(
     private fun choice() = headset?.choice?.invoke() ?: VoiceOutput.Default
     /** An external Phone endpoint currently owns speech, so reply alerts should be quiet. */
     private fun privateOutputNow() = route().privateEndpoint != null
-    private fun headsetConsent() = headset?.speaksExtra() == true
+    private fun speaksLater() = headset?.speaksLater(laterEnabled()) ?: laterEnabled()
+    // A Default headset may connect during the follow window.
+    private fun followEnabled() = choice().explicit || laterEnabled() || headset?.enabled == true
+    private fun requiresDefaultHeadset() = choice() == VoiceOutput.Default && !laterEnabled()
     @Volatile private var outputRevision = 0L
     @Volatile private var mutedRevision = 0L
     private var acknowledgement: Job? = null
@@ -550,6 +553,16 @@ class VoiceTurnOrchestrator(
             }
         }
         publishUnplayed()
+    }
+
+    /** History and routing alerts already own their notification. Keep only the Replay copy here. */
+    fun unavailableFollowup(session: String, row: Long, text: String, note: String = HeadsetText.OUTPUT_MISSING) {
+        val output = choice()
+        if (!output.explicit || text.isBlank()) return
+        val id = ReplyAlert.identityOf("follow-$session-$row", "reply")
+        val turnId = id.substringBeforeLast('#')
+        rememberUnplayed(id, Unplayed(turnId, VoiceOrigin.PHONE, privateSink, null, text, output.requiresExternal, storedSessionId = session))
+        listener.onLaterReply(turnId, false, note)
     }
 
     private fun forgetUnplayed(identity: String) {
@@ -700,6 +713,7 @@ class VoiceTurnOrchestrator(
      * each unfinished reply as unplayed. Used for Stop or switching the option off. Safe to repeat.
      */
     fun stopFollowing() {
+        followStops.incrementAndGet()
         followers.toList().forEach { it.cancel(LaterStopped()) }
     }
 
@@ -1054,6 +1068,7 @@ class VoiceTurnOrchestrator(
             // Receipt at the real submit boundary, not after the journal's awaited IO.
             // Observer errors cannot discard positively accepted work or authorize resend.
             runCatching { listener.onSubmitted(route) }
+            turnOutput?.submitted(request)
             runCatching { request.listener?.onSubmitted(route) }
             diagnostic(request, "submitted", "status=${submitted.submitStatus} attributable=${submitted.attributable} " +
                 "created=${route.created} direct=${route.direct}")
@@ -1146,18 +1161,8 @@ class VoiceTurnOrchestrator(
                     return@collect
                 }
                 try {
-                    (route() as? VoiceRoute.Blocked)?.let { throw HermesPlaybackException(it.note) }
-                    val seq = sequence++
-                    val result = if (turnOutput != null) {
-                        val binding = java.util.concurrent.atomic.AtomicReference<Pair<VoiceOutput, AudioEndpoint>?>()
-                        val reply = AutomaticReply(request, route.destination.storedSessionId, (event as? RecipientEvent.Complete)?.finalRowId,
-                            (event as? RecipientEvent.Complete)?.messageUid.orEmpty(), decision.role, seq, text, recoveryClock() + followWindow(), false,
-                            liveOutputAllowed = { muteStamp == mutedRevision && route() !is VoiceRoute.Blocked && (binding.get()?.let { it.second == route().privateEndpoint } ?: true) })
-                        val playBefore = monotonicMs() + laterDeferMaxMs
-                        turnOutput.deliver(reply) { followup, current, confirmed ->
-                            muteStamp == mutedRevision && speakOwn(request, decision.role, seq, text, privateSeen, current, confirmed, followup, playBefore, binding)
-                        }
-                    } else if (speakOwn(request, decision.role, seq, text, privateSeen)) AutomaticReplyResult.PLAYED else AutomaticReplyResult.TEXT
+                    val result = playResponse(request, route.destination.storedSessionId, event as? RecipientEvent.Complete,
+                        decision.role, sequence++, text, muteStamp, privateSeen)
                     if (result == AutomaticReplyResult.PLAYED) spoken += decision.role
                     if (decision.role == SpokenRole.FINAL) {
                         finalOwed = result == AutomaticReplyResult.OWED
@@ -1230,18 +1235,37 @@ class VoiceTurnOrchestrator(
         return outcome to sequence
     }
 
+    private suspend fun playResponse(request: VoiceTurnRequest, session: String, event: RecipientEvent.Complete?,
+                                     role: SpokenRole, seq: Int, text: String, muteStamp: Long,
+                                     privateSeen: java.util.concurrent.atomic.AtomicBoolean): AutomaticReplyResult {
+        if (request.sentByVoice) (route() as? VoiceRoute.Blocked)?.let { throw HermesPlaybackException(it.note) }
+        return if (turnOutput != null) {
+            val binding = java.util.concurrent.atomic.AtomicReference<Pair<VoiceOutput, AudioEndpoint>?>()
+            val reply = AutomaticReply(request, session, event?.finalRowId,
+                event?.messageUid.orEmpty(), role, seq, text, recoveryClock() + followWindow(), false,
+                liveOutputAllowed = { muteStamp == mutedRevision && route() !is VoiceRoute.Blocked && (binding.get()?.let { it.second == route().privateEndpoint } ?: true) })
+            val playBefore = monotonicMs() + laterDeferMaxMs
+            turnOutput.deliver(reply) { followup, current, confirmed ->
+                muteStamp == mutedRevision && speakOwn(request, role, seq, text, privateSeen, current, confirmed, followup, playBefore, binding)
+            }
+        } else if (speakOwn(request, role, seq, text, privateSeen)) AutomaticReplyResult.PLAYED else AutomaticReplyResult.TEXT
+    }
+
     private fun followWindow() = laterWindowProvider?.let { provider ->
         provider().takeIf { it in LATER_WINDOW_MIN_MS..LATER_WINDOW_MAX_MS } ?: LATER_WINDOW_MS
     } ?: laterWindowMs
 
     /** The window bounds arrivals. Without turn consent or headset policy, a follow can listen silently for a future Live owner. */
-    private fun follow(request: VoiceTurnRequest, turn: SubmittedTurn, firstSequence: Int, storedSessionId: String) {
+    private fun follow(request: VoiceTurnRequest, turn: SubmittedTurn, firstSequence: Int, storedSessionId: String,
+                       stopStamp: Long = followStops.get()) {
         val scope = laterScope
-        val reportEnd = laterEnabled() || headset?.enabled == true
+        val reportEnd = followEnabled()
         if (scope == null || (turnOutput == null && !reportEnd)) return turn.release()
         val windowMs = followWindow()
         val until = recoveryClock() + windowMs
+        var started = false
         val job = scope.launch(start = CoroutineStart.LAZY) {
+            started = true
             // A reply dropped from the queue by a Stop (or the option switched off) is reported as such.
             val arrived = Channel<LaterReply>(LATER_QUEUE_MAX) { it.dropped(stoppedDetail(), cancelled = !it.admitting) }
             val speaker = launch(start = CoroutineStart.UNDISPATCHED) {
@@ -1256,12 +1280,11 @@ class VoiceTurnOrchestrator(
             var reason = "released"
             try {
                 reason = when (turn.collectLater(windowMs) { event ->
-                    // Switched off meanwhile: this reply and every later one are not spoken (a headset answer is the exception, below).
-                    val optedIn = laterEnabled()
-                    val forcedByHeadset = !optedIn && headsetConsent()
-                    if (turnOutput == null && !optedIn && headset?.enabled != true) throw LaterStopped()
+                    if (!request.sentByVoice && !choice().explicit) return@collectLater
+                    if (turnOutput == null && !followEnabled()) throw LaterStopped()
                     val text = event.text.trim()
-                    val turnConsent = optedIn || forcedByHeadset
+                    val turnConsent = speaksLater()
+                    val forcedByHeadset = turnConsent && requiresDefaultHeadset()
                     if (text.isNotEmpty() && !com.rumi.hermesvoice.core.net.SilentControl.isWholeResponse(text) &&
                         (turnConsent || turnOutput?.canOweLaterReplyToLive(request) == true)) {
                         admit(arrived, LaterReply(request, storedSessionId, text, sequence++, monotonicMs() + laterDeferMaxMs, headsetOnly = forcedByHeadset,
@@ -1274,7 +1297,7 @@ class VoiceTurnOrchestrator(
                     LaterEnd.RELEASED -> "released"
                 }
             } catch (stopped: CancellationException) {
-                reason = if (laterEnabled() || headset?.enabled == true) "stopped" else "off"
+                reason = if (followEnabled()) "stopped" else "off"
                 throw stopped
             } finally {
                 arrived.close()
@@ -1288,8 +1311,11 @@ class VoiceTurnOrchestrator(
             speaker.join()
         }
         followers += job
-        job.invokeOnCompletion { followers -= job }
-        job.start()
+        job.invokeOnCompletion {
+            followers -= job
+            if (!started) turn.release()
+        }
+        if (followStops.get() == stopStamp) job.start() else job.cancel()
     }
 
     /** A reply to be spoken: the turn's own response ([own]) or a later reply. */
@@ -1413,7 +1439,7 @@ class VoiceTurnOrchestrator(
         if (!queued) reply.dropped("not played: too many later replies waiting")
     }
 
-    private fun stoppedDetail(): String = if (laterEnabled() || headset?.enabled == true) "not played: stopped" else "not played: switched off"
+    private fun stoppedDetail(): String = if (followEnabled()) "not played: stopped" else "not played: switched off"
 
     private sealed class LaterAttempt {
         class Played(val device: VoiceOrigin) : LaterAttempt()
@@ -1460,7 +1486,7 @@ class VoiceTurnOrchestrator(
                 val result = turnOutput.deliver(item) { _, current, confirmed ->
                     if (reply.muteStamp != mutedRevision) return@deliver false
                     val utterance = object : Utterance(reply.request, reply.role, reply.sequence, reply.text, reply.deadlineMs, false) {
-                        override val headsetOnly = reply.headsetOnly || !laterEnabled()
+                        override val headsetOnly = reply.headsetOnly
                     }
                     utterance.selected = reply.selected
                     utterance.binding = reply.binding
@@ -1502,7 +1528,7 @@ class VoiceTurnOrchestrator(
                                  deadline: Long = monotonicMs() + laterDeferMaxMs,
                                  binding: java.util.concurrent.atomic.AtomicReference<Pair<VoiceOutput, AudioEndpoint>?>? = null): Boolean {
         val utterance = object : Utterance(request, if (followup) SpokenRole.FINAL else role, sequence, text, deadline, own = !followup) {
-            override val headsetOnly = followup && !laterEnabled()
+            override val headsetOnly = followup && requiresDefaultHeadset()
         }
         utterance.binding = binding?.get()?.takeIf { it.first == utterance.selected }?.second
         utterance.current = current
@@ -1541,8 +1567,8 @@ class VoiceTurnOrchestrator(
                               ownReply: Boolean = false, strictDevice: Boolean = false, offer: () -> Boolean = { true }, firstClipRefused: () -> Unit = {}, proactiveBodyScope: String? = null,
                               proactiveGeneration: Long? = null, revalidateBeforeClip: suspend () -> Boolean = { true },
                               playing: suspend (Boolean) -> Unit = {}, confirmed: () -> Unit = {}): Boolean {
-        val forced = !ownReply && !laterEnabled()
-        if (text.isBlank() || startWithinMs <= 0 || (forced && !headsetConsent())) return false
+        val forced = !ownReply && requiresDefaultHeadset()
+        if (text.isBlank() || startWithinMs <= 0 || (!ownReply && !speaksLater())) return false
         require(session.isNotBlank() && row >= 0)
         val request = VoiceTurnRequest("follow-${java.util.UUID.randomUUID()}", target.device, ByteArray(0), "", target.sink)
         val keepDevice = strictDevice
@@ -1551,7 +1577,7 @@ class VoiceTurnOrchestrator(
             override val strictDevice = keepDevice
             override val headsetOnly = forced
         }
-        reply.current = { current() && (ownReply || laterEnabled() || headsetConsent()) }
+        reply.current = { current() && (ownReply || speaksLater()) }
         reply.confirmed = confirmed
         reply.playing = playing
         reply.offer = offer
@@ -1560,7 +1586,12 @@ class VoiceTurnOrchestrator(
         reply.proactiveBodyScope = proactiveBodyScope
         reply.proactiveGeneration = proactiveGeneration
         return try {
-            (ownReply || laterPending.incrementAndGet() <= LATER_PENDING_MAX) && (playUtterance(reply) is LaterAttempt.Played || reply.playedOn != null)
+            if (!ownReply && laterPending.incrementAndGet() > LATER_PENDING_MAX) return false
+            val result = playUtterance(reply)
+            if (result is LaterAttempt.Failed && reply.playedOn == null && current()) {
+                HeadsetText.fixedNote(result.detail)?.let { unavailableFollowup(session, row, text, it) }
+            }
+            result is LaterAttempt.Played || reply.playedOn != null
         }
         catch (_: HermesException) { reply.playedOn != null }
         catch (_: IOException) { reply.playedOn != null }
@@ -1690,69 +1721,104 @@ class VoiceTurnOrchestrator(
             if (headset?.connected(it) != true) return VoiceRoute.Blocked(HeadsetText.PLAYBACK_LOST)
             return VoiceRoute.Bound(it)
         }
-        if (u.headsetOnly) {
-            val allowed = if (u is ReplayReply) selected != VoiceOutput.Default || output.privateEndpoint != null else headsetConsent()
-            if (!allowed) return VoiceRoute.Blocked(HeadsetText.NO_HEADSET)
-        }
+        if (u.headsetOnly && !selected.explicit && output.privateEndpoint == null)
+            return VoiceRoute.Blocked(HeadsetText.NO_HEADSET)
+        if (!u.request.sentByVoice && !selected.explicit) return VoiceRoute.Blocked(HeadsetText.PLAYBACK_OFF)
+        if (!u.own && u !is ReplayReply && !speaksLater()) return VoiceRoute.Blocked(stoppedDetail())
         return output
     }
 
-    private inner class TypedFinal(request: VoiceTurnRequest, text: String, deadlineMs: Long) :
-        Utterance(request, SpokenRole.FINAL, 1, text, deadlineMs, own = false) {
-        override val fixedTarget: PlaybackTarget? = PlaybackTarget(VoiceOrigin.PHONE, request.sink)
-        override val headsetOnly: Boolean get() = true
-    }
-
-    /**
-     * Reads a typed answer through the connected headset when "Use headset" is on, speech goes to
-     * that headset and the follow scope exists. True means [done] will report exactly once whether
-     * playback finished or was stopped. False leaves the answer in text without calling [done].
-     * The later-reply arbiter keeps it off the Watch and out of recordings. [stopFollowing] stops
-     * it and an unheard answer can be replayed manually.
-     */
-    fun speakTypedFinal(turnId: String, sink: PlaybackSink, text: String, storedSessionId: String = "", done: (heard: Boolean, cancelled: Boolean, detail: String) -> Unit): Boolean {
-        val scope = laterScope ?: return false
-        if (text.isBlank() || !headsetConsent()) return false
-        val request = VoiceTurnRequest(turnId, VoiceOrigin.PHONE, ByteArray(0), "", sink)
-        val reply = TypedFinal(request, text.trim(), monotonicMs() + laterDeferMaxMs)
-        val reported = java.util.concurrent.atomic.AtomicBoolean(false)
-        fun finish(detail: String, cancelled: Boolean) {
-            if (!reported.compareAndSet(false, true)) return
-            val played = reply.playedOn
-            if (played == null && !cancelled && reply.text.isNotBlank()) {
-                rememberUnplayed(ReplyAlert.identityOf(turnId, "typed"), Unplayed(turnId, VoiceOrigin.PHONE, sink, null, reply.text, true, null, storedSessionId))
+    /** The reader never waits for playback. One consumer makes the same interim/final decisions in order. */
+    internal inner class TypedResponses(
+        turnId: String, sink: PlaybackSink, private val session: String, namespace: String?, settings: ResponsePlaybackSettings,
+    ) {
+        private val request = VoiceTurnRequest(turnId, VoiceOrigin.PHONE, ByteArray(0), "", sink, sentByVoice = false)
+            .also { it.freezeNamespace(namespace); turnOutput?.submitted(it) }
+        private val tracker = RecipientResponseTracker(settings)
+        private val stopStamp = followStops.get()
+        private val events = Channel<Pair<RecipientEvent, Long?>>(Channel.UNLIMITED)
+        private val privateSeen = java.util.concurrent.atomic.AtomicBoolean(false)
+        private var sequence = 1
+        private var result = AutomaticReplyResult.TEXT
+        private var detail = ""
+        private val speaker = background.launch(start = CoroutineStart.LAZY) {
+            for ((event, stamp) in events) {
+                val decision = tracker.onEvent(event) ?: continue
+                notifyResponse(request, decision)
+                val final = event as? RecipientEvent.Complete
+                if (decision.reason == "final_already_spoken" && final != null) {
+                    turnOutput?.alreadyPlayed(AutomaticReply(request, session, final.finalRowId, final.messageUid,
+                        decision.role, sequence, decision.text, recoveryClock(), false))
+                    result = AutomaticReplyResult.PLAYED
+                    continue
+                }
+                val text = decision.speakText ?: continue
+                val outcome = try {
+                    if (stamp != mutedRevision || headset?.speaksTyped() != true) AutomaticReplyResult.SILENT
+                    else playResponse(request, session, final, decision.role, sequence++, text, stamp, privateSeen)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (failure: Exception) {
+                    if (final != null) detail = HeadsetText.fixedNote(failure.message) ?: "not played"
+                    AutomaticReplyResult.TEXT
+                }
+                if (final != null) result = outcome
+                else if (outcome != AutomaticReplyResult.PLAYED) tracker.interimLeftInText(decision.text)
             }
-            done(played != null, cancelled && played == null, if (played != null) played.name.lowercase() else detail)
         }
-        val job = scope.launch(start = CoroutineStart.LAZY) {
-            try {
-                coroutineScope {
-                    val chunked = chunkedFor(request, reply.role, reply.text, this)
-                    try {
-                        when (val result = speakDeferred(reply, chunked)) {
-                            is LaterAttempt.Played -> finish("", false)
-                            is LaterAttempt.Failed -> finish(result.detail, false)
-                            LaterAttempt.Superseded -> finish("stopped: a newer request took the speaker", false)
-                            LaterAttempt.Busy -> finish("not played: the speaker or microphone stayed busy", false)
-                            LaterAttempt.ClipPlayed -> error("a clip is not a reply result")
-                        }
-                    } finally {
-                        chunked.close()
+
+        init {
+            followers += speaker
+            speaker.invokeOnCompletion { followers -= speaker }
+            speaker.start()
+        }
+
+        fun interim(event: RecipientEvent.Interim) {
+            events.trySend(event to mutedRevision.takeIf { headset?.speaksTyped() == true })
+        }
+
+        fun cancel() = speaker.cancel()
+
+        /** True transfers the subscription and the single arrival decision to the speaker. */
+        fun finish(event: RecipientEvent.Complete, turn: SubmittedTurn? = null,
+                   done: (Boolean, Boolean, String) -> Unit = { _, _, _ -> }): Boolean {
+            if (headset?.speaksTyped() != true || event.text.isBlank()) {
+                cancel()
+                return false
+            }
+            events.trySend(event to mutedRevision)
+            events.close()
+            speaker.invokeOnCompletion { failure ->
+                val heard = result == AutomaticReplyResult.PLAYED || result == AutomaticReplyResult.DUPLICATE
+                val cancelled = !heard && failure is CancellationException
+                val id = request.turnId
+                try {
+                    if (!cancelled && detail.isNotEmpty()) runCatching { listener.onLaterReply(id, false, detail) }
+                    emitFinalReply(request, ReplyAlert.identityOf(id, "reply"), session, FinalReplySource.TEXT,
+                        heard, cancelled, event.text, quiet = privateSeen.get(), handled = { acceptedTurns?.settle(id) },
+                        finalRowId = event.finalRowId, owed = result == AutomaticReplyResult.OWED, messageUid = event.messageUid)
+                    done(heard, cancelled, detail)
+                } finally {
+                    acceptedTurns?.idle(id)
+                    if (turn != null) {
+                        if (failure == null && headset?.speaksTyped() == true) follow(request, turn, sequence, session, stopStamp)
+                        else turn.release()
                     }
                 }
-            } catch (error: HermesException) {
-                finish((error.message ?: error.javaClass.simpleName).take(160), false)
-            } catch (error: IOException) {
-                finish("network: ${error.javaClass.simpleName}", false)
-            } catch (stopped: CancellationException) {
-                finish("not played: stopped", true)
-                throw stopped
             }
+            return true
         }
-        followers += job
-        job.invokeOnCompletion { followers -= job }
-        job.start()
-        return true
+    }
+
+    internal fun typedResponses(id: String, session: String, namespace: String?, settings: ResponsePlaybackSettings) =
+        privateSink?.let { TypedResponses(id, it, session, namespace, settings) }
+
+    /** A standalone typed answer, including a New chat clarification, has no destination follow. */
+    fun speakTypedFinal(turnId: String, sink: PlaybackSink, text: String, storedSessionId: String = "",
+                        done: (heard: Boolean, cancelled: Boolean, detail: String) -> Unit): Boolean {
+        if (text.isBlank() || headset?.speaksTyped() != true) return false
+        return TypedResponses(turnId, sink, storedSessionId, replyNamespace(), ResponsePlaybackSettings())
+            .finish(RecipientEvent.Complete(text, "complete"), done = done)
     }
 
     /**
@@ -1794,10 +1860,12 @@ class VoiceTurnOrchestrator(
         val target = when (output) {
             is VoiceRoute.Blocked -> return@coroutineScope LaterAttempt.Failed(output.note)
             VoiceRoute.LastDevice -> u.fixedTarget ?: playbackRoute.current() ?: return@coroutineScope LaterAttempt.Busy
-            VoiceRoute.Watch -> u.watch ?: resolveWatch() ?: return@coroutineScope LaterAttempt.Failed(HeadsetText.OUTPUT_MISSING)
+            VoiceRoute.Watch -> u.fixedTarget?.takeIf { u.strictDevice && it.device == VoiceOrigin.WATCH }
+                ?: u.watch ?: resolveWatch() ?: return@coroutineScope LaterAttempt.Failed(HeadsetText.OUTPUT_MISSING)
             is VoiceRoute.Bound -> {
                 u.binding = output.endpoint
-                val sink = if (u is TypedFinal) u.request.sink else privateSink
+                val sink = if (!u.request.sentByVoice || (u.strictDevice && u.request.origin == VoiceOrigin.PHONE))
+                    u.request.sink else privateSink
                 PlaybackTarget(VoiceOrigin.PHONE, sink ?: return@coroutineScope LaterAttempt.Failed(HeadsetText.NO_PRIVATE_SINK))
             }
         }

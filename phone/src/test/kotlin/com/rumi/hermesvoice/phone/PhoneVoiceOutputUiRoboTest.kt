@@ -48,6 +48,32 @@ class PhoneVoiceOutputUiRoboTest : PhoneRoboBase() {
         override fun showOutputSwitcher(): Boolean { switches++; return opened }
     }
 
+    @Test fun ruleTracksTheChoiceAndBothSwitchesRemainEditable() {
+        val model = PhoneViewModel(app)
+        val picker = Picker()
+        compose.setContent {
+            val state by model.state.collectAsState()
+            MaterialTheme { Column { VoiceOutputMenu(state.voiceOutput, state.watch, model.outputs, null, picker, model::setVoiceOutput) } }
+        }
+        val rule = compose.onNodeWithTag("voice_output_rule")
+        rule.assertTextEquals(app.tr("Nothing plays while your last message was typed."))
+        compose.runOnIdle {
+            model.setSpeakLaterReplies(true)
+            model.setUseHeadset(true)
+            model.setVoiceOutput(VoiceOutput.Phone)
+        }
+        rule.assertTextEquals(app.tr("Replies to typed messages and later replies also play here."))
+        assertTrue(app.laterConsent.enabled && app.settings.useHeadset)
+        compose.runOnIdle {
+            model.setSpeakLaterReplies(false)
+            model.setUseHeadset(false)
+            model.setVoiceOutput(VoiceOutput.None)
+        }
+        rule.assertDoesNotExist()
+        assertFalse(app.laterConsent.enabled)
+        assertFalse(app.settings.useHeadset)
+    }
+
     @Test fun dropdownUpdatesAnOpenMenuAndKeepsTheDisconnectedChoiceChecked() {
         val picker = Picker()
         val devices = FakeDevices(listOf(Gear.speaker, Gear.a2dp, Gear.scoOut))

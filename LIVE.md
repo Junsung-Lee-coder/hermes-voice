@@ -51,7 +51,7 @@ If the conversation list cannot be read, the call goes on as conversation only a
 
 Hanging up, the idle time or the 30-minute limit closes the microphone and the audio at once. Work that was already delegated continues: routing finishes, the request is sent once, and the result can come back.
 
-- **Where and how long.** Results go to the device of your latest accepted voice or Live request, within the **Follow for** time (1 minute to 3 days, 30 minutes by default). If Live is on for that device, a new Live connection delivers them. Otherwise the reply follows **Speak later replies** or the headset setting. A request that could not be submitted is shown as text and an alert either way.
+- **Where and how long.** Results follow **Voice playback device** within the **Follow for** window (1 minute to 3 days, 30 minutes by default). With **Default**, a new connection delivers results if Live is on for the device of your latest accepted voice or Live request. Otherwise **Speak later replies** or the headset setting applies. A device you choose plays results even with both switches off. Requests that could not be submitted appear as text and an alert.
 - **Later replies in the same conversation** come back the same way. The app does not try to tell which task they answer.
 - **Without a microphone by default.** The new connection only plays the reply. The Phone setting **늦은 답변 재생 시 Live 마이크 켜기** (turn on the Live microphone for late replies) also opens the microphone, so you can answer, under the current permission and private-audio rules. If Android refuses the microphone, the reply plays without it. Turning the setting off during playback closes only the microphone. The setting starts nothing by itself and does not affect calls you start.
 - **Calls that reopen.** A call that ended by itself with no work outstanding can also reopen for a new final answer in its conversation. A call you hung up without delegating anything stays closed. A call you started yourself is never interrupted: earlier results wait until it ends.
@@ -59,18 +59,20 @@ Hanging up, the idle time or the 30-minute limit closes the microphone and the a
 - **Told once.** Each message is told once, on one device, even if both devices sent work to that conversation. Two messages with the same words are both told. A completion that carries no ID at all cannot be matched to the history, so it may be told twice.
 - **Unfinished work.** Work that ended in an error or was interrupted is told as unfinished. If a result cannot be tied to its request, Live says so instead of guessing.
 
-What stops it: turning Live off for that device, changing **Use headset**, signing out or changing accounts while routing is still deciding discards the decision, and the app reports that the request was not submitted. Back, Settings, opening another conversation, the Stop of the relay or standby, and turning off **Speak later replies** do not cancel delegated work. Work that was accepted, or may have been, is never sent again automatically.
+What stops it: turning Live off for that device, changing **Use headset** under **Default**, signing out or changing accounts while routing is still deciding discards the decision, and the app reports that the request was not submitted. Back, Settings, opening another conversation, the Stop of the relay or standby, and turning off **Speak later replies** do not cancel delegated work. Work that was accepted, or may have been, is never sent again automatically.
 
 If Android ends the app, results it had not yet offered are restored for the same account. A request that was still being routed at that moment is reported as unknown.
 
 ## After a typed message
 
-If the last message this Phone delivered was typed, replies are not played or brought into Live automatically, even with Live on. They stay as text, history and notifications, and no call opens for them.
+With **Phone**, **Watch**, **Earphones** or a named device, replies to typed messages, later replies and Live work results play on the chosen output. If a Live call is following the same conversation, it reads the reply once. With no such call, the reply still plays even when Live is enabled. **None** keeps speech off.
+
+With **Default**, while the last message sent was typed, replies stay in text and notifications. They do not play automatically or open Live, including replies to earlier voice requests.
 
 - Drafts and messages that were certainly not sent do not change this. While it is unclear whether a message was sent, automatic audio waits, and the message is not sent again.
 - The next accepted voice request allows new replies again. Replies already left as text are not read out later.
-- An answer to a voice request made with Live off still plays on the device that sent it.
-- The rule covers this Phone, its paired Watch and the current sign-in. The app does not know what other Hermes clients sent.
+- Replies recovered from history after a disconnect or restart are notifications only.
+- This applies to the current sign-in on the Phone and paired Watch. Replies to messages sent from another client can be spoken as later replies in a followed conversation.
 
 ## Time limits
 

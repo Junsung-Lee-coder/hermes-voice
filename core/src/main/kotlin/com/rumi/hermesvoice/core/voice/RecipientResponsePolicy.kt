@@ -21,7 +21,7 @@ data class ResponseDecision(val role: SpokenRole, val text: String, val speakTex
 
 /**
  * Classifies one destination turn's recipient responses: FIRST is the first distinct response,
- * MIDDLE every other distinct non-final response, FINAL the terminal one. FINAL always plays, but
+ * MIDDLE every other distinct non-final response, FINAL the terminal one. When speech is enabled,
  * text the user already heard is never re-spoken: Hermes can seal the pending final answer as the
  * last interim and then complete with the same (or an extended) text, which the desktop also treats
  * as one message.
@@ -39,7 +39,7 @@ class RecipientResponseTracker(private val settings: ResponsePlaybackSettings) {
         is RecipientEvent.Activity -> null
     }
 
-    /** A Live owner leaves the interim in text, so it cannot stand in for a later final. */
+    /** An unheard interim cannot stand in for a later final. */
     internal fun interimLeftInText(text: String) {
         val key = normalize(text)
         spokenNonFinal.remove(key)

@@ -599,15 +599,16 @@ class AndroidWiringGateTest {
     }
 
     @Test
-    fun `later replies are an opt-in that every Stop ends, with device-local consent never restored`() {
+    fun `Stop ends follows and the device-local Default opt-in is never restored`() {
         val phoneApp = source("$phone/PhoneApp.kt")
         val model = source("$phone/PhoneViewModel.kt")
         val runtime = source("$phone/PhoneBackgroundRuntime.kt")
-        // The relay's Stop (app open or not), background listening's Stop and the option switched off all end following;
+        // The relay's Stop (app open or not), background listening's Stop and the Default option switched off all end following;
         // a new core (dashboard or profile changed) ends the old one's.
         assertTrue(phoneApp.substringAfter("fun stopRelay()").substringBefore("if (!hidden) return").contains("stopLaterReplies()"))
         assertTrue(runtime.substringAfter("fun stop(): BackgroundStatus {").substringBefore("\n    }").contains("app.stopLaterReplies()"))
-        assertTrue(model.substringAfter("fun setSpeakLaterReplies(on: Boolean)").substringBefore("\n    }").contains("if (!on) app.stopLaterReplies()"))
+        assertTrue(body(model, "fun setSpeakLaterReplies(on: Boolean)").contains("app.laterConsentChanged()"))
+        assertBefore("consent", body(phoneApp, "fun laterConsentChanged()"), "if (settings.voiceOutput.explicit) return", "if (!laterConsent.enabled) stopLaterReplies()")
         assertBefore("wiring()", body(phoneApp, "fun wiring(): Wiring"), "wiring?.core?.orchestrator?.stopFollowing()", "HermesVoiceCore.connect(")
         // Consent: the real Android adapter reads it from the device-local file (excluded from backup and transfer), and
         // nothing reads the backed-up copy an earlier build wrote; that one is switched off at start.

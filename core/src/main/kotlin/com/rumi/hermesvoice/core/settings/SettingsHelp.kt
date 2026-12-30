@@ -44,19 +44,20 @@ object SettingsHelp {
     fun liveIdle() = HelpTopic("live_idle", "Live idle grace", listOf(
         "Choose every whole second from 1 through 60; default 10 seconds. Phone owns the saved setting and syncs it to Watch. Changing or restoring it never starts a call.",
         "Genuine user speech and Live output keep dialogue active. Silent Hermes work, polling and keepalives do not. Each call also has a 30-minute absolute cap, including setup.",
-        "Hanging up (Talk, End Live, the notification's Stop, Watch's end) closes the microphone and media at once and doesn't cancel work already delegated. The routing agent's handoff and every later reply in the conversation that took the work can reopen Live on a new connection, within the Follow for window. It opens on the device of your latest accepted voice or Live request, if Live is on there; otherwise the reply follows Speak later replies or the headset setting. It's told as that conversation's reply, once, on one device. Replies in other conversations don't reopen it.",
+        "Hanging up (Talk, End Live, the notification's Stop, Watch's end) closes the microphone and media at once and doesn't cancel work already delegated. The routing agent's handoff and every later reply in the conversation that took the work can reopen Live on a new connection, within the Follow for window. With Default, it opens on the device of your latest accepted voice or Live request, if Live is on there; otherwise the reply follows Speak later replies or the headset setting. With Default, nothing plays while your last message was typed. If you chose a playback device, the reply plays there, after a typed message too. It's told as that conversation's reply, once, on one device. Replies in other conversations don't reopen it.",
         "After automatic idle suspension, a new final answer in the conversation the call was following can also reopen Live, as long as the call has no delegated work still out.",
         "While Live is on, a notification-backed service keeps the app receiving replies, and a call's end leaves it running. It starts no call or microphone by itself. Reopening needs Android's admission and the audio route at that moment, so it isn't guaranteed. If Live can't reopen or the call ends without speaking a reply, the text stays in the conversation, with no playback warning. A reply Live never confirmed receiving may be offered again, with at most two automatic connections. Watch work never opens the Phone's built-in microphone.",
         "That device's Live OFF, a headset privacy change, sign-out or an account change take the authority back, and a request not yet sent is reported as not submitted. Navigating, and the background relay's or standby's Stop, don't cancel delegated work.",
     ))
 
     fun lateReplyLiveMic() = HelpTopic("late_reply_live_mic", "Turn on Live mic for late replies", listOf(
-        "OFF, the default: an eligible reply that arrives after a call plays through Live with no Live microphone, and nothing you say reaches Live. If the latest delivered request observed by this Phone was typed, session replies stay text-only even with Live ON. Turning this off during an eligible playback stops its microphone; the reply keeps playing.",
+        "OFF, the default: an eligible reply that arrives after a call plays through Live with no Live microphone, and nothing you say reaches Live. With Default, if the latest delivered request observed by this Phone was typed, session replies stay text-only even with Live ON. If you chose a playback device, they play there. Turning this off during an eligible playback stops its microphone; the reply keeps playing.",
         "ON: that playback also opens the Live microphone, so you can answer, under the current permission and private-audio rules. Without them it plays with no microphone.",
         "This doesn't change a call you start with Talk or a wake phrase, or wake-phrase listening. Changing it starts nothing. Live uses the setting from this Phone on the Watch too.",
     ))
 
     fun live(device: String) = HelpTopic("${device.lowercase()}_live_enabled", "$device Live", listOf(
+        "If you chose a playback device, an active Live call following the same conversation reads a typed message's reply once. With no such call, the reply plays on the chosen device even when Live is enabled.",
         "Phone and Watch Live have separate switches. When this switch is on and Voice playback device allows Live here, Talk and wake phrases start Live. Otherwise they send ordinary voice requests. Changing the setting never starts the microphone.",
         "Live sends audio to OpenAI and is billed while connected, including silence and mute. The host keeps the API key. End stops Live audio, not an already submitted Hermes task. A failed Phone call is not retried; a Watch call refreshes an expired sign-in and tries once more.",
         "With a conversation selected when the call starts, work goes to that conversation in your current words, without the routing agent. With none selected, Live uses this account's registered routing agent to normalize the request and choose an eligible conversation, ask a question or find no work. The app rechecks the agent's destination and sends only its normalized request once; the role-labelled transcript remains separate context. Live can discuss small talk and simple questions directly. Live uses no separate TTS. End stops this call's audio; replies from a conversation that took work can still come back, as Live idle grace explains.",
@@ -65,6 +66,7 @@ object SettingsHelp {
     ))
 
     fun voiceOutput() = HelpTopic(VOICE_OUTPUT, "Voice playback device", listOf(
+        "Choose a device to hear replies to both voice and typed messages there, including later replies. Speak later replies and Use headset can stay off. With Default, nothing plays while your last message was typed.",
         "Default follows the last accepted voice or Live request. Use headset can redirect it to a connected headset. None turns off all speech, including acknowledgements and Replay.",
         "Choose the Phone speaker, Watch, any personal earphones, or one connected device by name. If it is unavailable, the reply stays in the chat and no other device plays it.",
         "If Android is using another Bluetooth device, switch Android’s audio output to the device you chose. Tap Change output when the button is available.",
@@ -72,16 +74,16 @@ object SettingsHelp {
     ))
 
     fun spokenReplies() = HelpTopic(SPOKEN_REPLIES, "Spoken replies", listOf(
-        "Live calls use their own audio. The response switches below apply to ordinary voice requests, including those sent when the playback device limits Live.",
-        "With Live off, acknowledgements and final replies follow Voice playback device. None keeps replies in text.",
+        "Live calls use their own audio. The first and middle response switches apply to ordinary voice requests, including those sent when the playback device limits Live. When you choose a playback device, they apply to typed messages too.",
+        "Acknowledgements and final replies follow Voice playback device. None keeps replies in text.",
         "\"Play first response\" and \"Play middle responses\" choose whether those earlier replies are spoken as well. " +
             "Both are saved on this phone.",
-        "When Use headset is on and speech goes to that headset, it also reads later replies and, unless Phone Live is on, answers to messages you type.",
+        "Choose a playback device to hear typed answers and later replies even with both Speak later replies and Use headset off. With Default, nothing plays while your last message was typed.",
     ))
 
     fun useHeadset() = HelpTopic(USE_HEADSET, "Use headset", listOf(
         "Off by default. This switch controls the microphone, buttons and tones. It chooses where speech plays only with Voice playback device set to Default.",
-        "With Default and this switch on, every answer goes only to the connected personal headset (wired, USB or Bluetooth). The Watch and this phone's speaker stay silent. When speech goes to this headset, the switch also enables later replies even with Speak later replies off and, unless Phone Live is on, answers to messages you type. Car kits are excluded. Android cannot always distinguish a speaker from earphones.",
+        "With Default and this switch on, every answer to a voice request plays only on the connected personal headset (wired, USB or Bluetooth). The Watch and this phone's speaker stay silent. Later replies also play on that headset even with Speak later replies off. With Default, nothing plays while your last message was typed. Car kits are excluded. Android cannot always distinguish a speaker from earphones.",
         "The Watch is asked, not assumed: this phone counts the Watch as silent only after the Watch confirms it. A Watch that is " +
             "out of reach, an old Watch app, or one that hasn't reported yet is not counted, and answers still never play on it " +
             "while this phone is private; the Watch's confirmation can lag behind. An answer taken off the Watch's speaker may have " +
@@ -127,12 +129,8 @@ object SettingsHelp {
         return HelpTopic(LATER_REPLIES, "Speak later replies", listOf(
             "Off by default, and this phone's own choice: it isn't restored from a backup or moved to a new phone. The duration " +
                 "below is a separate setting and never turns this on.",
-            "When on, after a voice request has been answered, assistant replies that arrive later in that same conversation within " +
-                "$window are spoken too, for example when a task Hermes started finishes. Hermes doesn't mark which request a later " +
-                "reply belongs to, so this can also speak a reply to something you or someone else sent to that conversation from " +
-                "another Hermes app or the dashboard in that time. A new message sent to that conversation from this app ends that follow. Nothing else is spoken: other conversations stay silent.",
-            "How long: the window is chosen on this phone (1 minute to 3 days, 30 minutes by default). It is read when a voice " +
-                "request has been delivered and applies to that request's follow only: changing it later doesn't shorten or " +
+            "With Default, turn this on and after a voice request has been answered, assistant replies that arrive later in that same conversation within $window are spoken too, for example when a task Hermes started finishes. A headset in use also enables them. With Default, nothing plays while your last message was typed. If you choose a playback device, later replies to both voice and typed messages play there even with this switch off. Hermes doesn't mark which request a later reply belongs to, so this can also speak a reply to something you or someone else sent to that conversation from another Hermes app or the dashboard in that time. A new message sent to that conversation from this app ends that follow. Nothing else is spoken: other conversations stay silent.",
+            "How long: the window is chosen on this phone (1 minute to 3 days, 30 minutes by default). It is read when a follow begins and applies to that request's follow only: changing it later doesn't shorten or " +
                 "extend a request that is already being followed, only the next ones.",
             "With Default, a later reply plays on the device of your latest voice request or Live request; if that device changed since the request and has Live on, it comes through Live. It waits while a voice request is being answered and " +
                 "while the device it will play on records; a recording started on this phone stops it first (it plays again " +
@@ -144,7 +142,7 @@ object SettingsHelp {
                 "One that arrived must get a free speaker within 10 minutes of arriving (plus up to 3 seconds for a listening window " +
                 "to close). Once it plays, no total time cuts a long reply. Preparing its speech has no time limit: it ends with the " +
                 "audio, an error, a disconnect or Stop. On the Watch, playback that doesn't advance for about 30 seconds is given up on.",
-            "Turning this off, the background relay's Stop, or background listening's Stop ends it and every waiting reply. Work delegated from a Live call isn't cancelled by any of them.",
+            "The background relay's Stop or background listening's Stop ends it and every waiting reply. With Default, turning this off ends them too. Work delegated from a Live call isn't cancelled by any of them.",
             "The same duration is how long work delegated from a Live call can reopen Live after the call ends. After $window its " +
                 "results stay in the conversation. Reopening also needs Android's admission and the audio route at that moment, which isn't guaranteed. By default it plays with no Live microphone.",
         ))

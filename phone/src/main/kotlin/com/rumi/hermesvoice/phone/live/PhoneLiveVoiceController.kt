@@ -549,10 +549,10 @@ class PhoneLiveVoiceController(private val app: PhoneApp) {
         mutable.update { if (it.status.startsWith(RESIDENT_REFUSED)) it.copy(status = "") else it }
     }
     /** Main-thread consumers reconcile the latest suppression before any queued packet can leave.
-     * Pending admission holds, but does not consume, voice debt; positive TEXT retires unsent
-     * automatic debt without pretending a provider acknowledged it. */
+     * A pending input can hold audio without retiring it or acknowledging a provider packet. */
     private var inputScope: String? = null
     private var suppressedTextRevision = 0L
+    private var holdingInput = false
     internal fun inputModeChanged() {
         refreshInputPolicy()
         (transport as? WatchDirectLiveTransport)?.inputModeChanged()
@@ -563,9 +563,12 @@ class PhoneLiveVoiceController(private val app: PhoneApp) {
         if (inputScope != scope) { inputScope = scope; suppressedTextRevision = 0 }
         val state = app.replyInput.state(scope)
         follow.suppressBefore(state.textRevision)
+        if (state.pending != holdingInput || state.textRevision > suppressedTextRevision) {
+            holdingInput = state.pending
+            app.outputHandoff.inputPolicyChanged()
+        }
         if (state.textRevision > suppressedTextRevision) {
             suppressedTextRevision = state.textRevision
-            app.outputHandoff.inputPolicyChanged()
             if (dialect == LiveDialect.PUBLIC) appendReceipts.revokePublicAudio()
             finalAppends.values.forEach(::closeOutput)
             awaitingAck.clear(); rowAcks.clear(); finalAppends.clear(); answers.clear()
@@ -579,6 +582,12 @@ class PhoneLiveVoiceController(private val app: PhoneApp) {
             }
         }
         return state.playable
+    }
+    internal fun followsTypedReply(scope: String, session: String): Boolean {
+        if (!active || callScope != scope || mutable.value.boundSessionId != session ||
+            followedSession != session || historyJob?.isActive != true || !sessionAudioAllowed()) return false
+        followWake.trySend(Unit)
+        return true
     }
     internal fun sessionAudioAllowed(): Boolean = refreshInputPolicy(app.liveBodyScope())
     /** The notification's own Live OFF: both devices' Live, as their switches do. */
@@ -2392,7 +2401,7 @@ class PhoneLiveVoiceController(private val app: PhoneApp) {
                     val page = w.core.sessions.history(bound.sessionId, CATCHUP_PAGE)
                     if (app.bodyScope() != admittedScope || app.existingWiring() !== w) return@launch
                     withContext(Dispatchers.Main.immediate) {
-                        if (workGeneration == order.works && app.settings.useHeadset == admittedHeadset && app.headset.route().privateEndpoint?.id == admittedPrivate) follow.bind(key, page, monotonicMs(), attached = current(token))
+                        if (workGeneration == order.works && app.headset.headsetSettingStillValid(admittedHeadset) && app.headset.route().privateEndpoint?.id == admittedPrivate) follow.bind(key, page, monotonicMs(), attached = current(token))
                         if (freshContext && current(token) && (selected == null || selectedNow(selected))) {
                             appendHydratedHistory(context.page(earlierContext(page), true))
                             followMessages(token, w, bound.sessionId, context, top(page))
@@ -2408,7 +2417,7 @@ class PhoneLiveVoiceController(private val app: PhoneApp) {
                     return app.bodyScope() == admittedScope && app.existingWiring() === w &&
                         workGeneration == order.works && originGeneration(order.origin) == order.originWorks &&
                         selectionCurrent && app.settings.effectiveWatchSettings().liveEnabled(order.origin) &&
-                        app.settings.useHeadset == admittedHeadset && app.headset.route().privateEndpoint?.id == admittedPrivate &&
+                        app.headset.headsetSettingStillValid(admittedHeadset) && app.headset.route().privateEndpoint?.id == admittedPrivate &&
                         (admittedOrigin != VoiceOrigin.WATCH || admittedNode?.let { app.liveWatch.canReopen(it) } == true)
                 }
                 val confirmSelection = selected?.watch?.let { watch ->
@@ -3323,7 +3332,7 @@ class PhoneLiveVoiceController(private val app: PhoneApp) {
     private fun reportOwnerCurrent(row: Long? = null, session: String? = null): Boolean {
         if (!follow.proactiveReportCurrent(row)) return false
         follow.proactiveReportOwner(row)?.let { return it == app.outputHandoff.outputDevice(origin, watchNode) }
-        val owner = app.outputHandoff.current()
+        val owner = app.outputHandoff.current()?.let(app.outputHandoff::outputOwner)
         if (owner == null || owner == app.outputHandoff.outputDevice(origin, watchNode)) return true
         // J91's attached manual conversation remains a live reader while the
         // other device uses Turn. Exact accepted-work debt always follows owner.

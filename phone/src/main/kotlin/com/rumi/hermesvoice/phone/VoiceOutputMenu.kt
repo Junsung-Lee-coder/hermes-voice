@@ -142,6 +142,13 @@ internal fun VoiceOutputMenu(choice: VoiceOutput, settings: WatchSettings, polic
             }
         }
     }
+    val rule = when {
+        choice.explicit -> tr("Replies to typed messages and later replies also play here.")
+        choice == VoiceOutput.Default -> tr("Nothing plays while your last message was typed.")
+        else -> null
+    }
+    if (rule != null) Text(rule, Modifier.testTag("voice_output_rule"),
+        style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
     val effective = choice.effective(settings)
     val phoneOff = settings.phoneLiveEnabled && !effective.phoneLiveEnabled
     val watchOff = settings.watchLiveEnabled && !effective.watchLiveEnabled

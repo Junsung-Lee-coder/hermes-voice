@@ -1,6 +1,7 @@
 package com.rumi.hermesvoice.phone
 
 import com.rumi.hermesvoice.core.headset.VoiceRoute
+import com.rumi.hermesvoice.core.headset.VoiceOutput
 import android.os.SystemClock
 import android.util.Log
 import com.google.android.gms.wearable.CapabilityClient
@@ -33,7 +34,11 @@ internal class PhoneOutputHandoff(private val app: PhoneApp) : TurnOutput {
             .await().nodes.map { it.id }
     }
 
-    override suspend fun reachableWatch(): PlaybackTarget? = withTimeoutOrNull(3_000) {
+    override suspend fun reachableWatch(): PlaybackTarget? = reachableWatchNode()?.let { node ->
+        target(outputDevice(VoiceOrigin.WATCH, node), node)
+    }
+
+    suspend fun reachableWatchNode(): String? = withTimeoutOrNull(3_000) {
         val nodes = try { reachableNodes() }
         catch (c: CancellationException) { throw c }
         catch (_: Exception) { return@withTimeoutOrNull null }
@@ -41,8 +46,17 @@ internal class PhoneOutputHandoff(private val app: PhoneApp) : TurnOutput {
         val node = lastWatch?.takeIf { it in nodes } ?: nodes.firstOrNull { owner?.matches(it) == true }
             ?: nodes.firstOrNull() ?: return@withTimeoutOrNull null
         lastWatch = node
-        target(outputDevice(VoiceOrigin.WATCH, node), node)
+        node
     }
+
+    fun outputOwner(last: OutputOwner): OutputOwner = when (app.settings.voiceOutput) {
+        VoiceOutput.Watch -> outputDevice(VoiceOrigin.WATCH, lastWatch)
+        VoiceOutput.Phone -> OutputOwner(VoiceOrigin.PHONE)
+        else -> last
+    }
+
+    fun canUseWatchLive(node: String? = lastWatch) = !app.settings.voiceOutput.explicit || app.live.canReopenWatch(node)
+
     private var liveMode: Boolean? = null
     private val turnRevisions = java.util.WeakHashMap<VoiceTurnRequest, Long>()
     private val revision = MutableStateFlow(0L)
@@ -56,7 +70,7 @@ internal class PhoneOutputHandoff(private val app: PhoneApp) : TurnOutput {
         private set
 
     fun current() = owners.current()
-    @Synchronized fun knownNode(owner: OutputOwner): String? = nodeHint?.takeIf(owner::matches)
+    @Synchronized fun knownNode(owner: OutputOwner): String? = nodeHint?.takeIf(owner::matches) ?: lastWatch?.takeIf(owner::matches)
     suspend fun watchNode(owner: OutputOwner): String? = knownNode(owner) ?: withTimeoutOrNull(3_000) {
         try {
             Wearable.getCapabilityClient(app).getCapability(WatchLinkPaths.CAPABILITY_WATCH, CapabilityClient.FILTER_REACHABLE)
@@ -123,6 +137,10 @@ internal class PhoneOutputHandoff(private val app: PhoneApp) : TurnOutput {
             if (request.wakeTurn) OutputActivation.TURN_WAKE else OutputActivation.TURN, request.namespace, route, request.sink)
     }
 
+    @Synchronized override fun submitted(request: VoiceTurnRequest) {
+        turnRevisions[request] = app.replyInput.state().textRevision
+    }
+
     override fun alreadyPlayed(reply: AutomaticReply) {
         heard(identity(reply.request.namespace, reply.session, reply.rowId, reply.messageUid), Any())
     }
@@ -138,7 +156,7 @@ internal class PhoneOutputHandoff(private val app: PhoneApp) : TurnOutput {
         it != origin && app.settings.effectiveWatchSettings().liveEnabled(it.device) && app.headset.route() !is VoiceRoute.Blocked
     }
 
-    override fun canOweLaterReplyToLive(request: VoiceTurnRequest): Boolean = request.namespace != null &&
+    override fun canOweLaterReplyToLive(request: VoiceTurnRequest): Boolean = request.sentByVoice && request.namespace != null &&
         request.namespace == app.bodyScope() && liveTurnOwner(current(), turnOrigin(request)) != null
 
     @Synchronized fun consentChanged() { consentRevision.value++ }
@@ -200,32 +218,33 @@ internal class PhoneOutputHandoff(private val app: PhoneApp) : TurnOutput {
             val modeStamp = modeRevision.value
             val consentStamp = consentRevision.value
             val inputStamp = inputPolicyRevision.value
-            val owner = current()
+            val typed = !reply.request.sentByVoice
+            val owner = if (typed) null else current()
             val device = owner?.device ?: origin.device
             val moved = owner != null && owner != origin
             val liveOwner = liveTurnOwner(owner, origin)
-            val ownOutput = origin.takeIf { !moved && !reply.later && reply.role == SpokenRole.FINAL }
+            val ownOutput = origin.takeIf { !typed && !moved && !reply.later && reply.role == SpokenRole.FINAL }
             val later = moved || reply.later
-            val policyCurrent = { stamp == revision.value &&
-                (!moved || (modeStamp == modeRevision.value && inputStamp == inputPolicyRevision.value)) }
-            val inputCurrent = { app.replyInput.state().let { it.textRevision == inputRevision && it.playable } }
-            val turnConsent = { reply.headsetOnly || app.laterConsent.enabled || app.headset.speaksExtra() }
+            val policyCurrent = { stamp == revision.value && inputStamp == inputPolicyRevision.value &&
+                (!moved || modeStamp == modeRevision.value) }
+            val inputCurrent = { app.replyInput.state().let {
+                it.textRevision == inputRevision && !it.text && !it.pending && (!moved || it.safe)
+            } }
+            val turnConsent = { reply.headsetOnly || app.headset.speaksLater(app.laterConsent.enabled) }
             if (!policyCurrent()) continue
             if ((liveOwner != null && reply.role != SpokenRole.FINAL) || (liveOwner == null && reply.later && !turnConsent())) {
                 val reason = if (liveOwner != null) "interim" else "consent"
                 decision(device, "text", source, reason); result(device, "text", false, reason)
                 return AutomaticReplyResult.SILENT
             }
-            if (moved) {
-                val input = app.replyInput.state()
-                if (input.pending && !input.text && input.textRevision == inputRevision && SystemClock.elapsedRealtime() < minOf(reply.until,startBy)) {
-                    delay(100)
-                    continue
-                }
-                if (input.textRevision != inputRevision || !input.playable) {
-                    decision(device, "text", source, "input"); result(device, "text", false, "input")
-                    return AutomaticReplyResult.TEXT
-                }
+            val input = app.replyInput.state()
+            if (input.pending && !input.text && input.textRevision == inputRevision && SystemClock.elapsedRealtime() < minOf(reply.until,startBy)) {
+                delay(100)
+                continue
+            }
+            if (!inputCurrent()) {
+                decision(device, "text", source, "input"); result(device, "text", false, "input")
+                return AutomaticReplyResult.TEXT
             }
             if (told(identity, ownOutput) || (identity != null && (ownOutput == null || !told(identity)) && withContext(Dispatchers.Main.immediate) {
                     app.live.follow.wasTold(scope, reply.session, reply.rowId, reply.messageUid, ownOutput)
@@ -234,6 +253,15 @@ internal class PhoneOutputHandoff(private val app: PhoneApp) : TurnOutput {
                 return AutomaticReplyResult.DUPLICATE
             }
             if (!policyCurrent()) continue
+            if (typed && app.live.active) {
+                if (withContext(Dispatchers.Main.immediate) {
+                        policyCurrent() && reply.liveOutputAllowed() && app.live.followsTypedReply(scope, reply.session)
+                    }) return if (reply.role == SpokenRole.FINAL) AutomaticReplyResult.OWED else AutomaticReplyResult.SILENT
+                // Watch Live does not hold a Phone microphone claim.
+                if (SystemClock.elapsedRealtime() >= minOf(reply.until, startBy)) return AutomaticReplyResult.TEXT
+                delay(100)
+                continue
+            }
             if (liveOwner != null) {
                 val owed = withContext(Dispatchers.Main.immediate) {
                     if (!policyCurrent()) null
@@ -258,14 +286,14 @@ internal class PhoneOutputHandoff(private val app: PhoneApp) : TurnOutput {
                 continue
             }
             val played = AtomicBoolean(false)
-            val current = { policyCurrent() && app.bodyScope() == scope && (!moved || inputCurrent()) &&
+            val current = { policyCurrent() && app.bodyScope() == scope && inputCurrent() &&
                 (!later || turnConsent()) }
             val confirmed = { played.set(true); heard(identity, token) }
             val output = app.headset.route().device(device) ?: device
             decision(output, "turn", source, "ready")
             try {
                 val complete = playUntilChanged(stamp, modeStamp.takeIf { moved },
-                    consentStamp.takeIf { later && !app.headset.speaksExtra() }, inputStamp.takeIf { moved }) {
+                    consentStamp.takeIf { later && !app.headset.speaksExtra() }, inputStamp) {
                     play(later, current, confirmed)
                 }
                 if (complete == true && !played.get()) confirmed()

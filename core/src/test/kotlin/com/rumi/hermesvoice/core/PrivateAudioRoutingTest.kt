@@ -253,7 +253,7 @@ class PrivateAudioRoutingTest {
     }
 
     @Test
-    fun `a typed or Phone request is bound to the same headset as before`() {
+    fun `a Phone voice request is bound to the same headset as before`() {
         val r = rig()
         val stored = r.existing("work", "Done.")
         r.phoneTurn("p-same", stored)

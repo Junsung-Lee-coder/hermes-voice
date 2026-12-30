@@ -13,8 +13,8 @@ enum class VoiceOrigin { PHONE, WATCH }
 enum class SpokenRole { ACK, FIRST, MIDDLE, FINAL }
 
 /**
- * Recipient-response playback switches. Both default OFF and are independent. The FINAL response
- * and the routing acknowledgement are not configurable: they always play.
+ * These independent switches affect only interim responses. The output policy also
+ * applies to the final response and the routing acknowledgement.
  */
 data class ResponsePlaybackSettings(
     val playFirstResponse: Boolean = false,

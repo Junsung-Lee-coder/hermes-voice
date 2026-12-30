@@ -48,6 +48,7 @@ sealed class VoiceOutput {
     object Headset : VoiceOutput()
     data class Device(val key: OutputKey) : VoiceOutput()
 
+    val explicit get() = this != Default && this != None
     val needsBluetooth get() = this == Headset || (this is Device && key.kind == OutputKind.BLUETOOTH)
     val requiresExternal get() = this == Headset || this is Device
 

@@ -4,7 +4,7 @@ import com.rumi.hermesvoice.core.VoiceOrigin
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 
-/** A device that can play spoken audio: the Phone speaker, or the Watch node a voice request came from. */
+/** The Phone audio sink or a specific Watch node. */
 class PlaybackTarget(val device: VoiceOrigin, val sink: PlaybackSink)
 
 /** Phone-owned playback route. The device and its sink change together, including on Live admission. */
@@ -48,6 +48,7 @@ enum class AutomaticReplyResult { PLAYED, OWED, DUPLICATE, SILENT, TEXT }
 interface TurnOutput {
     suspend fun reachableWatch(): PlaybackTarget? = null
     fun accepted(request: VoiceTurnRequest, route: PlaybackRoute)
+    fun submitted(request: VoiceTurnRequest) {}
     fun alreadyPlayed(reply: AutomaticReply) {}
     fun canOweLaterReplyToLive(request: VoiceTurnRequest): Boolean = false
     suspend fun deliver(reply: AutomaticReply, play: suspend (followup: Boolean, current: () -> Boolean, confirmed: () -> Unit) -> Boolean): AutomaticReplyResult

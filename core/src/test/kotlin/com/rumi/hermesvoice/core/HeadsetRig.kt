@@ -98,7 +98,7 @@ class HeadsetRig(
     val settings = AppSettings(store).apply { dashboardUrl = fake.baseUrl }
     val registry = OwnedSessionRegistry(store)
     val laterConsent = LaterReplyConsent(localStore).also { it.enabled = laterOptIn }
-    val policy = HeadsetPolicy({ settings.useHeadset }, devices)
+    val policy = HeadsetPolicy({ settings.useHeadset }, devices) { settings.voiceOutput }
     val sink = HeadsetSink(devices) { fake.decodeSpoken(it) }
     /** Every change of a device speaker's reply hold: (device, holding). */
     val speakerHolds: MutableList<Pair<VoiceOrigin, Boolean>> = Collections.synchronizedList(mutableListOf())

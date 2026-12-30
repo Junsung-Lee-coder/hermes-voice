@@ -11,7 +11,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 /** This installation's app-observed user inputs, scoped to bodyScope (including login generation).
- * Not transcript inference, a task join, or knowledge of other clients. A pending typed submit
+ * Not transcript inference, a task join, or knowledge of other clients. Under Default a pending typed submit
  * holds automatic session audio BEFORE dispatch; only positive admission commits TEXT. */
 internal class SessionReplyInput(private val app: PhoneApp) {
     data class State(val text: Boolean, val pending: Boolean, val textRevision: Long, val safe: Boolean, val revision: Long = 0L, val owner: com.rumi.hermesvoice.core.voice.OutputOwner? = null) {
@@ -163,13 +163,19 @@ internal class SessionReplyInput(private val app: PhoneApp) {
     }
     @Synchronized fun state(currentScope: String? = app.bodyScope()): State {
         load(currentScope)
-        return State(text, pending.isNotEmpty(), textRevision, safe, revision, owner)
+        val explicit = app.settings.voiceOutput.explicit
+        // A typed input accepted with a chosen output is still the last input on return to Default.
+        if (!explicit && text && textRevision < revision) {
+            textRevision = revision
+            save()
+        }
+        return State(!explicit && text, !explicit && pending.isNotEmpty(), textRevision, safe, revision, owner)
     }
     /** Serializes the actual packet handoff with typed admission/positive delivery. Already
      * accepted provider audio cannot be retracted; no later unsent piece borrows its permission. */
     @Synchronized fun withAudioPermission(send: () -> Boolean): Boolean = if (state().playable) send() else false
     /** The unsent queue owns this permission, not merely the current playable boolean.
-     * A later voice cannot revive a packet admitted before a positive TEXT revision. */
+     * A later voice cannot revive a packet admitted before automatic speech was suppressed. */
     data class AudioPermit(val namespace: String, val textRevision: Long, val current: () -> Boolean, val atHandoff: () -> Boolean, val readyAtHandoff: () -> Boolean, val onOffer: () -> Boolean)
     enum class Dispatch { READY, HOLD, DENIED }
     @Synchronized fun audioPermit(current: () -> Boolean = { true }, atHandoff: () -> Boolean = { true },
@@ -208,7 +214,8 @@ internal class SessionReplyInput(private val app: PhoneApp) {
     }
     @Synchronized fun acceptedTyped(namespace: String?, id: String?, owner: com.rumi.hermesvoice.core.voice.OutputOwner? = null) {
         load(); if (namespace == null || namespace != scope || id == null || !pending.containsKey(id)) return
-        pending.remove(id); text = true; textRevision = ++revision; this.owner = owner
+        pending.remove(id); text = true; revision++; this.owner = owner
+        if (!app.settings.voiceOutput.explicit) textRevision = revision
         followUntil = if (owner != null) app.proactiveFollow.wallNow() + app.settings.laterReplyWindowMillis else 0L
         save(durable = owner != null)
     }

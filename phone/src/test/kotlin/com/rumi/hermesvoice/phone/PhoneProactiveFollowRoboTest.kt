@@ -4,6 +4,10 @@ import android.Manifest
 import android.app.Notification
 import android.app.NotificationManager
 import com.rumi.hermesvoice.core.VoiceOrigin
+import com.rumi.hermesvoice.core.Gear
+import com.rumi.hermesvoice.core.FakeDevices
+import com.rumi.hermesvoice.core.headset.HeadsetPolicy
+import com.rumi.hermesvoice.core.headset.VoiceOutput
 import com.rumi.hermesvoice.core.settings.WatchSettings
 import com.rumi.hermesvoice.core.voice.*
 import com.rumi.hermesvoice.phone.live.LiveRoute
@@ -160,8 +164,18 @@ class PhoneProactiveFollowRoboTest : PhoneRoboBase() {
 
     @Test fun phoneKnownUnsentFirstLivePacketCanMoveToWatch() = liveReport(false, moveAfterUnsent = true)
 
+    @Test fun selectedPhoneSpeaksWhenTheInputWatchIsAway() = liveReport(false, oppositeOwner = true)
+    @Test fun selectedWatchSpeaksDespiteTypedPhoneOwner() = liveReport(true, oppositeOwner = true)
+
     private fun liveReport(watch: Boolean, revoke: Boolean = false, slow: Boolean = false, sourceRevoked: Boolean = false,
-                           moveAfterUnsent: Boolean = false, partialOutput: Boolean = false) {
+                           moveAfterUnsent: Boolean = false, partialOutput: Boolean = false, oppositeOwner: Boolean = false) {
+        if (oppositeOwner) {
+            val devices = FakeDevices(listOf(Gear.speaker))
+            PhoneApp::class.java.getDeclaredField("headset\$delegate").apply { isAccessible = true }
+                .set(app, lazyOf(HeadsetPolicy({ false }, devices) { app.settings.voiceOutput }))
+            app.settings.voiceOutput = if (watch) VoiceOutput.Watch else VoiceOutput.Phone
+            app.outputHandoff.reachableNodes = { if (watch) listOf("watch-node") else emptyList() }
+        }
         foreign("Old answer", "old")
         app.settings.saveWatchSettings(WatchSettings(phoneLiveEnabled = !watch, watchLiveEnabled = watch || moveAfterUnsent))
         val sent = mutableListOf<JSONObject>()
@@ -242,7 +256,8 @@ class PhoneProactiveFollowRoboTest : PhoneRoboBase() {
             }
             if (moveAfterUnsent) phone else app.outputHandoff.outputDevice(VoiceOrigin.WATCH, "watch-node")
         } else phone
-        begin(owner)
+        if (oppositeOwner) begin(if (watch) phone else app.outputHandoff.outputDevice(VoiceOrigin.WATCH, "away"), typed = watch)
+        else begin(owner)
         foreign(if (partialOutput) "Important project update $tail" else "Important project update", "report")
         if (moveAfterUnsent) {
             assertTrue(await { refused.get() })

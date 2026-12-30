@@ -77,7 +77,7 @@ class VoiceOutputTest {
         val profiles = listOf(first.outputKey(), second.outputKey(), second.outputKey())
         assertEquals(listOf(second.outputKey()), policy.inactiveA2dp(policy.mediaOutputs(), profiles))
         assertEquals(VoiceRoute.Blocked(HeadsetText.OUTPUT_MISSING), policy.route())
-        assertFalse(policy.speaksExtra())
+        assertTrue(policy.speaksExtra())
         devices.connect(second)
         assertEquals(listOf(first.outputKey()), policy.inactiveA2dp(policy.mediaOutputs(), profiles))
         assertEquals(VoiceRoute.Bound(second), policy.route())
@@ -146,15 +146,21 @@ class VoiceOutputTest {
                     else VoiceRoute.Blocked(HeadsetText.OUTPUT_MISSING)
             }
             assertEquals(expected, p.route())
-            assertEquals(enabled && expected.privateEndpoint != null, p.speaksExtra())
+            val explicit = choice !in listOf(VoiceOutput.Default, VoiceOutput.None)
+            assertEquals(explicit, choice.explicit)
+            assertEquals(explicit, p.speaksTyped())
+            assertEquals(explicit || (choice == VoiceOutput.Default && enabled && connected), p.speaksExtra())
+            for (later in listOf(false, true)) {
+                assertEquals(explicit || (choice == VoiceOutput.Default && (later || enabled && connected)), p.speaksLater(later))
+            }
             if (connected && enabled && choice == device) assertEquals(Gear.a2dp, p.unit()?.output)
         }
     }
 
-    @Test fun aNamedSpeakerDoesNotConferConsentOrBecomeTheMicrophone() {
+    @Test fun aNamedSpeakerEnablesRepliesWithoutBecomingTheMicrophone() {
         val p = HeadsetPolicy({ true }, FakeDevices(listOf(Gear.a2dp, Gear.bleSpeaker))) { VoiceOutput.Device(Gear.bleSpeaker.outputKey()) }
         assertEquals(Gear.bleSpeaker, p.route().privateEndpoint)
         assertEquals(Gear.a2dp, p.output())
-        assertFalse(p.speaksExtra())
+        assertTrue(p.speaksExtra())
     }
 }

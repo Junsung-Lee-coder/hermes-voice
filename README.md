@@ -16,7 +16,7 @@
 
 Hermes Voice is an experimental Android app with a Wear OS companion. The Phone signs in to a compatible [Hermes](#what-the-dashboard-must-provide) dashboard and shows the conversations the app creates, plus existing Hermes sessions that were marked for it. The Watch records on the watch itself, reads those conversations and plays replies. It relies on the paired Phone to relay its requests and never connects to Hermes directly.
 
-This source is Phone **version 102** (`0.1.77-live-dev`) and Watch **version 101** (`0.1.69-live-dev`).
+This source is Phone **version 103** (`0.1.78-live-dev`) and Watch **version 101** (`0.1.69-live-dev`).
 
 ## Features
 
@@ -80,8 +80,8 @@ On the Phone, swipe a conversation left to archive it. On the **Archived** list,
 
 - **A voice request.** The dashboard transcribes the recording. If a conversation was selected when recording started, the app checks the selection and account again after the acknowledgement step and submits the transcript there, marked with a leading `🎙`. If the selection changed or became unavailable, nothing is sent. With no selection and routing on, the hidden routing session picks or creates the conversation and prepares the request; a reply it cannot use sends nothing. With no selection and routing off, the app asks you to select a conversation.
 - **When a request does not go through.** The Phone and the Watch say so. While Hermes is restarting or updating, the notice reads "Not sent: Hermes is restarting or updating. Say it again in a few minutes", and the app does not send that request later. "Acceptance uncertain" means the request may have arrived, so check the conversation instead of repeating it. The Watch shows both notices to the last word. A typed message that was not sent stays in the chat with **Retry**.
-- **Which replies are spoken.** With speech enabled, the app reads the acknowledgement and the final answer. **Play first response** and **Play middle responses** add the earlier ones and are off by default.
-- **Where replies play.** On the Phone, open **Settings → Spoken replies → Voice playback device**. **Default** follows the latest accepted voice or Live request, including [Headset mode](#headset-mode). **None** disables all speech, including Replay. **Phone** uses only the built-in speaker. **Watch** uses only a reachable Hermes Voice Watch. **Earphones** uses a connected personal headset, never a Bluetooth device that reports itself as a speaker. Under **Connected devices**, select a specific wired, USB or Bluetooth output by name. If another Bluetooth device is active, switch Android’s audio output to the selected device. On Android 14 and later, **Change output** opens the system picker when available. If the chosen output is unavailable or ambiguous, the reply stays in chat and no other output plays it.
+- **Which replies are spoken.** Voice requests have an acknowledgement and a final answer. **Play first response** and **Play middle responses** add earlier responses. Both are off by default and apply to typed messages too when you choose a playback device.
+- **Where replies play.** On the Phone, open **Settings → Spoken replies → Voice playback device**. **Default** follows the latest accepted voice or Live request, including [Headset mode](#headset-mode). If your last message was typed, automatic playback stays silent until your next accepted voice request. **None** disables all speech, including Replay. **Phone** uses only the built-in speaker. **Watch** uses only a reachable Hermes Voice Watch. **Earphones** uses a connected personal headset, never a Bluetooth device that reports itself as a speaker. Under **Connected devices**, select a specific wired, USB or Bluetooth output by name. Choosing a device plays replies to both voice and typed messages there, including messages with attachments and clarification questions in New chat. If another Bluetooth device is active, switch Android’s audio output to the selected device. On Android 14 and later, **Change output** opens the system picker when available. If the chosen output is unavailable or ambiguous, the reply stays in chat and no other output plays it.
 - **Watch reader.** Opening the Watch app shows your conversations. Swipe left to switch between the list and the selected conversation. In a conversation, swipe right or press Back to return to the list; on the list, either sends the app to the background. Switching between the list and a conversation, or selecting one, hangs up an active Watch Live call first; work it already handed over continues. The Watch keeps the messages it has shown and shows them again without the Phone, and older messages keep loading past 200. Very long messages are shortened there, with the rest on the Phone.
 - **Wake phrase** (off by default, set on the Phone). **Listen on** chooses Off, Watch, Phone or Both. Both devices share the phrases; the default ones are Korean. A selected device listens for 5 seconds each time its app is opened. A hands-free request is sent after a pause of 2 seconds, adjustable from 0.5 to 10.
 - **Listening with the app closed** (off by default). Each device has its own background standby switch, which needs an on-device speech recognizer and shows a notification with **Stop**. Standby listens for 5 seconds after the screen turns on. Separate switches allow listening with the screen off, or whenever the device is charging. The app must be opened once before Android admits the microphone.
@@ -93,7 +93,7 @@ On the Phone, swipe a conversation left to archive it. On the **Archived** list,
 
 - **Conversation and work.** Live is told to answer small talk and simple questions itself and to hand work over. If a conversation was selected when the call started, work goes to that conversation. Otherwise the routing session reads the call's transcript, writes the request and picks or creates the conversation, or asks a question.
 - **Audio path.** Phone calls use the Phone's connection. An ordinary Watch call uses the Watch's own WebRTC connection when the Watch is on Wi-Fi or LTE, while the Phone handles sign-in and session setup. When the Watch is online through the Phone's Bluetooth, or with a Phone headset or another selected external output, a Watch call runs through the Phone. A failed direct call never falls back to that relay.
-- **After a call.** Hanging up closes the microphone and audio at once and does not cancel work already handed over. Its result can open a new Live connection on the device of your latest request within the **Follow for** time. By default that connection plays the reply without a microphone; the setting **늦은 답변 재생 시 Live 마이크 켜기** (turn on the Live microphone for late replies) also opens the microphone.
+- **After a call.** Hanging up closes the microphone and audio at once and does not cancel work already handed over. Within the **Follow for** window, the result follows **Voice playback device** and can open a new connection where Live is enabled. By default that connection plays the reply without a microphone; the setting **늦은 답변 재생 시 Live 마이크 켜기** (turn on the Live microphone for late replies) also opens the microphone.
 - **Limits.** A call ends after the idle time you set (1 to 60 seconds, 10 by default) and after 30 minutes at most. Live sends audio to OpenAI and connection time can be billed. The provider key stays on the Hermes host.
 - **Two read-only cards.** `라우팅 대화` (routing) and `Live 대화` (Live transcript) sit at the top of both lists. They show what the routing session decided and what was said in calls.
 
@@ -105,7 +105,7 @@ The [Live guide](LIVE.md) covers microphones, headsets, late replies, stored tra
 
 While it applies:
 
-- **Answers play privately on the Phone.** With **Default**, every spoken answer goes only to that headset. Other choices control playback independently. When that headset is the playback device, **Use headset** also reads later replies and, unless Phone Live is active for requests, answers to typed messages. If the headset disconnects, the answer stops and is not moved to a speaker. The text remains available; notifications depend on Android settings.
+- **Listening on a headset.** With **Default** and **Use headset** on, voice replies play only on the connected headset. Later replies also play there even with **Speak later replies** off. While your last message was typed, the headset stays silent too. A device you choose explicitly plays replies even with **Use headset** off. If the headset disconnects, playback stops without moving to a speaker. The text remains available. Notifications depend on Android settings.
 - **Microphone.** Phone recordings use the headset's microphone when Android offers one. Otherwise they use the Phone's microphone, and the screen says so.
 - **Headset buttons.** An accepted **PLAY** or **PAUSE** toggles the Phone's current recording: it starts one when idle, and stops and sends it while recording. With Phone Live on, it starts or ends a Live call. A press delivered twice counts once.
 - **Cues.** One private ding marks the start of a recording and two mark its stop. A newly connected headset also gets one. They play only on the headset and are not part of the recorded request.
@@ -136,21 +136,21 @@ The routing session is a hidden session titled `Hermes Voice interactive router`
 
 ## Later replies
 
-**Speak later replies** is off by default. It is this phone's own choice, and a restored or transferred install starts with it off. While it is on, the app follows a conversation for a set time after your voice request has been answered and speaks each later assistant reply that arrives in that time, for example when a task finishes. **Follow for** sets the time, from 1 minute to 3 days, 30 minutes by default. The same time limits how long work handed over in a Live call can bring its result back.
+**Speak later replies** is off by default and stays off on a restored or transferred install. With **Default**, turn it on to hear later replies in the same conversation after a voice request has been answered, for example when a task finishes. If you choose a playback device, later replies to voice and typed messages play there even with both **Speak later replies** and **Use headset** off. Routing agent alerts and results of work delegated in Live use the same playback setting. **Follow for** sets the window for later replies and Live returns, from 1 minute to 3 days, with a default of 30 minutes.
 
-If the last message this Phone delivered was typed, replies are not brought into Live automatically. They stay as text with a notification. See the [Live guide](LIVE.md#after-a-typed-message).
+With **Default**, a typed message also silences replies to earlier voice requests. They stay as text with a notification. See the [Live guide](LIVE.md#after-a-typed-message).
 
 <details>
-<summary>How optional later replies are played</summary>
+<summary>How later replies are played</summary>
 
 - **Order and limits.** One later reply is prepared or played at a time, in arrival order: per followed request one being prepared or played plus 4 waiting, and at most 8 in all. Additional replies stay in the conversation as text.
 - **Where it plays.** Later replies follow **Voice playback device**. With **Default**, a newer accepted voice or Live request can move the reply to that device, through Live if enabled there. It waits while a voice request is in flight and while something records on the device it will play on. It does **not** wait for the other device: a reply may play on the Watch while the Phone records, or the other way around.
 - **Start bound.** A reply may only **begin within 10 minutes of its arrival**, once the speaker is free and the target's microphone is not in use. If it cannot start in time, the text stays in the conversation.
 - **No total time limit.** After it begins, a reply is **not cut by
-  a total time**. A long reply is split into pieces that are synthesized and played one after another. A failure, a disconnect, Stop or turning the option off ends it.
+  a total time**. A long reply is split into pieces that are synthesized and played one after another. A failure, a disconnect or Stop ends it.
 - **Power.** Each unit of speaking one piece asks Android to keep the CPU awake for at most 7 minutes 5 seconds, renewed per piece, and releases it when the unit ends. Waiting for the server to generate a piece's speech holds no CPU, microphone or audio focus.
 - **When it is lost.** Nothing that arrives after the follow time is spoken. If the dashboard connection drops, or Android ends the Phone app's process, speech that was still waiting is lost; the text stays in the conversation. A reply to something sent from another Hermes client to the same conversation can also be spoken.
-- **When it stops.** Sending a new message to that conversation ends the follow. Turning the option off or pressing Stop on the background relay or background listening ends every follow and every waiting reply.
+- **When it stops.** Sending another message to that conversation from this app ends the previous follow. Stop on the background relay or background listening ends every follow and waiting reply. With **Default**, turning off **Speak later replies** also ends them.
 
 </details>
 
@@ -169,7 +169,7 @@ adb exec-out run-as com.rumi.hermesvoice cat no_backup/field-trace/trace-0.jsonl
 
 | Item | Version |
 | --- | --- |
-| App | Phone `versionCode` 102, `0.1.77-live-dev`; Watch `versionCode` 101, `0.1.69-live-dev` |
+| App | Phone `versionCode` 103, `0.1.78-live-dev`; Watch `versionCode` 101, `0.1.69-live-dev` |
 | JDK | 17 |
 | Kotlin | 1.9.22 |
 | Android Gradle Plugin | 8.13.2 |

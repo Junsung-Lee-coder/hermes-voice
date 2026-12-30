@@ -2,6 +2,7 @@ package com.rumi.hermesvoice.phone
 
 import com.rumi.hermesvoice.core.ChatSendResult
 import com.rumi.hermesvoice.core.SendDelivery
+import com.rumi.hermesvoice.core.headset.VoiceOutput
 import com.rumi.hermesvoice.core.auth.HermesBearerSession
 import kotlinx.coroutines.cancel
 import org.json.JSONObject
@@ -21,6 +22,34 @@ class R35InputPolicyEdgesRoboTest : PhoneRoboBase() {
     @Before fun setup() = baseSetUp()
     @After fun cleanup() { app.mainScope.cancel(); baseTearDown() }
     private fun scope() = app.bodyScope()!!
+    @Test fun chosenOutputKeepsPermitsUntilTypedModeBecomesEffectiveAgain() {
+        val ns = scope()
+        val input = app.replyInput
+        for (back in listOf(VoiceOutput.Default, VoiceOutput.None)) {
+            app.settings.voiceOutput = VoiceOutput.Phone
+            app.voiceOutputChanged()
+            input.voiceAccepted(ns)
+            val permit = requireNotNull(input.audioPermit())
+            val revision = input.state().revision
+            val id = input.beginTyped(ns)
+            assertTrue(input.state().playable)
+            assertTrue(input.persistBeforeTyped(ns, id))
+            assertFalse(SessionReplyInput(app).state().pending)
+            input.acceptedTyped(ns, id)
+            assertEquals(revision + 1, input.state().revision)
+            assertTrue(SessionReplyInput(app).state().playable)
+            assertEquals(SessionReplyInput.Dispatch.READY, input.dispatch(permit) {})
+            app.settings.voiceOutput = back
+            app.voiceOutputChanged()
+            assertTrue(input.state().text)
+            assertEquals(revision + 1, input.state().textRevision)
+            assertTrue(SessionReplyInput(app).state().text)
+            input.voiceAccepted(ns)
+            assertTrue(input.state().playable)
+            assertEquals(SessionReplyInput.Dispatch.DENIED, input.dispatch(permit) { fail() })
+        }
+    }
+
     @Test fun textPersistsInANewPolicyReaderWithoutBodyOrCrossClientClaims() {
         val ns = scope(); val p = app.replyInput
         p.voiceAccepted(ns); val token = p.beginTyped(ns); p.acceptedTyped(ns, token)

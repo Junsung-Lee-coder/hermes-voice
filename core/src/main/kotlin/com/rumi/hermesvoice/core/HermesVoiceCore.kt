@@ -60,17 +60,14 @@ sealed class ChatSendResult {
     ) : ChatSendResult()
 }
 
-/** Text chat into an app-owned conversation. Replies are shown; they are spoken only through a connected headset with "Use headset" on. */
+/** Text chat into an app-owned conversation. Playback never holds the send result. */
 class ChatService(
     private val sessions: AppSessionRepository,
     private val replyTimeoutMs: Long = 30 * 60_000L,
-    /** Told of each final text answer received (never spoken, so always unheard); one send, one identity. */
+    /** One arrival decision per final text answer. */
     private val finalReply: (com.rumi.hermesvoice.core.notify.FinalReply) -> Unit = {},
     private val newSendId: () -> String = { java.util.UUID.randomUUID().toString() },
-    /**
-     * The Phone's "Use headset": speaks a typed answer through the connected headset (see [VoiceTurnOrchestrator.speakTypedFinal]).
-     * True when it took the answer, which it then reports through its callback exactly once; false (or null): the answer is only shown.
-     */
+    /** Standalone delivery hook when there is no turn orchestrator. */
     private val typedFinal: ((turnId: String, storedSessionId: String, text: String, done: (heard: Boolean, cancelled: Boolean, detail: String) -> Unit) -> Boolean)? = null,
     /** The headset is the private output now: a text answer's alert is then visual only. */
     private val privateOutput: () -> Boolean = { false },
@@ -83,7 +80,8 @@ class ChatService(
     /** Hands an answer or notice to the arrival alert and reports whether it is taken care of; null: [finalReply] is used and counts as handled unless it throws. */
     private val deliver: com.rumi.hermesvoice.core.notify.ReplyDelivery? = null,
     private val namespace: () -> String? = { null },
-    private val liveMode: () -> Boolean = { false },
+    private val orchestrator: VoiceTurnOrchestrator? = null,
+    private val playback: () -> ResponsePlaybackSettings = { ResponsePlaybackSettings() },
     /** C138 (review137 F2): told (by its conversation's stored id) when an accepted request's reply wait ended without its reply: the
      *  connection was lost, or its events can no longer be replayed. The reply may still be, or already be, in the conversation's history. */
     private val replyOwed: (String) -> Unit = {},
@@ -159,8 +157,7 @@ class ChatService(
         val trace = com.rumi.hermesvoice.core.diag.DiagTrace()
         val probe = Probe(diag, if (attachments.isEmpty()) com.rumi.hermesvoice.core.diag.DiagModality.TEXT else com.rumi.hermesvoice.core.diag.DiagModality.ATTACHMENT, trace)
         probe.begin(attachments.size)
-        val admittedLiveMode = liveMode()
-        return kotlinx.coroutines.withContext(trace) { sendTraced(probe, storedSessionId, text, attachments, onAccepted, suppressTts = admittedLiveMode) }
+        return kotlinx.coroutines.withContext(trace) { sendTraced(probe, storedSessionId, text, attachments, onAccepted) }
     }
 
     /** Same accepted/maybe-accepted custody, recovery and final-alert path; Live speech is NOT playback confirmation. */
@@ -171,7 +168,7 @@ class ChatService(
         return kotlinx.coroutines.withContext(trace) { sendTraced(probe, storedSessionId, text, emptyList(), onAccepted, context, origin=origin, watchNode=watchNode, workId=workId) }
     }
 
-    private suspend fun sendTraced(probe: Probe, storedSessionId: String, text: String, attachments: List<OutgoingAttachment>, onAccepted: () -> Unit, liveContext: String? = null, suppressTts: Boolean = false, origin:VoiceOrigin=VoiceOrigin.PHONE, watchNode:String?=null, workId:String?=null): ChatSendResult {
+    private suspend fun sendTraced(probe: Probe, storedSessionId: String, text: String, attachments: List<OutgoingAttachment>, onAccepted: () -> Unit, liveContext: String? = null, origin:VoiceOrigin=VoiceOrigin.PHONE, watchNode:String?=null, workId:String?=null): ChatSendResult {
         val sendNamespace = namespace()
         // One identity for this send, fixed before anything is submitted: the live reply and a recovered one are the same decision.
         val sendId = "chat-${workId ?: newSendId()}"
@@ -212,6 +209,8 @@ class ChatService(
             return ChatSendResult.Accepted(turn.submitStatus)
         }
         var reply: RecipientEvent.Complete? = null
+        val responses = if (liveContext == null) orchestrator?.typedResponses(sendId, storedSessionId, sendNamespace, playback()) else null
+        var transferred = false
         var replied = false
         val slot = "chat-activity-${java.util.UUID.randomUUID()}"
         activity?.begin(slot, storedSessionId)
@@ -233,7 +232,10 @@ class ChatService(
                 when (event) {
                     is RecipientEvent.Complete -> reply = event
                     is RecipientEvent.Activity -> activity?.update(slot, event.label)
-                    is RecipientEvent.Interim -> com.rumi.hermesvoice.core.activity.ActivityLabels.interim(event.text)?.let { activity?.update(slot, it) }
+                    is RecipientEvent.Interim -> {
+                        responses?.interim(event)
+                        com.rumi.hermesvoice.core.activity.ActivityLabels.interim(event.text)?.let { activity?.update(slot, it) }
+                    }
                 }
             }
             reply?.let { received ->
@@ -244,18 +246,20 @@ class ChatService(
                 }
                 if (received.text.isNotBlank() && (received.status == null || received.status == "complete")) {
                     replied = true
-                    val identity = com.rumi.hermesvoice.core.notify.ReplyAlert.identityOf(sendId, "reply")
-                    val quiet = runCatching { privateOutput() }.getOrDefault(false)
-                    fun report(heard: Boolean, cancelled: Boolean) {
-                        handOff(com.rumi.hermesvoice.core.notify.FinalReply(identity, storedSessionId,
-                            origin, heard = heard, cancelled = cancelled, source = com.rumi.hermesvoice.core.notify.FinalReplySource.TEXT, text = received.text, quiet = quiet,
-                            canonicalRowId = received.finalRowId, namespace = sendNamespace, watchNode=watchNode, messageUid = received.messageUid)) {
-                            accepted?.settle(sendId)
+                    transferred = responses?.finish(received, turn) == true
+                    if (!transferred) {
+                        val identity = com.rumi.hermesvoice.core.notify.ReplyAlert.identityOf(sendId, "reply")
+                        val quiet = runCatching { privateOutput() }.getOrDefault(false)
+                        fun report(heard: Boolean, cancelled: Boolean) {
+                            handOff(com.rumi.hermesvoice.core.notify.FinalReply(identity, storedSessionId,
+                                origin, heard = heard, cancelled = cancelled, source = com.rumi.hermesvoice.core.notify.FinalReplySource.TEXT, text = received.text, quiet = quiet,
+                                canonicalRowId = received.finalRowId, namespace = sendNamespace, watchNode=watchNode, messageUid = received.messageUid)) {
+                                accepted?.settle(sendId)
+                            }
                         }
+                        val spoken = orchestrator == null && liveContext == null && runCatching { typedFinal?.invoke(sendId, storedSessionId, received.text) { heard, cancelled, _ -> report(heard, cancelled) } }.getOrNull() == true
+                        if (!spoken) report(heard = false, cancelled = false)
                     }
-                    // Spoken on the headset only when the Phone took it (setting on, headset connected); it then reports what became of the audio.
-                    val spoken = !suppressTts && liveContext == null && runCatching { typedFinal?.invoke(sendId, storedSessionId, received.text) { heard, cancelled, _ -> report(heard, cancelled) } }.getOrNull() == true
-                    if (!spoken) report(heard = false, cancelled = false)
                 } else {
                     handOff(com.rumi.hermesvoice.core.notify.FinalReply(com.rumi.hermesvoice.core.notify.ReplyAlert.identityOf(sendId, "notice"), storedSessionId,
                         origin, heard = false, cancelled = false, source = com.rumi.hermesvoice.core.notify.FinalReplySource.TEXT,
@@ -290,9 +294,11 @@ class ChatService(
             probe.failed(error, "", true)
             throw error
         } finally {
-            // Text replies are shown and never followed; only "Use headset" speaks one (above).
-            turn.release()
-            accepted?.idle(sendId)
+            if (!transferred) {
+                responses?.cancel()
+                turn.release()
+                accepted?.idle(sendId)
+            }
             activity?.end(slot, replied)
         }
     }
@@ -312,7 +318,7 @@ class HermesVoiceCore(
     voiceListener: VoiceTurnListener = object : VoiceTurnListener {},
     /** Monotonic millis for the local wake claim leases and accepted-alone grace. */
     clock: () -> Long = { System.nanoTime() / 1_000_000 },
-    /** Where later replies of delivered voice turns are followed (see [VoiceTurnOrchestrator]); null: not followed. */
+    /** Where later replies of delivered turns are followed (see [VoiceTurnOrchestrator]); null: not followed. */
     laterScope: CoroutineScope? = null,
     /**
      * A FIXED follow window for every turn (tests only). Null, as in production: each turn about to be followed reads the
@@ -339,7 +345,7 @@ class HermesVoiceCore(
     replyAlerts: com.rumi.hermesvoice.core.notify.ReplyAlerts? = null,
     /** The Phone's "Use headset" over the live audio endpoints; null: none (no headset behavior at all). */
     headset: com.rumi.hermesvoice.core.headset.HeadsetPolicy? = null,
-    /** The Phone's own speaker sink, used for typed chat answers read through the headset (they never go to the Watch). */
+    /** Sink for the Phone speaker and bound Phone audio endpoints. */
     phoneSink: com.rumi.hermesvoice.core.voice.PlaybackSink? = null,
     /** How a recording is transcribed again while the speech server is temporarily unavailable (see [com.rumi.hermesvoice.core.voice.SttRecoveryPolicy]). */
     sttPolicy: com.rumi.hermesvoice.core.voice.SttRecoveryPolicy = com.rumi.hermesvoice.core.voice.SttRecoveryPolicy(),
@@ -408,9 +414,9 @@ class HermesVoiceCore(
         acceptedTurns = acceptedTurns, deliver = delivery, replyNamespace = replyNamespace, turnOutput = turnOutput)
     init {
         chat = ChatService(sessions, finalReply = finalReply, deliver = delivery,
-            typedFinal = if (phoneSink == null) null else { turnId, storedSessionId, text, done -> orchestrator.speakTypedFinal(turnId, phoneSink, text, storedSessionId, done) },
+            orchestrator = orchestrator, playback = settings::playback,
             privateOutput = { headset?.route()?.privateEndpoint != null }, activity = activity, diag = diag, accepted = acceptedTurns, namespace = replyNamespace,
-            liveMode = { settings.effectiveWatchSettings().phoneLiveEnabled }, replyOwed = onReplyOwed)
+            replyOwed = onReplyOwed)
     }
 
     private val reconcileDelivery: (suspend (com.rumi.hermesvoice.core.notify.FinalReply) -> Boolean)? =
@@ -465,8 +471,7 @@ class HermesVoiceCore(
      * One routing pass for a message typed in a new Phone chat (see [com.rumi.hermesvoice.core.voice.RoutingContract.buildTypedRoutingPrompt]):
      * the same routing session, serial with every other routing turn under the same lock. [onAccepted] runs once the routing session accepted
      * the typed words (the actual input acceptance), before the wait for its decision. Before that acceptance this throws what the session and
-     * the gateway throw; after it nothing is thrown but cancellation: a missing or unusable decision comes back as such. Nothing here executes
-     * a decision and nothing is ever asked twice.
+     * the gateway throw. A clarification uses typed playback. Creating or sending to a destination remains with the caller.
      */
     suspend fun routeTyped(ref: String, message: String, earlier: List<Pair<String, String>>, onAccepted: () -> Unit,
                            timeoutMs: Long = TYPED_ROUTING_TIMEOUT_MS): com.rumi.hermesvoice.core.voice.TypedRouteOutcome = routerLock.withLock {
@@ -489,7 +494,14 @@ class HermesVoiceCore(
             if (lost == null) "routing_reply_missing" else "routing_reply_lost_${lost.javaClass.simpleName}")
         when (val parsed = com.rumi.hermesvoice.core.voice.RoutingContract.parseLive(done.text, done.status, allowlist, ref, allowCreate = true)) {
             is com.rumi.hermesvoice.core.voice.RoutingParseResult.Rejected -> com.rumi.hermesvoice.core.voice.TypedRouteOutcome.Refused(parsed.reason)
-            is com.rumi.hermesvoice.core.voice.RoutingParseResult.Accepted -> com.rumi.hermesvoice.core.voice.TypedRouteOutcome.Decided(parsed.decision)
+            is com.rumi.hermesvoice.core.voice.RoutingParseResult.Accepted -> {
+                val decision = parsed.decision
+                if (decision is com.rumi.hermesvoice.core.voice.RoutingDecision.Clarify) {
+                    orchestrator.typedResponses(ref, router.storedSessionId, ownNamespace(), settings.playback())
+                        ?.finish(done.copy(text = decision.question))
+                }
+                com.rumi.hermesvoice.core.voice.TypedRouteOutcome.Decided(decision)
+            }
         }
     }
 

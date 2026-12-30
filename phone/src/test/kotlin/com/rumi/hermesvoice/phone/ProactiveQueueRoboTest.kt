@@ -10,6 +10,10 @@ import com.rumi.hermesvoice.core.watchlink.ProactiveAlertMessage
 import com.rumi.hermesvoice.core.watchlink.ProactiveAlertAck
 import io.mockk.*
 import com.rumi.hermesvoice.core.VoiceOrigin
+import com.rumi.hermesvoice.core.headset.VoiceOutput
+import com.rumi.hermesvoice.core.watchlink.LinkFrame
+import com.rumi.hermesvoice.core.watchlink.PlayRequest
+import com.rumi.hermesvoice.core.watchlink.PlayedAck
 import com.rumi.hermesvoice.core.FakeHermesDashboard
 import com.rumi.hermesvoice.core.settings.WatchSettings
 import com.rumi.hermesvoice.core.voice.OutputOwner
@@ -281,6 +285,35 @@ class ProactiveQueueRoboTest : PhoneRoboBase() {
         assertEquals(1, attempts.map { it.attempt }.distinct().size)
         assertTrue(attempts.size >= 2)
         assertTrue(shown().isEmpty())
+    }
+
+    @Test fun aWatchSelectedForTypedPhoneAlertsUsesTtsWithoutAnEarlierWatchCall() {
+        connectedWatch({ fail("A spoken alert needs no notification") })
+        app.settings.voiceOutput = VoiceOutput.Watch
+        app.settings.saveWatchSettings(WatchSettings(watchLiveEnabled = true))
+        val core = app.wiring().core
+        val clips = java.util.concurrent.ConcurrentLinkedQueue<PlayRequest>()
+        val channel = mockk<ChannelClient.Channel>()
+        val channels = Wearable.getChannelClient(app)
+        every { channels.openChannel("unreachable-watch", any()) } returns Tasks.forResult(channel)
+        every { channels.close(channel) } returns Tasks.forResult(null)
+        every { channels.getOutputStream(channel) } answers {
+            val bytes: java.io.OutputStream = object : java.io.ByteArrayOutputStream() {
+                override fun close() {
+                    val clip = PlayRequest.fromFrame(LinkFrame.decode(toByteArray()))
+                    clips += clip
+                    core.watchAcks.onPlayedMessage("unreachable-watch", PlayedAck(clip.turnId, clip.sequence, true).encode())
+                }
+            }
+            Tasks.forResult(bytes)
+        }
+        typedPhone()
+        assertTrue(await { app.proactiveFollow.baselineReady })
+        foreign("Read on Watch", "watch-alert")
+        assertTrue(await(15_000) { count("proactive_settlement ") == 1 })
+        assertEquals(1, clips.size)
+        assertFalse(app.live.active)
+        assertTrue(shown().none { it == "Read on Watch" })
     }
 
     @Test fun firstWatchClipBusyCanMoveToPhoneAfterAcceptance() = watchFirstClipRefused(false)

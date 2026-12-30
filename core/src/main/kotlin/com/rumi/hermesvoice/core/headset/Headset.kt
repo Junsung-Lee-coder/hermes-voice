@@ -179,12 +179,13 @@ class HeadsetPolicy(
 
     fun privateDefault() = choice() == VoiceOutput.Default && route().privateEndpoint != null
 
-    fun speaksExtra(): Boolean {
-        if (choice() == VoiceOutput.Default) return output() != null
-        if (!enabled) return false
-        val endpoint = route().privateEndpoint ?: return false
-        return output()?.sameDevice(endpoint) == true
-    }
+    fun headsetSettingStillValid(previous: Boolean) = choice().explicit || previous == enabled
+
+    fun speaksTyped() = choice().explicit
+
+    fun speaksExtra() = choice().let { it.explicit || (it == VoiceOutput.Default && output() != null) }
+
+    fun speaksLater(enabled: Boolean) = if (enabled) choice() != VoiceOutput.None else speaksExtra()
 
     fun headsetExclusions(endpoints: List<AudioEndpoint>): Set<AudioEndpoint> = devices.headsetExclusions(endpoints)
 

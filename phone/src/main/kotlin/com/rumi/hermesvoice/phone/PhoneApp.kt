@@ -765,6 +765,8 @@ class PhoneApp : Application() {
     }
 
     internal fun laterConsentChanged() {
+        if (settings.voiceOutput.explicit) return
+        if (!laterConsent.enabled) stopLaterReplies()
         outputHandoff.consentChanged()
         live.follow.consentChanged()
     }
@@ -1144,8 +1146,8 @@ class PhoneApp : Application() {
         // Owned session ids are only meaningful on the dashboard/profile that minted them.
         val registry = ownedRegistry(key)
         LiveStartTiming.after("wiring_registry_created")
-        // Later replies of delivered requests are followed in the application, only with this device's
-        // informed opt-in (Settings, off by default, device-local). The CPU is kept awake for each attempt
+        // Later replies of delivered requests are followed in the application, when a playback device is chosen or, with
+        // Default, with this device's informed opt-in (Settings, off by default, device-local). The CPU is kept awake for each attempt
         // to synthesize and hand one off (bounded), never while it waits. Recordings claim this Phone's
         // microphone in [audio] before opening it, and a later reply is admitted there only when none does.
         val generationForReplies = deliveryGeneration.incrementAndGet()
@@ -1358,6 +1360,7 @@ class PhoneApp : Application() {
     internal fun voiceOutputChanged() {
         wiring?.core?.orchestrator?.onVoiceOutputChanged()
         displayedRoute.value = settings.voiceOutput to headset.route()
+        live.inputModeChanged()
         live.outputChanged()
         privateAudio.refresh()
         headsetMedia.refresh()
@@ -1421,7 +1424,7 @@ class PhoneApp : Application() {
             log("later reply turn=${turnId.take(12)} played=$played ${if (played) "device" else "reason"}=$detail")
             laterReplies.value = when {
                 played -> "Later reply played on the ${if (detail == "watch") "Watch" else "phone"}"
-                detail == HeadsetText.OUTPUT_MISSING -> detail
+                HeadsetText.fixedNote(detail) != null -> detail
                 detail == "queued for Live" -> "Later reply queued for Live"
                 else -> null
             }

@@ -1,6 +1,7 @@
 package com.rumi.hermesvoice.phone
 
 import com.rumi.hermesvoice.core.headset.VoiceRoute
+import com.rumi.hermesvoice.core.headset.VoiceOutput
 import android.util.Log
 import com.rumi.hermesvoice.core.HermesAuthRequiredException
 import com.rumi.hermesvoice.core.VoiceOrigin
@@ -438,7 +439,19 @@ internal class ProactiveFollow(private val app: PhoneApp) {
         return true
     }
 
+    @Volatile private var missingWatch = false
+    private fun outputMissing() = app.headset.route() is VoiceRoute.Blocked ||
+        (app.settings.voiceOutput == VoiceOutput.Watch && missingWatch)
+
+    private fun alertOwner(last: OutputOwner): OutputOwner {
+        val output = app.settings.voiceOutput
+        return if (output.requiresExternal || (output == VoiceOutput.Watch && missingWatch)) OutputOwner(VoiceOrigin.PHONE)
+        else app.outputHandoff.outputOwner(last)
+    }
+
     private suspend fun dispatch(scope: String, session: String, pending: RoutingAlertDelivery, run: Long) {
+        if (pending.offeredOwner == null && app.settings.voiceOutput == VoiceOutput.Watch)
+            missingWatch = app.outputHandoff.reachableWatchNode() == null
         val owner = pending.offeredOwner ?: owner(scope) ?: return
         val message = ProactiveMessage(scope, session, pending.row, owner, run, app.replyInput.state().revision)
         if (!current(message)) return
@@ -454,27 +467,35 @@ internal class ProactiveFollow(private val app: PhoneApp) {
             if (!notification && app.existingWiring()?.namespace != scope) app.wiring()
             if (!verifySource(message)) return
             // Recovered offered audio has uncertain acoustic custody. Only text can be offered again.
-            if (notification) notify(message, mode)
-            else app.live.follow.deliverProactive(message, wallNow() + remaining(scope))
+            if (notification) {
+                if (pending.offeredOwner == null && remaining(scope) > 0 && app.settings.voiceOutput.explicit && outputMissing()) {
+                    app.wiring().core.orchestrator.unavailableFollowup(session, pending.row.rowId, pending.row.text)
+                }
+                notify(message, mode)
+            } else app.live.follow.deliverProactive(message, wallNow() + remaining(scope))
         } catch (cancelled: CancellationException) { throw cancelled }
         catch (_: Exception) { diagnostic("proactive_failure reason=dispatch row_id=${message.row.rowId}") }
     }
 
-    internal fun owner(scope: String): OutputOwner? = app.replyInput.state(scope).owner ?: acceptedOwner?.takeIf { it.scope == scope }?.owner ?: state.owner(scope)
+    internal fun owner(scope: String): OutputOwner? =
+        (app.replyInput.state(scope).owner ?: acceptedOwner?.takeIf { it.scope == scope }?.owner ?: state.owner(scope))
+            ?.let(::alertOwner)
     private fun custody(message: ProactiveMessage) = state.pending(message.scope, message.session)
         .firstOrNull { it.row.rowId == message.row.rowId }
     private fun offered(message: ProactiveMessage) = custody(message)?.offeredOwner
 
     internal fun latest(message: ProactiveMessage): ProactiveMessage =
-        message.copy(owner = offered(message) ?: owner(message.scope) ?: message.owner, revision = app.replyInput.state().revision)
+        message.copy(owner = offered(message) ?: owner(message.scope) ?: alertOwner(message.owner), revision = app.replyInput.state().revision)
 
     internal fun mode(message: ProactiveMessage): ProactiveDeliveryMode {
         val settings = app.settings.effectiveWatchSettings()
         val typed = app.replyInput.state().text
-        if (!typed && app.headset.route() is VoiceRoute.Blocked)
+        if (!typed && outputMissing())
             return ProactiveDeliveryMode.NOTIFICATION
-        return proactiveMode(message.owner, typed, settings.phoneLiveEnabled,
-            settings.watchLiveEnabled, app.laterConsent.enabled || app.headset.speaksExtra(),
+        val destination = alertOwner(message.owner)
+        return proactiveMode(destination, typed, settings.phoneLiveEnabled,
+            settings.watchLiveEnabled && app.outputHandoff.canUseWatchLive(),
+            app.headset.speaksLater(app.laterConsent.enabled),
             app.headset.privateDefault())
     }
 
@@ -612,7 +633,8 @@ internal class ProactiveFollow(private val app: PhoneApp) {
         if (offered(message) == null && remaining(message.scope) > 0 &&
             (message != arrival || mode(message) != mode)) return
         fun quiet() = app.replyInput.state().let { it.text || !it.safe || it.pending } ||
-            mode == ProactiveDeliveryMode.SILENT || app.headset.route().privateEndpoint != null || offered(message) != null
+            mode == ProactiveDeliveryMode.SILENT || app.settings.voiceOutput.requiresExternal ||
+            app.headset.route().privateEndpoint != null || offered(message) != null
         val previous = offered(message)
         val shown = if (message.owner.device == VoiceOrigin.PHONE) {
             synchronized(app.replyInput) {

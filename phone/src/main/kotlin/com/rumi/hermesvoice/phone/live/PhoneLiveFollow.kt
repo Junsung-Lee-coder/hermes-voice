@@ -192,7 +192,7 @@ internal class PhoneLiveFollow(
             return Target(owner.device, node, owner, app.proactiveFollow.mode(message) == ProactiveDeliveryMode.LIVE, false)
         }
         val owner=app.outputHandoff.current()
-        val destination=owner?:l.turnOrigin
+        val destination=(owner?:l.turnOrigin)?.let(app.outputHandoff::outputOwner)
         val device=destination?.device?:l.origin
         val atOrigin=atTurnOrigin(l,owner)
         val node=when {
@@ -200,7 +200,9 @@ internal class PhoneLiveFollow(
             device==VoiceOrigin.PHONE -> null
             else -> app.outputHandoff.knownNode(destination)?:leases.firstNotNullOfOrNull{it.node?.takeIf(destination::matches)}
         }
-        val live=!atOrigin&&app.settings.effectiveWatchSettings().liveEnabled(device)
+        val live=!atOrigin&&app.settings.effectiveWatchSettings().liveEnabled(device) &&
+            app.headset.route() !is VoiceRoute.Blocked &&
+            (device != VoiceOrigin.WATCH || app.outputHandoff.canUseWatchLive(node))
         return Target(device,node,destination,live,atOrigin)
     }
     fun outputCurrent()=woken?.let{target(it)==wokenTarget && (it.proactive?.let { message -> app.proactiveFollow.firstOfferCurrent(message, ProactiveDeliveryMode.LIVE) } != false)}?:true
@@ -219,13 +221,15 @@ internal class PhoneLiveFollow(
         }
         resumeNext()
     }
+    private fun speaksLater() = app.headset.speaksLater(app.laterConsent.enabled)
+
     fun consentChanged(){
         val l=attemptLease;val output=attemptTarget
-        if(l!=null&&output!=null&&!output.live&&!ownTurnReply(l,output)&&!app.laterConsent.enabled&&!app.headset.speaksExtra()){
+        if(l!=null&&output!=null&&!output.live&&!ownTurnReply(l,output)&&!speaksLater()){
             attemptJob?.cancel()
             if(!output.atTurnOrigin)fallback(l,output,"consent")
         }
-        if(app.laterConsent.enabled)foreground()
+        if(speaksLater())foreground()
     }
     fun resumeCursor(scope:String,session:String)=onCall(scope,session)?.takeIf{it.hydrated}?.through
     suspend fun oweTurn(reply:AutomaticReply,owner:OutputOwner,inputCurrent:()->Boolean):Boolean? {
@@ -293,7 +297,10 @@ internal class PhoneLiveFollow(
         woken?.takeIf{it.proactive==null&&it.scope==scope&&it.session==session}
             ?:scope?.let{find(LiveDebtKey(it,session,controller.callOrigin(),controller.callNode()))}
     private fun newLease(key:LiveDebtKey,now:Long,hydrated:Boolean,through:Long=0L)=run{forgotten=false;Lease(key,app.selectedConversationId,app.settings.useHeadset,app.headset.route().privateEndpoint?.id,
-        now+app.settings.laterReplyWindowMillis,through,hydrated).also{leases+=it}}
+        now+app.settings.laterReplyWindowMillis,through,hydrated).also{
+            it.suppressionRevision = app.replyInput.state().textRevision
+            leases+=it
+        }}
 
     /** This report shares the ordinary lease scheduler, but never attaches the router to a call.
      * Durable row custody belongs to ProactiveFollow; a process death must not replay this notice. */
@@ -548,7 +555,7 @@ internal class PhoneLiveFollow(
     fun observeBlankStops(scope: String?, page: HistoryPage) {
         if (page.blankStops.isEmpty()) return
         val l = onCall(scope, page.sessionId) ?: return
-        if (!app.replyInput.state(app.liveBodyScope()).text || atTurnOrigin(l)) rememberBlankStops(l, page)
+        if (!app.replyInput.state(app.liveBodyScope()).text) rememberBlankStops(l, page)
     }
     private fun rememberBlankStops(l: Lease, page: HistoryPage) {
         for (id in page.blankStops) {
@@ -739,7 +746,7 @@ internal class PhoneLiveFollow(
      * Kept on each lease so a process replacement cannot resurrect pre-TEXT queued debt. */
     fun suppressBefore(revision:Long){
         var changed=false
-        for(l in leases.toList())if(l.scope==app.bodyScope()&&l.suppressionRevision<revision&&!atTurnOrigin(l)){
+        for(l in leases.toList())if(l.scope==app.bodyScope()&&l.suppressionRevision<revision){
             if (l.proactive != null) { finishProactive(l, played = l.proactivePlayed); continue }
             if(attemptLease===l&&attemptTarget?.live==false)attemptJob?.cancel()
             changed=true
@@ -754,7 +761,7 @@ internal class PhoneLiveFollow(
         if(changed)save()
     }
     fun suppressRow(scope:String?,session:String?,row:Long){
-        for(l in leases)if(l.scope==scope&&l.session==session&&!atTurnOrigin(l)){
+        for(l in leases)if(l.scope==scope&&l.session==session){
             l.suppressedRows+=row;l.owed.remove(row);l.updates.remove(row);l.workRows.remove(row);l.known.remove(row)
             l.removeOverflow(row)
         }
@@ -1117,7 +1124,7 @@ internal class PhoneLiveFollow(
         var any=false
         for(l in leases.toList())if(scope==l.scope&&page.sessionId==l.session&&l.hydrated){
             any=true
-            if(app.replyInput.state(app.liveBodyScope()).text&&!atTurnOrigin(l)){
+            if(app.replyInput.state(app.liveBodyScope()).text){
                 l.suppressedThrough=maxOf(l.suppressedThrough,page.rawIds.maxOrNull()?:0L,page.messages.maxOfOrNull{it.rowId}?:0L)
                 l.owed.clear();l.workRows.clear();l.known.clear();l.updates.clear();l.overflow.clear();l.rangeDeadline=0
                 continue
@@ -1219,7 +1226,7 @@ internal class PhoneLiveFollow(
         val scope=app.liveBodyScope()
         if(authHold!=null&&authHold==scope)return
         val audioAllowed=controller.sessionAudioAllowed()
-        if(controller.active||attemptLease!=null||(!audioAllowed&&leases.none{atTurnOrigin(it)||it.proactive!=null}))return
+        if(controller.active||attemptLease!=null||(!audioAllowed&&leases.none{it.proactive!=null || storageOnlyHold(it)}))return
         val now=controller.clockNow()
         sweep(now,atTurnOriginOnly=!audioAllowed)
         for(l in leases.toList()){
@@ -1244,15 +1251,15 @@ internal class PhoneLiveFollow(
                     continue
                 }
             }
-            if (app.headset.route() is VoiceRoute.Blocked) {
+            if (app.headset.route() is VoiceRoute.Blocked && !app.settings.voiceOutput.explicit) {
                 watermark(l)
                 fallback(l, output, "output_missing")
                 continue
             }
-            if(!output.atTurnOrigin&&!audioAllowed)continue
+            if(!audioAllowed&&!storageOnlyHold(l))continue
             if(output.owner==null&&!output.live)continue
             if(output.live&&!l.canOpenLive())continue
-            if(output.atTurnOrigin&&!ownTurnReply(l,output)&&!app.laterConsent.enabled&&!app.headset.speaksExtra())continue
+            if(output.atTurnOrigin&&!ownTurnReply(l,output)&&!speaksLater())continue
             if(!valid(l,now)){
                 if(l.carriesWork()){watermark(l);fallback(l,output,"policy")}else lapse(l)
                 continue
@@ -1364,7 +1371,7 @@ internal class PhoneLiveFollow(
         if(l.notices.isNotEmpty())fallback(l,output,"notice",items=l.notices.keys.map { -it })
         if(session==null||(!l.rowsDue()&&l.high()<=l.through&&l.updates.isEmpty()))return
         val own=ownTurnReply(l,output)
-        if(!own&&!app.laterConsent.enabled&&!app.headset.speaksExtra()){
+        if(!own&&!speaksLater()){
             if(!output.atTurnOrigin)fallback(l,output,"consent")
             return
         }
@@ -1398,7 +1405,12 @@ internal class PhoneLiveFollow(
                 val now=controller.clockNow()
                 val limit=(l.turnDeadlines[row.rowId]?:l.rangeDeadline.takeIf{it>0}?:now+VoiceTurnOrchestrator.LATER_DEFER_MAX_MS)-now
                 if(limit<=0L){fallback(l,output,"deadline",items=listOf(row.rowId));continue}
-                val device=app.headset.route().device(output.device) ?: return fallback(l, output, "output_missing")
+                val device = app.headset.route().device(output.device)
+                if (device == null) {
+                    app.wiring().core.orchestrator.unavailableFollowup(session, row.rowId, row.text)
+                    fallback(l, output, "output_missing", items = listOf(row.rowId))
+                    continue
+                }
                 if(!handoff.claim(id,token)){retry();continue}
                 handoff.decision(device,"turn",l.source,"ready")
                 var heard=false
@@ -1641,11 +1653,12 @@ internal class PhoneLiveFollow(
         if(!stored.isNullOrEmpty())store.putString(STORE_KEY,"")
         LiveStartTiming.after("follow_store_cleared")
     }
-    private fun authorizes(l:Lease, checkOutput: Boolean = true)=(atTurnOrigin(l)||controller.sessionAudioAllowed())&&authHold!=l.scope&&l in leases&&valid(l,controller.clockNow(),checkOutput)
+    private fun storageOnlyHold(l: Lease) = atTurnOrigin(l) && app.replyInput.state().let { !it.safe && !it.text && !it.pending }
+    private fun authorizes(l:Lease, checkOutput: Boolean = true)=(controller.sessionAudioAllowed()||storageOnlyHold(l))&&authHold!=l.scope&&l in leases&&valid(l,controller.clockNow(),checkOutput)
     /** Navigation binds only a follow that owes nobody a delegated result. Everything else here is the user's account, device, private output and window. */
     private fun valid(l:Lease,now:Long, checkOutput: Boolean = true)=app.liveBodyScope()==l.scope&&
         (l.proactive?.let { app.proactiveFollow.firstOfferCurrent(it, app.proactiveFollow.mode(it)) && (it.owner.device != VoiceOrigin.WATCH || !app.headset.privateDefault()) } != false)&&
-        (l.carriesWork()||(l.delegated&&l===woken)||app.selectedConversationId==l.navigation||(l.routed!=null&&app.selectedConversationId==l.routed))&&(l.proactive!=null || app.settings.useHeadset==l.headset&&(!checkOutput || l.privateId == null || app.headset.route().privateEndpoint?.id == l.privateId))&&now<l.until
+        (l.carriesWork()||(l.delegated&&l===woken)||app.selectedConversationId==l.navigation||(l.routed!=null&&app.selectedConversationId==l.routed))&&(l.proactive!=null || app.headset.headsetSettingStillValid(l.headset)&&(!checkOutput || l.privateId == null || app.headset.route().privateEndpoint?.id == l.privateId))&&now<l.until
     private companion object{
         const val WINDOW=32
         const val MAX_NOTICES=32

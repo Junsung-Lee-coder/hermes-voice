@@ -90,7 +90,9 @@ class PhoneWatchFinalFailureRoboTest : PhoneRoboBase() {
     private fun failFinally(status: Int, code: SttCode) =
         fake.transcribeStatuses.add(status to "[hermes-stt:${code.wire}] ${SttSafeCode.message(code)}")
 
-    private fun storedText(): String = java.io.File(app.dataDir, "shared_prefs").listFiles().orEmpty().joinToString("\n") { runCatching { it.readText() }.getOrDefault("") }
+    /** Files, not File.readText: on Windows an open File stream makes the app's own save of that file fail. */
+    private fun storedText(): String = java.io.File(app.dataDir, "shared_prefs").listFiles().orEmpty()
+        .joinToString("\n") { runCatching { String(java.nio.file.Files.readAllBytes(it.toPath())) }.getOrDefault("") }
 
     @Test fun F01_aFinalHttp400RejectionReachesTheOriginatingWatchAsNotSentForThatRequest() {
         failFinally(400, SttCode.INPUT_REJECTED)

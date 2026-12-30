@@ -295,17 +295,16 @@ class VoiceTurnOrchestratorTest {
         }
     }
 
-    @Test fun defaultChecksATypedAnswersHeadsetAfterThePhoneMicrophoneIsReleased() = runBlocking {
+    @Test fun explicitEarphonesCheckTheBindingAfterThePhoneMicrophoneIsReleased() = runBlocking {
         val devices = FakeDevices(listOf(Gear.a2dp))
         val ownership = AudioOwnership()
         val core = VoiceTurnOrchestrator(speech, conversations, inputGate = passThrough, laterScope = this,
             config = { VoiceTurnConfig("router_session", allowlist, playback) }, ownership = ownership,
-            headset = HeadsetPolicy({ true }, devices), listener = playedListener)
+            headset = HeadsetPolicy({ true }, devices) { VoiceOutput.Headset }, listener = playedListener)
         val claim = ownership.claimMicrophone(VoiceOrigin.PHONE)
         val done = CompletableDeferred<Boolean>()
         try {
             assertTrue(core.speakTypedFinal("waiting", sinkFor(VoiceOrigin.PHONE), "typed") { ok, _, _ -> done.complete(ok) })
-            devices.disconnectAll()
             delay(100)
             assertFalse(done.isCompleted)
             assertTrue(timeline.isEmpty())
@@ -356,8 +355,7 @@ class VoiceTurnOrchestratorTest {
                 }
                 val heard = when (choice) {
                     VoiceOutput.None, VoiceOutput.Device(Gear.bleSpeaker.outputKey()) -> false
-                    VoiceOutput.Phone, VoiceOutput.Watch -> optedIn
-                    else -> enabled || optedIn
+                    else -> true
                 }
                 assertEquals(heard, "speak:later" in timeline)
                 val later = played.filter { it.later }
@@ -367,9 +365,9 @@ class VoiceTurnOrchestratorTest {
         }
     }
 
-    @Test fun selectingAnOutputDoesNotByItselfSpeakTypedOrLaterReplies() = runBlocking {
+    @Test fun noneAndDefaultWithoutHeadsetConsentLeaveTypedAndLaterRepliesInText() = runBlocking {
         val devices = FakeDevices(listOf(Gear.speaker, Gear.a2dp))
-        for (choice in listOf(VoiceOutput.None, VoiceOutput.Phone, VoiceOutput.Watch, VoiceOutput.Headset, VoiceOutput.Device(Gear.a2dp.outputKey()))) {
+        for (choice in listOf(VoiceOutput.None, VoiceOutput.Default)) {
             val core = VoiceTurnOrchestrator(speech, conversations, inputGate = passThrough, laterScope = this,
                 config = { VoiceTurnConfig("router_session", allowlist, playback) },
                 headset = HeadsetPolicy({ false }, devices) { choice }, privateSink = sinkFor(VoiceOrigin.PHONE))

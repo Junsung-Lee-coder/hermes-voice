@@ -1,5 +1,6 @@
 package com.rumi.hermesvoice.core
 
+import com.rumi.hermesvoice.core.headset.VoiceOutput
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -11,7 +12,6 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
-/** A typed message's answer is spoken through a connected headset with "Use headset" on, whatever the later-reply option, and only then. */
 class HeadsetTypedFinalTest {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private var rig: HeadsetRig? = null
@@ -50,8 +50,19 @@ class HeadsetTypedFinalTest {
     }
 
     @Test
-    fun `on with a headset - the typed answer is spoken through it  once  with no notification on success`() {
+    fun defaultWithConnectedHeadsetNeverSynthesizesTypedAnswers() {
+        val r = rig(on = true, laterOptIn = true)
+        send(r, r.existing("work", "Typed answer."))
+        r.waitFor("notification") { r.alertsShown.isNotEmpty() }
+        r.settle()
+        assertEquals(0, r.fake.speakRequests.get())
+        assertEquals(1, r.alertsShown.size)
+    }
+
+    @Test
+    fun `explicit earphones play a typed answer once with no notification on success`() {
         val r = rig(on = true)
+        r.settings.voiceOutput = VoiceOutput.Headset
         val stored = r.existing("work", "Typed answer.")
         assertEquals("Typed answer.", send(r, stored).text)
         r.waitFor("spoken") { r.sink.played.isNotEmpty() }
@@ -64,7 +75,8 @@ class HeadsetTypedFinalTest {
     @Test
     fun `it does not need Speak later replies and ignores it either way`() {
         for (optIn in listOf(false, true)) {
-            val r = rig(on = true, laterOptIn = optIn)
+            val r = rig(on = false, laterOptIn = optIn)
+            r.settings.voiceOutput = VoiceOutput.Headset
             val stored = r.existing("work", "Typed answer.")
             send(r, stored)
             r.waitFor("spoken") { r.sink.played.isNotEmpty() }
@@ -76,6 +88,7 @@ class HeadsetTypedFinalTest {
     @Test
     fun `the headset leaving while the typed answer plays ends it without a speaker  and notifies once`() {
         val r = rig(on = true)
+        r.settings.voiceOutput = VoiceOutput.Headset
         val stored = r.existing("work", "Typed answer.")
         val gate = CompletableDeferred<Unit>()
         r.sink.hold = gate
@@ -92,6 +105,7 @@ class HeadsetTypedFinalTest {
     @Test
     fun `a Stop ends the typed answer without announcing it as a new reply  and a reconnect does not play it`() {
         val r = rig(on = true)
+        r.settings.voiceOutput = VoiceOutput.Headset
         val stored = r.existing("work", "Typed answer.")
         r.sink.hold = CompletableDeferred()
         send(r, stored)
@@ -109,6 +123,7 @@ class HeadsetTypedFinalTest {
     @Test
     fun `a sink failure leaves the text and exactly one notification`() {
         val r = rig(on = true)
+        r.settings.voiceOutput = VoiceOutput.Headset
         val stored = r.existing("work", "Typed answer.")
         r.sink.failNext = "synthesis failed"
         assertEquals("Typed answer.", send(r, stored).text)
@@ -121,6 +136,7 @@ class HeadsetTypedFinalTest {
     @Test
     fun `turning the preference off mid-playback lets the typed answer finish on the same headset`() {
         val r = rig(on = true)
+        r.settings.voiceOutput = VoiceOutput.Headset
         val stored = r.existing("work", "Typed answer.")
         val gate = CompletableDeferred<Unit>()
         r.sink.hold = gate
